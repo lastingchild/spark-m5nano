@@ -1880,7 +1880,7 @@ class SpeculativeConfig:
             import os as _os
 
             if _os.environ.get("SPARK_M5_COPY_DRAFTS", "1") != "0":
-                _c_min = int(_os.environ.get("SPARK_M5_COPY_MIN_MATCH", "16"))
+                _c_min = int(_os.environ.get("SPARK_M5_COPY_MIN_MATCH", "8"))
                 _c_max = int(_os.environ.get("SPARK_M5_COPY_MAX_DRAFTS", "31"))
                 _c_init = int(_os.environ.get("SPARK_M5_COPY_INITIAL_DRAFTS", "8"))
                 _eff_max = max(_c_max, self.num_speculative_tokens)

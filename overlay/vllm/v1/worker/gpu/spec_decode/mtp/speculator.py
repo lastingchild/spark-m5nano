@@ -215,16 +215,20 @@ def _mtp_tail_copy_extend_kernel(
     match_conf,
     idle_conf,
     min_neural_conf,
+    fallback_anchor,
     MAX_WINDOW: tl.constexpr,
     BLOCK_SCAN: tl.constexpr,
     MAX_SPEC_STEPS: tl.constexpr,
 ):
-    """Zero-cost post-neural suffix-copy tail extension into slots [neural_steps, total_steps).
+    """Two-pass post-neural suffix-copy tail extension up to `total_steps`.
 
-    Never modifies the neural MTP tokens [0, neural_steps), guaranteeing >= neural
-    acceptance on every step while filling up to (total_steps - neural_steps) extra
-    continuation tokens whenever the suffix of (committed_history + neural_drafts)
-    matches an earlier span in the request's own history.
+    Pass 0 (`anchor = neural_steps`, `req_match = min_match`) leaves all neural MTP
+    tokens `[0, neural_steps)` untouched and fills `[neural_steps, total_steps)`.
+    When Pass 0 misses and `fallback_anchor > 0`, Pass 1 (`anchor = fallback_anchor`,
+    `req_match = max(min_match + 1, 5)`) recovers mid-chain neural divergence by
+    extending from `[0, fallback_anchor)` into `[fallback_anchor, total_steps)`.
+    Set `SPARK_M5_TAIL_EXT_FALLBACK_ANCHOR=0` to disable Pass 1 and strictly
+    preserve `[0, neural_steps)`.
     """
     r = tl.program_id(0).to(tl.int64)
     slot = tl.load(idx_mapping_ptr + r).to(tl.int64)
@@ -269,10 +273,15 @@ def _mtp_tail_copy_extend_kernel(
     best_anchor = neural_steps
 
     for anchor_pass in tl.static_range(2):
-        cur_anchor = neural_steps if anchor_pass == 0 else 2
+        cur_anchor = neural_steps if anchor_pass == 0 else fallback_anchor
         req_match = min_match if anchor_pass == 0 else tl.maximum(min_match + 1, 5)
         can_run = (best_score < 0) & (
-            (anchor_pass == 0) | ((neural_steps > 2) & (hist_len > req_match))
+            (anchor_pass == 0)
+            | (
+                (fallback_anchor > 0)
+                & (neural_steps > fallback_anchor)
+                & (hist_len > req_match)
+            )
         )
         if can_run:
             cur_virt_len = hist_len + cur_anchor
@@ -447,6 +456,10 @@ class MTPSpeculator(AutoRegressiveSpeculator):
         self._tail_ext_min_match = max(
             2, int(os.environ.get("SPARK_M5_TAIL_EXT_MIN_MATCH", "4"))
         )
+        raw_fb_anchor = int(os.environ.get("SPARK_M5_TAIL_EXT_FALLBACK_ANCHOR", "2"))
+        self._tail_ext_fallback_anchor = (
+            raw_fb_anchor if 0 < raw_fb_anchor < self._mtp_neural_steps else 0
+        )
         self._tail_ext_match_conf = float(
             os.environ.get("SPARK_M5_TAIL_EXT_MATCH_CONF", "0.94")
         )
@@ -465,10 +478,11 @@ class MTPSpeculator(AutoRegressiveSpeculator):
         if self._tail_ext_enabled:
             logger.info_once(
                 "MTP neural-draft + suffix-copy tail extension enabled: "
-                "neural_steps=%d, total_spec_steps=%d, min_match=%d.",
+                "neural_steps=%d, total_spec_steps=%d, min_match=%d, fallback_anchor=%d.",
                 self._mtp_neural_steps,
                 self.num_speculative_steps,
                 self._tail_ext_min_match,
+                self._tail_ext_fallback_anchor,
             )
 
     def _setup_vocab_parallel_greedy(
@@ -483,7 +497,7 @@ class MTPSpeculator(AutoRegressiveSpeculator):
         si = getattr(head, "shard_indices", None)
         processor = getattr(draft_model, "logits_processor", None)
         if (
-            tp <= 1
+            tp < 1
             or si is None
             or not hasattr(draft_model, "compute_logits_local")
             or si.num_org_vocab_padding != 0
@@ -502,7 +516,7 @@ class MTPSpeculator(AutoRegressiveSpeculator):
         self._vp_local_vocab = int(si.num_org_elements)
         self._vp_nblk = triton.cdiv(self._vp_local_vocab, _VP_BLOCK)
         self._vp_padded_nblk = triton.next_power_of_2(self._vp_nblk)
-        self._vp_padded_tp = triton.next_power_of_2(tp)
+        self._vp_padded_tp = max(2, triton.next_power_of_2(tp))
         self._vp_cap_rows = 0
         self._ensure_vp_scratch(max(int(self.max_num_reqs), 64))
         self._vp_greedy_stats = True
@@ -532,11 +546,15 @@ class MTPSpeculator(AutoRegressiveSpeculator):
             )
 
         logger.info_once(
-            "MTP vocab-parallel greedy drafting enabled: shard [%d, %d) of %d "
-            "(16-byte all-gather instead of full-vocab logits).",
+            "MTP block-reduced greedy drafting enabled (tp=%d): shard [%d, %d) of %d "
+            "(%s).",
+            tp,
             si.org_vocab_start_index,
             si.org_vocab_end_index,
             self.vocab_size,
+            "local 512-block reduction without TP all-gather"
+            if tp == 1
+            else "16-byte all-gather instead of full-vocab logits",
         )
 
     def _ensure_vp_scratch(self, min_rows: int) -> None:
@@ -568,7 +586,7 @@ class MTPSpeculator(AutoRegressiveSpeculator):
     ) -> torch.Tensor:
         if (
             draft_logits is not None
-            or self.use_local_argmax_reduction
+            or (self.use_local_argmax_reduction and self._vp_bf16_weight is None)
             or not self._vp_greedy_stats
         ):
             return super().sample_draft(
@@ -641,7 +659,11 @@ class MTPSpeculator(AutoRegressiveSpeculator):
             nblk,
             PADDED_NBLK=self._vp_padded_nblk,
         )
-        gathered = tensor_model_parallel_all_gather(stats_slice, dim=0)
+        gathered = (
+            stats_slice
+            if self._vp_tp_size == 1
+            else tensor_model_parallel_all_gather(stats_slice, dim=0)
+        )
         sampled = self._vp_sampled[:rows]
         shard_maxes = self._vp_shard_maxes[:rows]
         shard_sums = self._vp_shard_sums[:rows]
@@ -655,9 +677,15 @@ class MTPSpeculator(AutoRegressiveSpeculator):
             PADDED_TP=self._vp_padded_tp,
         )
         if self.acceptance_estimator is not None:
+            est_maxes = (
+                self._vp_blk_s_max[:rows] if self._vp_tp_size == 1 else shard_maxes
+            )
+            est_sums = (
+                self._vp_blk_s_sum[:rows] if self._vp_tp_size == 1 else shard_sums
+            )
             self.acceptance_estimator.predict_from_stats(
-                shard_maxes,
-                shard_sums,
+                est_maxes,
+                est_sums,
                 idx_mapping,
                 draft_step,
                 self.draft_token_confidence_probs,
@@ -836,6 +864,7 @@ class MTPSpeculator(AutoRegressiveSpeculator):
                 self._tail_ext_match_conf,
                 idle_conf,
                 min_neural_conf,
+                self._tail_ext_fallback_anchor,
                 MAX_WINDOW=16384,
                 BLOCK_SCAN=128,
                 MAX_SPEC_STEPS=self._max_spec_steps_pow2,

@@ -20,8 +20,8 @@ API_HOST="${API_HOST:-0.0.0.0}"
 API_PORT="${API_PORT:-8000}"
 MODEL="${MODEL:-/models/NemoChonk-Nano-95B-A7B-Preview}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-mistralai/NemoChonk-Nano-95B-A7B-Preview}"
-CACHE_DIR="${CACHE_DIR:-$HOME/.cache/spark-m5nano-jit}"
-VLLM_DEV="${VLLM_DEV:-$HOME/vllm-m5nano-dev}"
+CACHE_DIR="${CACHE_DIR:-}"
+VLLM_DEV="${VLLM_DEV:-}"
 NAME="${CONTAINER_NAME:-m5nano-tp2}"
 SPEC_K="${SPEC_K:-15}"
 _DEFAULT_SPEC_CONFIG="{\"method\":\"mtp\",\"num_speculative_tokens\":${SPEC_K},\"draft_sample_method\":\"greedy\",\"rejection_sample_method\":\"block\",\"enable_adaptive_verification\":true,\"adaptive_verification_row_cost\":0.0005,\"adaptive_verification_single_req_row_cost_scale\":0.15}"
@@ -46,6 +46,7 @@ env_args=(
   -e "SPARK_M5_MTP_NEURAL_STEPS=${SPARK_M5_MTP_NEURAL_STEPS:-5}"
   -e "SPARK_M5_TAIL_EXT=${SPARK_M5_TAIL_EXT:-1}"
   -e "SPARK_M5_TAIL_EXT_MIN_MATCH=${SPARK_M5_TAIL_EXT_MIN_MATCH:-4}"
+  -e "SPARK_M5_TAIL_EXT_FALLBACK_ANCHOR=${SPARK_M5_TAIL_EXT_FALLBACK_ANCHOR:-2}"
   -e "SPARK_M5_TAIL_IDLE_CONF_C1=${SPARK_M5_TAIL_IDLE_CONF_C1:-0.0}"
   -e "SPARK_M5_VP_BF16_RESCORE=${SPARK_M5_VP_BF16_RESCORE:-1}"
   -e "SPARK_M5_GDP_PACKED_CHECKPOINTS=${SPARK_M5_GDP_PACKED_CHECKPOINTS:-1}"
@@ -81,14 +82,24 @@ env_args=(
 for kv in ${EXTRA_ENV:-}; do env_args+=(-e "$kv"); done
 [ "${DEV_UNFREEZE:-0}" = "1" ] && env_args+=(-e VLLM_TILELANG_DEV_UNFREEZE=1)
 
-run_args=(
+base_run_args=(
   --network=host --ipc=host --gpus=all --device=/dev/infiniband:/dev/infiniband:rwm
   --cap-add=IPC_LOCK --ulimit=memlock=-1:-1 --ulimit=stack=67108864:67108864 --shm-size=16g
   --security-opt=seccomp=unconfined --cpuset-cpus=5-19
-  -v "$MODEL:/models/m5nano:ro" -v "$CACHE_DIR:/root/.cache"
+  -v "$MODEL:/models/m5nano:ro"
 )
-[ "${DEV_TREE:-0}" = "1" ] && run_args+=(-v "$VLLM_DEV:/opt/spark-ernie55/vllm:ro")
-for m in ${EXTRA_MOUNTS:-}; do run_args+=(-v "$m"); done
+for m in ${EXTRA_MOUNTS:-}; do base_run_args+=(-v "$m"); done
+
+node_run_args() {
+  local node="$1" rhome ncache ndev
+  rhome="$(ssh "$node" 'printf %s "$HOME"')"
+  ncache="${CACHE_DIR:-${rhome}/.cache/spark-m5nano-jit}"
+  ndev="${VLLM_DEV:-${rhome}/vllm-m5nano-dev}"
+  resolved_run_args=("${base_run_args[@]}" -v "$ncache:/root/.cache")
+  if [ "${DEV_TREE:-0}" = "1" ]; then
+    resolved_run_args+=(-v "$ndev:/opt/spark-ernie55/vllm:ro")
+  fi
+}
 
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.72}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-131072}"
@@ -143,12 +154,33 @@ stop_memguard() {
   ssh "$node" "sudo -n systemctl stop ${NAME}-memguard.service >/dev/null 2>&1 || true; sudo -n systemctl reset-failed ${NAME}-memguard.service >/dev/null 2>&1 || true"
 }
 
+probe_health_code() {
+  local probe_host="$API_HOST" code=""
+  if [ "$probe_host" = "0.0.0.0" ] || [ "$probe_host" = "::" ]; then
+    probe_host="${API_CONNECT_HOST:-$MASTER}"
+  fi
+  code="$(curl -s -m 2 -o /dev/null -w '%{http_code}' "http://${probe_host}:${API_PORT}/health" || true)"
+  if [ "$code" = "200" ]; then
+    printf '%s' "$code"
+    return 0
+  fi
+  if [ "$API_HOST" = "0.0.0.0" ] || [ "$API_HOST" = "::" ]; then
+    code="$(ssh "$HEAD" "curl -s -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:${API_PORT}/health" 2>/dev/null || true)"
+  fi
+  printf '%s' "${code:-000}"
+  [ "$code" = "200" ]
+}
+
 wait_for_health() {
   local deadline=$((SECONDS + WAIT_HEALTH_SECONDS))
   local tick=0
+  local display_host="$API_HOST"
+  if [ "$display_host" = "0.0.0.0" ] || [ "$display_host" = "::" ]; then
+    display_host="${API_CONNECT_HOST:-$HEAD}"
+  fi
   while ((SECONDS < deadline)); do
-    if curl -s -m 2 -f -o /dev/null "http://${API_HOST}:${API_PORT}/health"; then
-      echo "API healthy at http://${API_HOST}:${API_PORT}/health"
+    if probe_health_code >/dev/null; then
+      echo "API healthy at http://${display_host}:${API_PORT}/health"
       return 0
     fi
     if ((tick % 5 == 0)); then
@@ -181,7 +213,9 @@ case "${1:-}" in
       image="$DEFAULT_IMAGE"
     fi
     for node in "$HEAD" "$WORKER"; do
-      ssh "$node" "mkdir -p \"$CACHE_DIR\" && docker image inspect $image >/dev/null && test -f $MODEL/params.json" \
+      rhome="$(ssh "$node" 'printf %s "$HOME"')"
+      ncache="${CACHE_DIR:-${rhome}/.cache/spark-m5nano-jit}"
+      ssh "$node" "mkdir -p $(printf '%q' "$ncache") && docker image inspect $(printf '%q' "$image") >/dev/null && test -f $(printf '%q' "$MODEL/params.json")" \
         || { echo "$node: missing $image or $MODEL/params.json" >&2; exit 1; }
       mem_total_kb="$(ssh "$node" "awk '/^MemTotal:/ {print \$2}' /proc/meminfo")"
       if [ -n "$mem_total_kb" ] && [ "$mem_total_kb" -lt 128000000 ]; then
@@ -210,8 +244,12 @@ case "${1:-}" in
     worker_env_args=("${env_args[@]}")
     [ -n "$worker_host_ip" ] && worker_env_args+=(-e "VLLM_HOST_IP=$worker_host_ip")
     head_env_args=("${env_args[@]}" -e "VLLM_HOST_IP=$head_host_ip")
-    ssh "$WORKER" "docker run -d --name $NAME $(q "${run_args[@]}" "${worker_env_args[@]}" "$image" "${serve[@]}" "$@" --node-rank 1 --headless)"
-    ssh "$HEAD" "docker run -d --name $NAME $(q "${run_args[@]}" "${head_env_args[@]}" "$image" "${serve[@]}" "$@" --node-rank 0)"
+    node_run_args "$WORKER"
+    worker_run_args=("${resolved_run_args[@]}")
+    node_run_args "$HEAD"
+    head_run_args=("${resolved_run_args[@]}")
+    ssh "$WORKER" "docker run -d --name $NAME $(q "${worker_run_args[@]}" "${worker_env_args[@]}" "$image" "${serve[@]}" "$@" --node-rank 1 --headless)"
+    ssh "$HEAD" "docker run -d --name $NAME $(q "${head_run_args[@]}" "${head_env_args[@]}" "$image" "${serve[@]}" "$@" --node-rank 0)"
     if [ "${NO_WAIT:-0}" != "1" ]; then
       wait_for_health
       if [ "$MEMGUARD_ENABLE" = "1" ]; then
@@ -250,7 +288,7 @@ case "${1:-}" in
       [ -n "$mg" ] || mg="inactive"
       echo "$node: $(ssh "$node" "docker ps --filter name=$NAME --format '{{.Status}}'") $(ssh "$node" "grep -E '^MemAvailable' /proc/meminfo") memguard=$mg"
     done
-    curl -s -m 3 -o /dev/null -w "health %{http_code}\n" "http://${API_HOST}:${API_PORT}/health" || true
+    echo "health $(probe_health_code || true)"
     ;;
   *)
     sed -n '2,6p' "$0"; exit 2 ;;

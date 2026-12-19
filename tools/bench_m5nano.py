@@ -23,11 +23,15 @@ import os
 from pathlib import Path
 import re
 import time
+import sys
 import urllib.request
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bench_sparkdash_protocol import CooldownConfig, default_api_url, percentile, wait_cooldown  # noqa: E402
 
-def _default_api_url() -> str:
+
+def _unused_legacy_api_url() -> str:
     if url := os.environ.get("SPARK_M5_API_URL"):
         return url
     host = os.environ.get("API_HOST", "")
@@ -99,6 +103,9 @@ def run_req(
     m0 = get_metrics(base)
     t0 = time.perf_counter()
     ttft: float | None = None
+    t_first: float | None = None
+    t_last: float | None = None
+    itl_ms: list[float] = []
     usage: dict[str, Any] | None = None
     content_chunks: list[str] = []
     reasoning_chunks: list[str] = []
@@ -123,8 +130,13 @@ def run_req(
             r_txt = delta.get("reasoning_content") or delta.get("reasoning") or ""
             t_calls = delta.get("tool_calls") or []
             if c_txt or r_txt or t_calls:
-                if ttft is None:
-                    ttft = time.perf_counter() - t0
+                now = time.perf_counter()
+                if t_first is None:
+                    t_first = now
+                    ttft = now - t0
+                elif t_last is not None:
+                    itl_ms.append((now - t_last) * 1000.0)
+                t_last = now
                 sse_token_events += 1
                 if c_txt:
                     content_chunks.append(c_txt)
@@ -155,7 +167,7 @@ def run_req(
     rt = int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens", 0))
 
     eff_ttft = ttft if ttft is not None else total_s
-    dec_s = max(total_s - eff_ttft, 1e-6)
+    dec_s = max((t_last - t_first) if (t_first and t_last) else (total_s - eff_ttft), 1e-6)
     steps = drafts if drafts > 0 else float(max(sse_token_events - 1, 1))
     mean_acc = (1.0 + accepted / drafts) if drafts > 0 else 1.0
     accept_pct = (100.0 * accepted / proposed) if proposed > 0 else 0.0
@@ -176,6 +188,8 @@ def run_req(
         "accept_pct": accept_pct,
         "mean_acc": mean_acc,
         "ms_per_step": (dec_s * 1000.0 / steps) if steps > 0 else 0.0,
+        "itl_p50_ms": percentile(itl_ms, 0.50),
+        "itl_p95_ms": percentile(itl_ms, 0.95),
         "content": "".join(content_chunks),
         "reasoning": "".join(reasoning_chunks),
         "tool_calls": "".join(tool_chunks),
@@ -357,11 +371,17 @@ class AsyncTTLCache(Generic[K, V]):
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--url", default=_default_api_url())
+    ap.add_argument("--url", default=default_api_url())
     ap.add_argument(
         "--model", default="mistralai/NemoChonk-Nano-95B-A7B-Preview"
     )
-    ap.add_argument("--decode-tokens", type=int, default=512)
+    ap.add_argument("--decode-tokens", type=int, default=256, help="Standard decode max_tokens (256, matching spark-ernie55/tools/bench_ernie.py)")
+    ap.add_argument("--prefill-max-tokens", type=int, default=8, help="Max tokens on prefill probes (8, matching spark-ernie55/tools/bench_ernie.py)")
+    ap.add_argument("--cool-nodes", default="", help="Comma-separated SSH hosts to thermally gate (e.g. spark-head,spark-worker)")
+    ap.add_argument("--max-gpu-temp", type=float, default=60.0)
+    ap.add_argument("--max-cpu-temp", type=float, default=70.0)
+    ap.add_argument("--cool-poll-s", type=float, default=3.0)
+    ap.add_argument("--cool-timeout-s", type=float, default=180.0)
     ap.add_argument(
         "--reasoning-effort",
         default="none",
@@ -386,6 +406,20 @@ def main() -> None:
     args = ap.parse_args()
     base = args.url.rstrip("/")
     eff = args.reasoning_effort
+    cool_nodes = [n.strip() for n in args.cool_nodes.split(",") if n.strip()]
+    cool = (
+        CooldownConfig(
+            cooldown_s=0.0,
+            phase_cooldown_s=0.0,
+            cool_nodes=cool_nodes,
+            max_gpu_temp=args.max_gpu_temp,
+            max_cpu_temp=args.max_cpu_temp,
+            cool_poll_s=args.cool_poll_s,
+            cool_timeout_s=args.cool_timeout_s,
+        )
+        if cool_nodes
+        else None
+    )
 
     # Warmup
     _ = run_req(
@@ -403,6 +437,7 @@ def main() -> None:
     r_en = None
 
     if args.suite in ("all", "decode"):
+        wait_cooldown(cool, "decode-code", is_phase=True)
         r_code = run_req(
             base,
             [
@@ -421,6 +456,7 @@ def main() -> None:
         )
         show("decode-code T=0", r_code)
 
+        wait_cooldown(cool, "decode-code-edit", is_phase=False)
         r_code_edit = run_req(
             base,
             [
@@ -446,6 +482,7 @@ def main() -> None:
             "한국의 부가가치세법상 간이과세자와 일반과세자의 차이점, 세금계산서 발급 의무, "
             "매입세액공제 방식, 전환 기준을 실무 사례 중심으로 자세히 설명해 주세요."
         )
+        wait_cooldown(cool, "decode-ko-T0", is_phase=False)
         r_ko0 = run_req(
             base,
             [{"role": "user", "content": ko_prompt}],
@@ -456,6 +493,7 @@ def main() -> None:
         )
         show("decode-ko T=0", r_ko0)
 
+        wait_cooldown(cool, "decode-ko-T06", is_phase=False)
         r_ko6 = run_req(
             base,
             [{"role": "user", "content": ko_prompt}],
@@ -466,6 +504,7 @@ def main() -> None:
         )
         show("decode-ko T=0.6", r_ko6)
 
+        wait_cooldown(cool, "decode-en-T0", is_phase=False)
         r_en = run_req(
             base,
             [
@@ -498,6 +537,7 @@ def main() -> None:
             show("reasoning-low T=0", r_reason)
 
     if args.suite in ("all", "prefill"):
+        wait_cooldown(cool, "prefill", is_phase=True)
         nonce = str(int(time.time()))
         block = (
             "The quick brown fox jumps over the lazy dog while analyzing distributed matrix "
@@ -513,7 +553,7 @@ def main() -> None:
             base,
             [{"role": "user", "content": p1k}],
             model=args.model,
-            max_tokens=1,
+            max_tokens=args.prefill_max_tokens,
             temperature=0.0,
             reasoning_effort=eff,
         )
@@ -528,7 +568,7 @@ def main() -> None:
             base,
             [{"role": "user", "content": p4k}],
             model=args.model,
-            max_tokens=1,
+            max_tokens=args.prefill_max_tokens,
             temperature=0.0,
             reasoning_effort=eff,
         )
@@ -538,7 +578,7 @@ def main() -> None:
             base,
             [{"role": "user", "content": p4k}],
             model=args.model,
-            max_tokens=1,
+            max_tokens=args.prefill_max_tokens,
             temperature=0.0,
             reasoning_effort=eff,
         )
@@ -553,7 +593,7 @@ def main() -> None:
             base,
             [{"role": "user", "content": p8k}],
             model=args.model,
-            max_tokens=1,
+            max_tokens=args.prefill_max_tokens,
             temperature=0.0,
             reasoning_effort=eff,
         )
@@ -563,7 +603,7 @@ def main() -> None:
             base,
             [{"role": "user", "content": p8k}],
             model=args.model,
-            max_tokens=1,
+            max_tokens=args.prefill_max_tokens,
             temperature=0.0,
             reasoning_effort=eff,
         )
@@ -578,7 +618,7 @@ def main() -> None:
             base,
             [{"role": "user", "content": p16k}],
             model=args.model,
-            max_tokens=1,
+            max_tokens=args.prefill_max_tokens,
             temperature=0.0,
             reasoning_effort=eff,
         )
@@ -588,7 +628,7 @@ def main() -> None:
             base,
             [{"role": "user", "content": p16k}],
             model=args.model,
-            max_tokens=1,
+            max_tokens=args.prefill_max_tokens,
             temperature=0.0,
             reasoning_effort=eff,
         )

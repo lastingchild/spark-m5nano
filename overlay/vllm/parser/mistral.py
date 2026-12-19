@@ -50,22 +50,22 @@ from vllm.parser.engine.parser_engine_config import (
 if not getattr(_spe._build_drop_info, "_m5nano_cached", False):
     _orig_build_drop_info = _spe._build_drop_info
     _drop_info_cache: dict[
-        tuple[int, int], tuple[weakref.ref[Any], Any]
+        tuple[int, int], tuple[ParserEngineConfig, weakref.ref[Any], Any]
     ] = {}
 
     def _cached_build_drop_info(config: ParserEngineConfig, tokenizer: Any) -> Any:
         key = (id(config), id(tokenizer))
         entry = _drop_info_cache.get(key)
         if entry is not None:
-            tok_ref, cached = entry
-            if tok_ref() is tokenizer:
+            cached_cfg, tok_ref, cached = entry
+            if cached_cfg is config and tok_ref() is tokenizer:
                 return cached
         built = _orig_build_drop_info(config, tokenizer)
         try:
             tok_ref = weakref.ref(
                 tokenizer, lambda _r, k=key: _drop_info_cache.pop(k, None)
             )
-            _drop_info_cache[key] = (tok_ref, built)
+            _drop_info_cache[key] = (config, tok_ref, built)
         except TypeError:
             pass
         return built

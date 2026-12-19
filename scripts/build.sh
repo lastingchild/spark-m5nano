@@ -50,13 +50,25 @@ if [ -n "$SYNC_TO" ]; then
   SYNC_PORT="${SYNC_PORT:-29599}"
   if [ -n "${WORKER_SYNC_IP:-}" ]; then
     echo "Streaming $IMAGE from $NODE to $SYNC_TO directly over ConnectX-7 ${WORKER_SYNC_IP}:${SYNC_PORT} (zstd)..."
+    SEND_PY="import socket,sys,time
+for i in range(60):
+    try:
+        c = socket.create_connection(('${WORKER_SYNC_IP}', ${SYNC_PORT}), timeout=5.0)
+        break
+    except OSError:
+        if i == 59:
+            raise
+        time.sleep(0.25)
+inp = sys.stdin.buffer
+for d in iter(lambda: inp.read(4 << 20), b''):
+    c.sendall(d)
+c.close()"
     ssh "$SYNC_TO" "python3 -c 'import socket,sys; s=socket.create_server((\"${WORKER_SYNC_IP}\",${SYNC_PORT}),reuse_port=True); c,_=s.accept(); s.close(); out=sys.stdout.buffer; [out.write(d) for d in iter(lambda:c.recv(4<<20),b\"\")]; out.flush()' | zstd -d | docker load" &
     RECV_PID=$!
-    sleep 1
     if [ "$NODE" = "local" ]; then
-      docker save "$IMAGE" | zstd -T0 -1 | python3 -c "import socket,sys; c=socket.create_connection((\"${WORKER_SYNC_IP}\",${SYNC_PORT})); inp=sys.stdin.buffer; [c.sendall(d) for d in iter(lambda:inp.read(4<<20),b\"\")]; c.close()"
+      docker save "$IMAGE" | zstd -T0 -1 | python3 -c "$SEND_PY"
     else
-      ssh "$NODE" "docker save $IMAGE | zstd -T0 -1 | python3 -c 'import socket,sys; c=socket.create_connection((\"${WORKER_SYNC_IP}\",${SYNC_PORT})); inp=sys.stdin.buffer; [c.sendall(d) for d in iter(lambda:inp.read(4<<20),b\"\")]; c.close()'"
+      ssh "$NODE" "docker save $IMAGE | zstd -T0 -1 | python3 -c $(printf '%q' "$SEND_PY")"
     fi
     wait "$RECV_PID"
   else
