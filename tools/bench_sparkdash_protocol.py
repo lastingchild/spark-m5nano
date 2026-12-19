@@ -308,6 +308,31 @@ def stream_chat(
     }
 
 
+
+def _get_max_model_len(base_url: str, model: str) -> int | None:
+    try:
+        with urllib.request.urlopen(f"{base_url.rstrip('/')}/v1/models", timeout=30) as r:
+            data = json.loads(r.read().decode()).get("data") or []
+        for m in data:
+            if m.get("id") == model and m.get("max_model_len"):
+                return int(m["max_model_len"])
+    except Exception:
+        pass
+    return None
+
+
+def _count_prompt_tokens(base_url: str, model: str, text: str) -> int:
+    payload = {"model": model, "prompt": text}
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}/tokenize",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return int(json.loads(r.read().decode())["count"])
+
+
 def run_prefill_bench(
     base_url: str,
     model: str,
@@ -341,11 +366,25 @@ def run_prefill_bench(
         flush=True,
     )
 
+    max_model_len = _get_max_model_len(base_url, model)
+    try:
+        unit_tokens = max(1, round(_count_prompt_tokens(base_url, model, FILLER_UNIT * 8) / 8.0))
+    except Exception:
+        unit_tokens = 25
+    print(
+        f"Filler calibration: {unit_tokens} tokens/FILLER_UNIT (max_model_len={max_model_len})",
+        flush=True,
+    )
+
     rows = []
-    # ~24 tokens per FILLER_UNIT
     for s_idx, target in enumerate(sizes):
         repeats = 3 if target <= 32768 else (2 if target <= 131072 else 1)
-        reps = max(1, int(target / 24))
+        # Keep prompt + 8 completion tokens + chat-template margin within max_model_len
+        # (Mistral Tekken FILLER_UNIT is ~25 tokens, so a 131072 target would overflow 131072).
+        budget = target
+        if max_model_len:
+            budget = min(budget, max_model_len - 64)
+        reps = max(1, (budget - 48) // unit_tokens)
         ttfts = []
         pts = []
         tps_list = []

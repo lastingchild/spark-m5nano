@@ -11,7 +11,7 @@ Examples:
     python3 tools/check_spills.py /home/kt/.cache/spark-m5nano-jit/tilelang --max-spills 0
 
     # Check only vocab / sampling / oneshot kernels inside running container
-    python3 tools/check_spills.py /root/.cache/tilelang --docker ernie-tp2 \\
+    python3 tools/check_spills.py /root/.cache/tilelang --docker m5nano-tp2 \\
         --filter 'vocab|markov|gumbel|oneshot|vha|dsa|mhc' --max-spills 0
 
     # Check a specific PTX file with ptxas
@@ -138,6 +138,8 @@ def inspect_cubin(
 ) -> list[KernelReport]:
     rc, out, err = run_cmd([cuobjdump, "--dump-resource-usage", path], docker=docker)
     if rc != 0:
+        if "does not contain device code" in (err + out):
+            return []
         raise RuntimeError(f"cuobjdump failed for {path}: {err.strip()}")
     reports: list[KernelReport] = []
     cur_fn: str | None = None
@@ -232,7 +234,7 @@ def inspect_many(
     file_list = list(files)
     if docker:
         # Execute inside one container invocation to avoid spawning hundreds of `docker exec` processes.
-        cubin_files = [f for f in file_list if f.endswith(".cubin")]
+        cubin_files = [f for f in file_list if not f.endswith(".ptx")]
         ptx_files = [f for f in file_list if f.endswith(".ptx")]
         helper = r"""
 import concurrent.futures, json, re, subprocess, sys
@@ -246,6 +248,8 @@ PTX_RG = re.compile(r"Used\s+(\d+)\s+registers")
 def do_cubin(p):
     pr = subprocess.run([cfg["cuobjdump"], "--dump-resource-usage", p], capture_output=True, text=True)
     if pr.returncode != 0:
+        if "does not contain device code" in (pr.stderr + pr.stdout):
+            return []
         raise RuntimeError(f"cuobjdump failed for {p}: {pr.stderr.strip()}")
     res, fn = [], None
     for ln in pr.stdout.splitlines():
@@ -342,9 +346,9 @@ def main() -> int:
     inc_re = re.compile(args.filter) if args.filter else None
     exc_re = re.compile(args.exclude) if args.exclude else None
 
-    files = discover_files(args.targets, args.docker, (".cubin", ".ptx"))
+    files = discover_files(args.targets, args.docker, (".cubin", ".ptx", ".so"))
     if not files:
-        print("No .cubin or .ptx files found.", file=sys.stderr)
+        print("No .cubin, .ptx, or .so files found.", file=sys.stderr)
         return 2
 
     reports = inspect_many(files, cuobjdump, ptxas, args.arch, args.docker, args.jobs)
