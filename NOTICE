@@ -1,0 +1,33 @@
+spark-ernie55
+Copyright 2026 Seoul Information Evaluation Co., Ltd.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+This project builds on and incorporates patches, runtime recipes, and code from
+the following upstream open-source projects:
+
+- spark-ds41f (https://github.com/christopherowen/spark-ds41f), Apache-2.0
+  CUDA 13.5 SBSA packaging, NCCL SM121 patches, TileLang/TileKernels/sparknet
+  patch series, and TileLang kernel backend integration on DGX Spark (GB10).
+
+- dgx-spark-networking / sparknet (https://github.com/christopherowen/dgx-spark-networking),
+  Apache-2.0 — One-shot RoCE collectives for DGX Spark.
+
+- local-inference-lab/vllm (https://github.com/local-inference-lab/vllm) and
+  vllm-project/vllm (https://github.com/vllm-project/vllm), Apache-2.0.
+
+- baidu/ERNIE-5.5-Flash-Preview and baidu/vLLM-ERNIE
+  (https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview), Apache-2.0.
+
+- tile-ai/tilelang (https://github.com/tile-ai/tilelang), MIT.
+
+- deepseek-ai/TileKernels (https://github.com/deepseek-ai/TileKernels), MIT.
+
+- NVIDIA/nccl (https://github.com/NVIDIA/nccl) and NVIDIA/cutlass
+  (https://github.com/NVIDIA/cutlass), BSD-3-Clause.
+
+- flashinfer-ai/flashinfer (https://github.com/flashinfer-ai/flashinfer), Apache-2.0.

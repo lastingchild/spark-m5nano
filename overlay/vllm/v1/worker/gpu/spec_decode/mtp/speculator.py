@@ -1,0 +1,891 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+import os
+from typing import Any
+
+import torch
+import torch.nn as nn
+
+from vllm.distributed import (
+    get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_gather,
+)
+from vllm.logger import init_logger
+from vllm.triton_utils import tl, triton
+from vllm.v1.worker.gpu.spec_decode.autoregressive.speculator import (
+    AutoRegressiveSpeculator,
+)
+from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
+
+logger = init_logger(__name__)
+
+_VP_BLOCK = 512
+
+
+@triton.jit
+def _vp_greedy_block_kernel(
+    blk_raw_max_ptr,
+    blk_best_id_ptr,
+    blk_scaled_max_ptr,
+    blk_scaled_sum_ptr,
+    logits_ptr,
+    logits_stride,
+    idx_mapping_ptr,
+    temp_ptr,
+    nblk,
+    local_vocab,
+    vocab_start,
+    BLOCK_SIZE: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    b = tl.program_id(1).to(tl.int64)
+    offs = b * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offs < local_vocab
+
+    raw = tl.load(
+        logits_ptr + row * logits_stride + offs, mask=mask, other=float("-inf")
+    ).to(tl.float32)
+
+    best_local = tl.argmax(raw, axis=0, tie_break_left=True)
+    raw_max = tl.max(raw, axis=0)
+    best_id = vocab_start + b * BLOCK_SIZE + best_local.to(tl.int64)
+
+    req = tl.load(idx_mapping_ptr + row).to(tl.int64)
+    temp = tl.load(temp_ptr + req, mask=req >= 0, other=0.0).to(tl.float32)
+    temp = tl.where(temp > 0.0, temp, 1.0)
+    scaled = tl.where(mask, raw / temp, float("-inf"))
+    s_max = tl.max(scaled, axis=0)
+    s_sum = tl.where(s_max > float("-inf"), tl.sum(tl.exp(scaled - s_max), axis=0), 0.0)
+
+    out_off = row * nblk + b
+    tl.store(blk_raw_max_ptr + out_off, raw_max)
+    tl.store(blk_best_id_ptr + out_off, best_id.to(tl.int32))
+    tl.store(blk_scaled_max_ptr + out_off, s_max)
+    tl.store(blk_scaled_sum_ptr + out_off, s_sum)
+
+
+@triton.jit
+def _vp_bf16_rescore_kernel(
+    blk_raw_max_ptr,
+    blk_scaled_max_ptr,
+    blk_scaled_sum_ptr,
+    blk_best_id_ptr,
+    normed_ptr,
+    normed_stride,
+    w_bf16_ptr,
+    w_stride,
+    idx_mapping_ptr,
+    temp_ptr,
+    nblk,
+    vocab_start,
+    local_vocab,
+    HIDDEN_SIZE: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Rescore each block-winning MXFP4 candidate using target's exact BF16 lm_head."""
+    row = tl.program_id(0).to(tl.int64)
+    b = tl.program_id(1).to(tl.int64)
+    out_off = row * nblk + b
+    best_id = tl.load(blk_best_id_ptr + out_off).to(tl.int64)
+    local_id = best_id - vocab_start
+    if local_id < 0 or local_id >= local_vocab:
+        return
+
+    acc = tl.zeros([BLOCK_K], dtype=tl.float32)
+    h_base = normed_ptr + row * normed_stride
+    w_base = w_bf16_ptr + local_id * w_stride
+    for k0 in range(0, HIDDEN_SIZE, BLOCK_K):
+        cols = k0 + tl.arange(0, BLOCK_K)
+        mask = cols < HIDDEN_SIZE
+        h = tl.load(h_base + cols, mask=mask, other=0.0).to(tl.float32)
+        w = tl.load(w_base + cols, mask=mask, other=0.0).to(tl.float32)
+        acc += h * w
+    exact_logit = tl.sum(acc, axis=0)
+
+    old_raw = tl.load(blk_raw_max_ptr + out_off)
+    tl.store(blk_raw_max_ptr + out_off, exact_logit)
+
+    req = tl.load(idx_mapping_ptr + row).to(tl.int64)
+    temp = tl.load(temp_ptr + req, mask=req >= 0, other=0.0).to(tl.float32)
+    temp = tl.where(temp > 0.0, temp, 1.0)
+    old_scaled = old_raw / temp
+    new_scaled = exact_logit / temp
+    old_s_max = tl.load(blk_scaled_max_ptr + out_off)
+    old_s_sum = tl.load(blk_scaled_sum_ptr + out_off)
+    new_s_max = tl.maximum(old_s_max, new_scaled)
+    rem_sum = tl.maximum(old_s_sum - tl.exp(old_scaled - old_s_max), 0.0) * tl.exp(
+        old_s_max - new_s_max
+    )
+    new_s_sum = rem_sum + tl.exp(new_scaled - new_s_max)
+    tl.store(blk_scaled_max_ptr + out_off, new_s_max)
+    tl.store(blk_scaled_sum_ptr + out_off, new_s_sum)
+
+
+@triton.jit
+def _vp_greedy_reduce_kernel(
+    stats_ptr,
+    blk_raw_max_ptr,
+    blk_best_id_ptr,
+    blk_scaled_max_ptr,
+    blk_scaled_sum_ptr,
+    nblk,
+    PADDED_NBLK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, PADDED_NBLK)
+    mask = offs < nblk
+    base = row * nblk + offs
+
+    raw_maxes = tl.load(blk_raw_max_ptr + base, mask=mask, other=float("-inf"))
+    ids = tl.load(blk_best_id_ptr + base, mask=mask, other=0)
+    win_blk = tl.argmax(raw_maxes, axis=0, tie_break_left=True)
+    row_raw_max = tl.max(raw_maxes, axis=0)
+    win_id = tl.sum(tl.where(offs == win_blk, ids, 0), axis=0)
+
+    s_maxes = tl.load(blk_scaled_max_ptr + base, mask=mask, other=float("-inf"))
+    s_sums = tl.load(blk_scaled_sum_ptr + base, mask=mask, other=0.0)
+    row_s_max = tl.max(s_maxes, axis=0)
+    row_s_sum = tl.where(
+        row_s_max > float("-inf"),
+        tl.sum(tl.where(mask, s_sums * tl.exp(s_maxes - row_s_max), 0.0), axis=0),
+        0.0,
+    )
+
+    out_base = row * 4
+    tl.store(stats_ptr + out_base + 0, row_raw_max)
+    tl.store(stats_ptr + out_base + 1, win_id.to(tl.float32))
+    tl.store(stats_ptr + out_base + 2, row_s_max)
+    tl.store(stats_ptr + out_base + 3, row_s_sum)
+
+
+@triton.jit
+def _vp_greedy_combine_kernel(
+    sampled_ptr,
+    shard_maxes_ptr,
+    shard_sums_ptr,
+    gathered_ptr,
+    rows,
+    TP_SIZE: tl.constexpr,
+    PADDED_TP: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    ranks = tl.arange(0, PADDED_TP)
+    mask = ranks < TP_SIZE
+    # gathered layout: [TP_SIZE, rows, 4]
+    base = (ranks * rows + row) * 4
+
+    r_max = tl.load(gathered_ptr + base + 0, mask=mask, other=float("-inf"))
+    r_id = tl.load(gathered_ptr + base + 1, mask=mask, other=0.0)
+    s_max = tl.load(gathered_ptr + base + 2, mask=mask, other=float("-inf"))
+    s_sum = tl.load(gathered_ptr + base + 3, mask=mask, other=0.0)
+
+    win_rank = tl.argmax(r_max, axis=0, tie_break_left=True)
+    win_id = tl.sum(tl.where(ranks == win_rank, r_id, 0.0), axis=0).to(tl.int64)
+    tl.store(sampled_ptr + row, win_id)
+
+    tl.store(shard_maxes_ptr + row * TP_SIZE + ranks, s_max, mask=mask)
+    tl.store(shard_sums_ptr + row * TP_SIZE + ranks, s_sum, mask=mask)
+
+
+@triton.jit
+def _load_virt_tok(all_tok_base, draft_row_base, hist_len, idx):
+    in_draft = idx >= hist_len
+    in_hist = (idx >= 0) & (~in_draft)
+    d_off = tl.maximum(idx - hist_len, 0)
+    h_off = tl.maximum(idx, 0)
+    d_val = tl.load(draft_row_base + d_off, mask=in_draft, other=-1).to(tl.int32)
+    h_val = tl.load(all_tok_base + h_off, mask=in_hist, other=-1).to(tl.int32)
+    return tl.where(in_draft, d_val, tl.where(in_hist, h_val, -1))
+
+
+@triton.jit
+def _mtp_tail_copy_extend_kernel(
+    draft_tokens_ptr,
+    draft_stride,
+    conf_ptr,
+    conf_stride,
+    idx_mapping_ptr,
+    all_token_ids_ptr,
+    tok_stride,
+    total_len_ptr,
+    neural_steps,
+    total_steps,
+    min_match,
+    match_conf,
+    idle_conf,
+    min_neural_conf,
+    MAX_WINDOW: tl.constexpr,
+    BLOCK_SCAN: tl.constexpr,
+    MAX_SPEC_STEPS: tl.constexpr,
+):
+    """Zero-cost post-neural suffix-copy tail extension into slots [neural_steps, total_steps).
+
+    Never modifies the neural MTP tokens [0, neural_steps), guaranteeing >= neural
+    acceptance on every step while filling up to (total_steps - neural_steps) extra
+    continuation tokens whenever the suffix of (committed_history + neural_drafts)
+    matches an earlier span in the request's own history.
+    """
+    r = tl.program_id(0).to(tl.int64)
+    slot = tl.load(idx_mapping_ptr + r).to(tl.int64)
+    draft_row_base = draft_tokens_ptr + r * draft_stride
+    conf_row_base = conf_ptr + r * conf_stride
+
+    s_offs = tl.arange(0, MAX_SPEC_STEPS).to(tl.int64)
+    in_neural = s_offs < neural_steps
+    in_tail = (s_offs >= neural_steps) & (s_offs < total_steps)
+
+    if min_neural_conf > 0.0:
+        cur_n_conf = tl.load(conf_row_base + s_offs, mask=in_neural, other=0.0)
+        tl.store(
+            conf_row_base + s_offs,
+            tl.maximum(cur_n_conf, min_neural_conf),
+            mask=in_neural,
+        )
+
+    last_neural_tok = tl.load(
+        draft_row_base + tl.maximum(neural_steps - 1, 0),
+        mask=neural_steps > 0,
+        other=0,
+    )
+
+    if slot < 0:
+        tl.store(draft_row_base + s_offs, last_neural_tok, mask=in_tail)
+        tl.store(conf_row_base + s_offs, idle_conf, mask=in_tail)
+        return
+
+    hist_len = tl.load(total_len_ptr + slot).to(tl.int64)
+    virt_len = hist_len + neural_steps
+    if hist_len <= min_match or virt_len < min_match + 1:
+        tl.store(draft_row_base + s_offs, last_neural_tok, mask=in_tail)
+        tl.store(conf_row_base + s_offs, idle_conf, mask=in_tail)
+        return
+
+    all_tok_base = all_token_ids_ptr + slot * tok_stride
+    end_pos = hist_len - 1
+    scan_lanes = tl.arange(0, BLOCK_SCAN).to(tl.int64)
+
+    best_score = tl.full([], -1, dtype=tl.int32)
+    best_anchor = neural_steps
+
+    for anchor_pass in tl.static_range(2):
+        cur_anchor = neural_steps if anchor_pass == 0 else 2
+        req_match = min_match if anchor_pass == 0 else tl.maximum(min_match + 1, 5)
+        can_run = (best_score < 0) & (
+            (anchor_pass == 0) | ((neural_steps > 2) & (hist_len > req_match))
+        )
+        if can_run:
+            cur_virt_len = hist_len + cur_anchor
+            q0 = _load_virt_tok(all_tok_base, draft_row_base, hist_len, cur_virt_len - 1)
+            q1 = _load_virt_tok(all_tok_base, draft_row_base, hist_len, cur_virt_len - 2)
+            q2 = _load_virt_tok(all_tok_base, draft_row_base, hist_len, cur_virt_len - 3)
+            q3 = _load_virt_tok(all_tok_base, draft_row_base, hist_len, cur_virt_len - 4)
+            q4 = _load_virt_tok(all_tok_base, draft_row_base, hist_len, cur_virt_len - 5)
+            q5 = _load_virt_tok(all_tok_base, draft_row_base, hist_len, cur_virt_len - 6)
+            q6 = _load_virt_tok(all_tok_base, draft_row_base, hist_len, cur_virt_len - 7)
+            q7 = _load_virt_tok(all_tok_base, draft_row_base, hist_len, cur_virt_len - 8)
+
+            start_pos = tl.maximum(req_match - 1, end_pos - MAX_WINDOW)
+            pass_best = tl.full([], -1, dtype=tl.int32)
+            for base_pos in range(start_pos, end_pos, BLOCK_SCAN):
+                pos = base_pos + scan_lanes
+                valid = pos < end_pos
+                t0 = tl.load(all_tok_base + pos, mask=valid, other=-2)
+                t1 = tl.load(
+                    all_tok_base + tl.maximum(pos - 1, 0),
+                    mask=valid & (pos >= 1),
+                    other=-2,
+                )
+                m2 = valid & (t0 == q0) & (t1 == q1) & (q1 >= 0)
+                if tl.sum(m2.to(tl.int32), axis=0) > 0:
+                    t2 = tl.load(
+                        all_tok_base + tl.maximum(pos - 2, 0),
+                        mask=m2 & (pos >= 2),
+                        other=-2,
+                    )
+                    c3 = m2 & (t2 == q2) & (q2 >= 0)
+                    t3 = tl.load(
+                        all_tok_base + tl.maximum(pos - 3, 0),
+                        mask=c3 & (pos >= 3),
+                        other=-2,
+                    )
+                    c4 = c3 & (t3 == q3) & (q3 >= 0)
+                    t4 = tl.load(
+                        all_tok_base + tl.maximum(pos - 4, 0),
+                        mask=c4 & (pos >= 4),
+                        other=-2,
+                    )
+                    c5 = c4 & (t4 == q4) & (q4 >= 0)
+                    t5 = tl.load(
+                        all_tok_base + tl.maximum(pos - 5, 0),
+                        mask=c5 & (pos >= 5),
+                        other=-2,
+                    )
+                    c6 = c5 & (t5 == q5) & (q5 >= 0)
+                    t6 = tl.load(
+                        all_tok_base + tl.maximum(pos - 6, 0),
+                        mask=c6 & (pos >= 6),
+                        other=-2,
+                    )
+                    c7 = c6 & (t6 == q6) & (q6 >= 0)
+                    t7 = tl.load(
+                        all_tok_base + tl.maximum(pos - 7, 0),
+                        mask=c7 & (pos >= 7),
+                        other=-2,
+                    )
+                    c8 = c7 & (t7 == q7) & (q7 >= 0)
+
+                    mlen = (
+                        tl.where(m2, 2, 0)
+                        + c3.to(tl.int32)
+                        + c4.to(tl.int32)
+                        + c5.to(tl.int32)
+                        + c6.to(tl.int32)
+                        + c7.to(tl.int32)
+                        + c8.to(tl.int32)
+                    )
+                    ok = mlen >= req_match
+                    cand_score = tl.where(
+                        ok, (mlen << 20) | (pos.to(tl.int32) & 0xFFFFF), -1
+                    )
+                    chunk_best = tl.max(cand_score, axis=0)
+                    pass_best = tl.maximum(pass_best, chunk_best)
+            if pass_best >= 0:
+                best_score = pass_best
+                best_anchor = cur_anchor
+
+    if best_score >= 0:
+        best_pos = (best_score & 0xFFFFF).to(tl.int64)
+        in_kept = s_offs < best_anchor
+        in_fill = (s_offs >= best_anchor) & (s_offs < total_steps)
+        src_idx = best_pos + 1 + (s_offs - best_anchor)
+        has_src = in_fill & (src_idx < hist_len)
+        safe_src = tl.minimum(
+            tl.maximum(src_idx, 0), tl.maximum(hist_len - 1, 0)
+        )
+        copied = tl.load(
+            all_tok_base + safe_src, mask=has_src, other=last_neural_tok
+        ).to(tl.int64)
+        tl.store(
+            draft_row_base + s_offs,
+            tl.where(has_src, copied, last_neural_tok),
+            mask=in_fill,
+        )
+        cur_n_conf = tl.load(conf_row_base + s_offs, mask=in_kept, other=0.0)
+        tl.store(
+            conf_row_base + s_offs,
+            tl.maximum(cur_n_conf, match_conf),
+            mask=in_kept,
+        )
+        tl.store(
+            conf_row_base + s_offs,
+            tl.where(has_src, match_conf, idle_conf),
+            mask=in_fill,
+        )
+    else:
+        tl.store(draft_row_base + s_offs, last_neural_tok, mask=in_tail)
+        tl.store(conf_row_base + s_offs, idle_conf, mask=in_tail)
+
+
+class MTPSpeculator(AutoRegressiveSpeculator):
+    share_mtp_topk_indices: bool = False
+    rollback_qsa_interval_starts: bool = False
+    boundary_checkpoint_capture = None
+    _vp_greedy_stats: bool = False
+    _vp_bf16_weight: torch.Tensor | None = None
+    _req_states: Any = None
+
+    def bind_req_states(self, req_states: Any) -> None:
+        self._req_states = req_states
+
+    def load_draft_model(
+        self,
+        target_model: nn.Module,
+        target_attn_layer_names: set[str],
+    ) -> nn.Module:
+        draft_model = load_eagle_model(target_model, self.vllm_config)
+        spec_config = self.vllm_config.speculative_config
+        draft_hf_config = (
+            spec_config.draft_model_config.hf_text_config
+            if spec_config is not None
+            else None
+        )
+        # Detect index_share_for_mtp_iteration. When True, the proposer
+        # toggles skip_topk so step 0 computes MTP's own indices and
+        # steps 1+ reuse them.
+        self.share_mtp_topk_indices = (
+            self.vllm_config.parallel_config.prefill_context_parallel_size == 1
+            and getattr(draft_hf_config, "index_share_for_mtp_iteration", False)
+            and hasattr(draft_model.model, "set_skip_topk")
+            and hasattr(draft_model.model, "compact_topk_indices")
+        )
+        self.rollback_qsa_interval_starts = hasattr(
+            draft_model.model, "snapshot_qsa_interval_starts"
+        ) and hasattr(draft_model.model, "restore_qsa_interval_starts")
+        self.prefill_outputs_are_compact = hasattr(
+            draft_model.model, "set_prefill_output_indices"
+        ) and getattr(draft_model.model, "supports_mtp_prefill_compaction", True)
+
+        target_head = getattr(target_model, "lm_head", None)
+        if target_head is None and hasattr(target_model, "language_model"):
+            target_head = getattr(target_model.language_model, "lm_head", None)
+        self._setup_vocab_parallel_greedy(draft_model, target_head)
+        self._setup_tail_extension()
+        return draft_model
+
+    def _setup_tail_extension(self) -> None:
+        raw_neural = int(os.environ.get("SPARK_M5_MTP_NEURAL_STEPS", "5"))
+        self._mtp_neural_steps = (
+            raw_neural
+            if 0 < raw_neural < self.num_speculative_steps
+            else self.num_speculative_steps
+        )
+        self._tail_ext_enabled = (
+            os.environ.get("SPARK_M5_TAIL_EXT", "1") != "0"
+            and self._mtp_neural_steps < self.num_speculative_steps
+        )
+        self._tail_ext_min_match = max(
+            2, int(os.environ.get("SPARK_M5_TAIL_EXT_MIN_MATCH", "4"))
+        )
+        self._tail_ext_match_conf = float(
+            os.environ.get("SPARK_M5_TAIL_EXT_MATCH_CONF", "0.94")
+        )
+        self._tail_idle_conf_c1 = float(
+            os.environ.get("SPARK_M5_TAIL_IDLE_CONF_C1", "0.0")
+        )
+        self._tail_idle_conf_multi = float(
+            os.environ.get("SPARK_M5_TAIL_IDLE_CONF_MULTI", "0.0")
+        )
+        self._min_neural_conf_c1 = float(
+            os.environ.get("SPARK_M5_MIN_NEURAL_CONF_C1", "0.75")
+        )
+        self._max_spec_steps_pow2 = max(
+            16, triton.next_power_of_2(max(int(self.num_speculative_steps), 1))
+        )
+        if self._tail_ext_enabled:
+            logger.info_once(
+                "MTP neural-draft + suffix-copy tail extension enabled: "
+                "neural_steps=%d, total_spec_steps=%d, min_match=%d.",
+                self._mtp_neural_steps,
+                self.num_speculative_steps,
+                self._tail_ext_min_match,
+            )
+
+    def _setup_vocab_parallel_greedy(
+        self, draft_model: nn.Module, target_head: nn.Module | None = None
+    ) -> None:
+        self._vp_greedy_stats = False
+        self._vp_bf16_weight = None
+        if os.environ.get("SPARK_M5_VP_DRAFT_GREEDY", "1") == "0":
+            return
+        tp = get_tensor_model_parallel_world_size()
+        head = getattr(draft_model, "lm_head", None)
+        si = getattr(head, "shard_indices", None)
+        processor = getattr(draft_model, "logits_processor", None)
+        if (
+            tp <= 1
+            or si is None
+            or not hasattr(draft_model, "compute_logits_local")
+            or si.num_org_vocab_padding != 0
+            or si.num_added_elements != 0
+            or si.num_org_elements * tp != self.vocab_size
+            or self.vocab_size > (1 << 24)
+            or (
+                processor is not None
+                and (processor.soft_cap is not None or processor.scale != 1.0)
+            )
+        ):
+            return
+
+        self._vp_tp_size = tp
+        self._vp_vocab_start = int(si.org_vocab_start_index)
+        self._vp_local_vocab = int(si.num_org_elements)
+        self._vp_nblk = triton.cdiv(self._vp_local_vocab, _VP_BLOCK)
+        self._vp_padded_nblk = triton.next_power_of_2(self._vp_nblk)
+        self._vp_padded_tp = triton.next_power_of_2(tp)
+        self._vp_cap_rows = 0
+        self._ensure_vp_scratch(max(int(self.max_num_reqs), 64))
+        self._vp_greedy_stats = True
+
+        target_w = getattr(target_head, "weight", None)
+        target_si = getattr(target_head, "shard_indices", None)
+        if (
+            os.environ.get("SPARK_M5_VP_BF16_RESCORE", "1") != "0"
+            and isinstance(target_w, torch.Tensor)
+            and target_w.dtype == torch.bfloat16
+            and target_w.ndim == 2
+            and int(target_w.shape[0]) >= self._vp_local_vocab
+            and int(target_w.shape[1]) == int(self.hidden_size)
+            and hasattr(draft_model, "compute_logits_local_with_normed")
+            and (
+                target_si is None
+                or int(target_si.org_vocab_start_index) == self._vp_vocab_start
+            )
+        ):
+            # Non-owning reference to target_model's already-loaded BF16 lm_head shard (0 extra bytes).
+            self._vp_bf16_weight = target_w
+            self._vp_hidden_size = int(self.hidden_size)
+            logger.info_once(
+                "MTP exact BF16 candidate rescoring enabled (%d candidates/shard x %d cols, 0 extra MiB).",
+                self._vp_nblk,
+                self._vp_hidden_size,
+            )
+
+        logger.info_once(
+            "MTP vocab-parallel greedy drafting enabled: shard [%d, %d) of %d "
+            "(16-byte all-gather instead of full-vocab logits).",
+            si.org_vocab_start_index,
+            si.org_vocab_end_index,
+            self.vocab_size,
+        )
+
+    def _ensure_vp_scratch(self, min_rows: int) -> None:
+        if min_rows <= self._vp_cap_rows:
+            return
+        cap = max(min_rows, 64)
+        nblk = self._vp_nblk
+        tp = self._vp_tp_size
+        dev = self.device
+        self._vp_blk_raw_max = torch.empty((cap, nblk), dtype=torch.float32, device=dev)
+        self._vp_blk_best_id = torch.empty((cap, nblk), dtype=torch.int32, device=dev)
+        self._vp_blk_s_max = torch.empty((cap, nblk), dtype=torch.float32, device=dev)
+        self._vp_blk_s_sum = torch.empty((cap, nblk), dtype=torch.float32, device=dev)
+        self._vp_stats = torch.empty((1, cap, 4), dtype=torch.float32, device=dev)
+        self._vp_shard_maxes = torch.empty((cap, tp), dtype=torch.float32, device=dev)
+        self._vp_shard_sums = torch.empty((cap, tp), dtype=torch.float32, device=dev)
+        self._vp_sampled = torch.empty((cap,), dtype=torch.int64, device=dev)
+        self._vp_cap_rows = cap
+
+    def sample_draft(
+        self,
+        hidden_states: torch.Tensor,
+        sample_src_positions: torch.Tensor,
+        idx_mapping: torch.Tensor,
+        temperature: torch.Tensor,
+        seeds: torch.Tensor,
+        draft_step: torch.Tensor,
+        draft_logits: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if (
+            draft_logits is not None
+            or self.use_local_argmax_reduction
+            or not self._vp_greedy_stats
+        ):
+            return super().sample_draft(
+                hidden_states,
+                sample_src_positions,
+                idx_mapping,
+                temperature,
+                seeds,
+                draft_step,
+                draft_logits,
+            )
+
+        w_bf16 = self._vp_bf16_weight
+        normed: torch.Tensor | None = None
+        if w_bf16 is not None:
+            local_logits, normed = self.model.compute_logits_local_with_normed(
+                hidden_states
+            )
+        else:
+            local_logits = self.model.compute_logits_local(hidden_states)
+
+        rows = int(local_logits.shape[0])
+        if rows == 0:
+            return self._vp_sampled[:0]
+        if rows > self._vp_cap_rows:
+            self._ensure_vp_scratch(rows)
+
+        nblk = self._vp_nblk
+        _vp_greedy_block_kernel[(rows, nblk)](
+            self._vp_blk_raw_max,
+            self._vp_blk_best_id,
+            self._vp_blk_s_max,
+            self._vp_blk_s_sum,
+            local_logits,
+            local_logits.stride(0),
+            idx_mapping,
+            temperature,
+            nblk,
+            self._vp_local_vocab,
+            self._vp_vocab_start,
+            BLOCK_SIZE=_VP_BLOCK,
+        )
+        if w_bf16 is not None and normed is not None:
+            normed_2d = normed.reshape(rows, self._vp_hidden_size)
+            _vp_bf16_rescore_kernel[(rows, nblk)](
+                self._vp_blk_raw_max,
+                self._vp_blk_s_max,
+                self._vp_blk_s_sum,
+                self._vp_blk_best_id,
+                normed_2d,
+                normed_2d.stride(0),
+                w_bf16,
+                w_bf16.stride(0),
+                idx_mapping,
+                temperature,
+                nblk,
+                self._vp_vocab_start,
+                self._vp_local_vocab,
+                HIDDEN_SIZE=self._vp_hidden_size,
+                BLOCK_K=1024,
+                num_warps=4,
+            )
+        stats_slice = self._vp_stats[:, :rows, :]
+        _vp_greedy_reduce_kernel[(rows,)](
+            stats_slice,
+            self._vp_blk_raw_max,
+            self._vp_blk_best_id,
+            self._vp_blk_s_max,
+            self._vp_blk_s_sum,
+            nblk,
+            PADDED_NBLK=self._vp_padded_nblk,
+        )
+        gathered = tensor_model_parallel_all_gather(stats_slice, dim=0)
+        sampled = self._vp_sampled[:rows]
+        shard_maxes = self._vp_shard_maxes[:rows]
+        shard_sums = self._vp_shard_sums[:rows]
+        _vp_greedy_combine_kernel[(rows,)](
+            sampled,
+            shard_maxes,
+            shard_sums,
+            gathered,
+            rows,
+            TP_SIZE=self._vp_tp_size,
+            PADDED_TP=self._vp_padded_tp,
+        )
+        if self.acceptance_estimator is not None:
+            self.acceptance_estimator.predict_from_stats(
+                shard_maxes,
+                shard_sums,
+                idx_mapping,
+                draft_step,
+                self.draft_token_confidence_probs,
+            )
+        return sampled
+
+    def _generate_fused_drafts(
+        self,
+        num_reqs: int,
+        num_tokens_padded: int,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+        cudagraph_runtime_mode: Any = None,
+    ) -> None:
+        from vllm.config.compilation import CUDAGraphMode
+
+        if cudagraph_runtime_mode is None:
+            cudagraph_runtime_mode = CUDAGraphMode.NONE
+        neural_cap = getattr(self, "_mtp_neural_steps", self.num_speculative_steps)
+        idx_mapping = self.idx_mapping[:num_reqs]
+        positions = self.input_buffers.positions[:num_reqs]
+        query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
+        attn_groups = (
+            [group for groups in self.attn_groups for group in groups]
+            if attn_metadata is not None
+            else []
+        )
+
+        for step in range(1, neural_cap):
+            self.current_draft_step.fill_(step)
+            self._generate_draft(
+                num_reqs,
+                num_tokens_padded,
+                attn_metadata,
+                slot_mappings,
+                num_tokens_across_dp,
+                cudagraph_runtime_mode,
+            )
+            if (
+                step < neural_cap - 1
+                and attn_metadata is not None
+                and self.advance_draft_positions
+            ):
+                self.block_tables.compute_slot_mappings(
+                    idx_mapping,
+                    query_start_loc,
+                    positions,
+                    num_tokens_padded,
+                )
+                for attn_group in attn_groups:
+                    attn_group.update_draft_decode_metadata(attn_metadata)
+
+    @torch.inference_mode()
+    def propose(
+        self,
+        input_batch: Any,
+        attn_metadata: dict[str, Any],
+        slot_mappings: dict[str, torch.Tensor],
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        last_sampled: torch.Tensor,
+        next_prefill_tokens: torch.Tensor,
+        temperature: torch.Tensor,
+        seeds: torch.Tensor,
+        dp_sync: Any = None,
+        num_speculative_tokens: int | None = None,
+        dummy_run: bool = False,
+        skip_attn_for_dummy_run: bool = False,
+        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        is_profile: bool = False,
+    ) -> torch.Tensor:
+        target_steps = (
+            self.num_speculative_steps
+            if num_speculative_tokens is None
+            else num_speculative_tokens
+        )
+        neural_cap = getattr(self, "_mtp_neural_steps", self.num_speculative_steps)
+        if target_steps <= 1:
+            return super().propose(
+                input_batch,
+                attn_metadata,
+                slot_mappings,
+                last_hidden_states,
+                aux_hidden_states,
+                num_sampled,
+                num_rejected,
+                last_sampled,
+                next_prefill_tokens,
+                temperature,
+                seeds,
+                dp_sync=dp_sync,
+                num_speculative_tokens=target_steps,
+                dummy_run=dummy_run,
+                skip_attn_for_dummy_run=skip_attn_for_dummy_run,
+                mm_inputs=mm_inputs,
+                is_profile=is_profile,
+            )
+
+        inner_steps = (
+            self.num_speculative_steps
+            if self.use_fused_multi_step_decode
+            else min(target_steps, neural_cap)
+        )
+        if dummy_run or is_profile or target_steps <= neural_cap:
+            out = super().propose(
+                input_batch,
+                attn_metadata,
+                slot_mappings,
+                last_hidden_states,
+                aux_hidden_states,
+                num_sampled,
+                num_rejected,
+                last_sampled,
+                next_prefill_tokens,
+                temperature,
+                seeds,
+                dp_sync=dp_sync,
+                num_speculative_tokens=inner_steps,
+                dummy_run=dummy_run,
+                skip_attn_for_dummy_run=skip_attn_for_dummy_run,
+                mm_inputs=mm_inputs,
+                is_profile=is_profile,
+            )
+            return out[:, :target_steps]
+
+        super().propose(
+            input_batch,
+            attn_metadata,
+            slot_mappings,
+            last_hidden_states,
+            aux_hidden_states,
+            num_sampled,
+            num_rejected,
+            last_sampled,
+            next_prefill_tokens,
+            temperature,
+            seeds,
+            dp_sync=dp_sync,
+            num_speculative_tokens=inner_steps,
+            dummy_run=False,
+            skip_attn_for_dummy_run=False,
+            mm_inputs=mm_inputs,
+            is_profile=False,
+        )
+        num_reqs = int(input_batch.num_reqs)
+        if num_reqs <= 0:
+            return self.draft_tokens[:0, :target_steps]
+
+        idle_conf = (
+            self._tail_idle_conf_c1 if num_reqs == 1 else self._tail_idle_conf_multi
+        )
+        min_neural_conf = self._min_neural_conf_c1 if num_reqs == 1 else 0.0
+
+        if (
+            not input_batch.has_prefill
+            and self._tail_ext_enabled
+            and self._req_states is not None
+        ):
+            all_tok = self._req_states.all_token_ids.gpu
+            tot_len = self._req_states.total_len.gpu
+            _mtp_tail_copy_extend_kernel[(num_reqs,)](
+                self.draft_tokens,
+                self.draft_tokens.stride(0),
+                self.draft_token_confidence_probs,
+                self.draft_token_confidence_probs.stride(0),
+                input_batch.idx_mapping,
+                all_tok,
+                all_tok.stride(0),
+                tot_len,
+                neural_cap,
+                target_steps,
+                self._tail_ext_min_match,
+                self._tail_ext_match_conf,
+                idle_conf,
+                min_neural_conf,
+                MAX_WINDOW=16384,
+                BLOCK_SCAN=128,
+                MAX_SPEC_STEPS=self._max_spec_steps_pow2,
+                num_warps=4,
+            )
+        else:
+            self.draft_tokens[:num_reqs, neural_cap:target_steps] = self.draft_tokens[
+                :num_reqs, neural_cap - 1 : neural_cap
+            ]
+            if min_neural_conf > 0.0:
+                self.draft_token_confidence_probs[:num_reqs, :neural_cap].clamp_(
+                    min=min_neural_conf
+                )
+            self.draft_token_confidence_probs[:num_reqs, neural_cap:target_steps] = (
+                idle_conf
+            )
+        return self.draft_tokens[:num_reqs, :target_steps]
+
+    def on_prefill_begin(self, num_reqs: int) -> None:
+        # Step 0 computes its own top-k. Unconditional, so a step that died
+        # midway cannot leave reuse mode on.
+        if self.share_mtp_topk_indices:
+            self.model.model.set_skip_topk(False)
+        if self.prefill_outputs_are_compact:
+            self.model.model.set_prefill_output_indices(
+                self.last_token_indices[:num_reqs]
+            )
+
+    def on_prefill_end(self, num_reqs: int) -> None:
+        if self.boundary_checkpoint_capture is not None:
+            state, idx_mapping, capture = self.boundary_checkpoint_capture
+            state.capture_draft(idx_mapping, capture)
+        # Step 0 (prefill) wrote topk indices for every query token in the
+        # multi-token batch. Compact them down to each request's last token so
+        # steps 1+ can reuse them from the shared buffer.
+        if self.share_mtp_topk_indices and self.num_speculative_steps > 1:
+            self.model.model.compact_topk_indices(self.last_token_indices[:num_reqs])
+        if self.prefill_outputs_are_compact:
+            self.model.model.set_prefill_output_indices(None)
+
+    def on_multi_step_decode_begin(self, num_reqs: int) -> None:
+        if self.rollback_qsa_interval_starts:
+            self.model.model.snapshot_qsa_interval_starts()
+        # Switch to reuse mode so draft steps 1+ skip the indexer op and read
+        # the indices that step 0 wrote into the shared buffer.
+        if self.share_mtp_topk_indices:
+            self.model.model.set_skip_topk(True)
+
+    def on_multi_step_decode_end(self, num_reqs: int) -> None:
+        if self.rollback_qsa_interval_starts:
+            self.model.model.restore_qsa_interval_starts()
+        if self.share_mtp_topk_indices:
+            self.model.model.set_skip_topk(False)
