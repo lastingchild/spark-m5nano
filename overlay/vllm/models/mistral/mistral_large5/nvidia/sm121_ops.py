@@ -135,6 +135,17 @@ def ensure_sm121_ops_loaded() -> bool:
     ) -> None:
         return None
 
+    @torch.library.register_fake("m5nano_sm121::sparse_mqa_fp8_decode")
+    def _sparse_mqa_fp8_decode_fake(
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        indices: torch.Tensor,
+        topk_length: torch.Tensor | None,
+        out: torch.Tensor,
+        sm_scale: float,
+    ) -> None:
+        return None
+
     logger.info("Loaded SM121 native CUDA ops from %s", so_path)
     _LOADED = True
     return True

@@ -1,0 +1,805 @@
+diff --git a/sparknet/oneshot/_device.py b/sparknet/oneshot/_device.py
+index 814467a..74f8d29 100644
+--- a/sparknet/oneshot/_device.py
++++ b/sparknet/oneshot/_device.py
+@@ -38,6 +38,9 @@ FUNCTIONS = (
+     "roce_trap",
+     "roce_ptr",
+     "roce_copy_pack",
++    "roce_st_relaxed_sys_pack",
++    "roce_stage_sys_pack",
++    "roce_wait_flags_backoff",
+     "roce_doorbell",
+     "roce_doorbell_exchange",
+     "roce_wait_flags",
+@@ -215,6 +218,15 @@ __device__ __forceinline__ void roce_copy_pack(const void *src, void *dst) {
+     roce_st_global_pack(dst, roce_ld_global_pack(src));
+ }
+ 
++__device__ __forceinline__ void roce_st_relaxed_sys_pack(void *dst, roce_pack p) {
++    asm volatile("st.relaxed.sys.global.v4.u32 [%0], {%1, %2, %3, %4};"
++                 :: "l"(dst), "r"(p.w[0]), "r"(p.w[1]), "r"(p.w[2]), "r"(p.w[3]) : "memory");
++}
++
++__device__ __forceinline__ void roce_stage_sys_pack(const void *src, void *dst) {
++    roce_st_relaxed_sys_pack(dst, roce_ld_global_pack(src));
++}
++
+ // Conversions: round-to-nearest-even packing of the float32 sums.
+ __device__ __forceinline__ float roce_u32_as_f32(roce_u32 w) { return __uint_as_float(w); }
+ __device__ __forceinline__ roce_u32 roce_f32_as_u32(float f) { return __float_as_uint(f); }
+@@ -322,6 +334,80 @@ __device__ __forceinline__ void roce_wait_flags(int tidx, const roce_byte *flags
+ 
+ // Wait until a device-memory word equals seq (gpu scope), bounded by the
+ // control record's timeout like the flag waits; a timed-out wait stops the GPU.
++__device__ __forceinline__ roce_u32 roce_wait_until_eq_acquire_sys_backoff(const void *p, roce_u32 expected,
++                                                                           const roce_byte *ctrl) {
++    unsigned long long start = 0ull, limit = 0ull;
++    for (roce_u32 polls = 1u;; polls++) {
++        roce_u32 seen;
++        asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(seen) : "l"(p) : "memory");
++        if (seen == expected) {
++            return 0u;
++        }
++        if ((polls & 63u) == 0u) {
++            unsigned long long now = roce_globaltimer();
++            if (start == 0ull) {
++                start = now;
++                limit = 1000ull * (unsigned long long)roce_ld_relaxed_sys_u32(ctrl + ROCE_CTRL_TIMEOUT_US);
++            } else if (now - start >= limit) {
++                roce_u32 waited = (roce_u32)((now - start) / 1000ull);
++                return waited == 0u ? 1u : waited;
++            }
++        }
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
++        if (polls > 8u) {
++            roce_u32 sleep_ns = (polls < 64u) ? 16u : ((polls < 256u) ? 256u : 1024u);
++            __nanosleep(sleep_ns);
++        }
++#endif
++    }
++}
++
++__device__ __forceinline__ void roce_wait_flags_backoff(int tidx, const roce_byte *flags, roce_u32 seq,
++                                                        roce_byte *ctrl, roce_byte *trace_record,
++                                                        roce_u32 nbytes) {
++    if (tidx < ROCE_WORLD * ROCE_HCA_COUNT) {
++        int peer = tidx / ROCE_HCA_COUNT;
++        int hca = tidx - peer * ROCE_HCA_COUNT;
++        bool active = peer != ROCE_RANK;
++#if ROCE_NEIGHBOR_LANES != ROCE_HCA_COUNT
++        active = active && ((peer == (ROCE_RANK + 2) % ROCE_WORLD) || (hca < ROCE_NEIGHBOR_LANES));
++#endif
++#if ROCE_SINGLE_LANE_MAX_BYTES > 0
++        if (nbytes <= (roce_u32)ROCE_SINGLE_LANE_MAX_BYTES) {
++#if ROCE_RING4
++            active = active && (hca < ((peer == (ROCE_RANK + 2) % ROCE_WORLD) ? 2 : 1));
++#else
++            active = active && (hca == 0);
++#endif
++        }
++#endif
++        if (active) {
++            long long slot = (long long)(seq & 1u);
++            const roce_byte *flag = flags + (((long long)peer * ROCE_SLOTS + slot) * ROCE_HCA_COUNT + hca) * ROCE_FLAG_STRIDE;
++            roce_u32 waited = roce_wait_until_eq_acquire_sys_backoff(flag, seq, ctrl);
++#if ROCE_TRACE
++            if (trace_record != nullptr && waited == 0u) {
++                roce_trace_store(trace_record, ROCE_TRACE_W_FLAGS + peer * ROCE_HCA_COUNT + hca, roce_globaltimer());
++            }
++#endif
++            if (waited != 0u) {
++                roce_st_relaxed_sys_u32(ctrl + 12, (roce_u32)peer);
++                roce_st_relaxed_sys_u32(ctrl + 24, (roce_u32)hca);
++                roce_st_relaxed_sys_u32(ctrl + ROCE_CTRL_WAITED_US, waited);
++                roce_fence_sc_sys();
++                roce_st_relaxed_sys_u32(ctrl + 8, seq);
++                roce_fence_sc_sys();
++                roce_trap();
++            }
++        }
++    }
++}
++
++__device__ __forceinline__ void roce_wait_flags_backoff(int tidx, const roce_byte *flags, roce_u32 seq,
++                                                        roce_byte *ctrl, roce_u32 nbytes) {
++    roce_wait_flags_backoff(tidx, flags, seq, ctrl, nullptr, nbytes);
++}
++
+ __device__ __forceinline__ void roce_wait_device_eq(const void *word, roce_u32 seq, const roce_byte *ctrl) {
+     unsigned long long start = 0ull, limit = 0ull;
+     for (roce_u32 polls = 1u;; polls++) {
+diff --git a/sparknet/oneshot/_kernels.py b/sparknet/oneshot/_kernels.py
+index 6bb8156..3810054 100644
+--- a/sparknet/oneshot/_kernels.py
++++ b/sparknet/oneshot/_kernels.py
+@@ -94,6 +94,13 @@ def reduce_launcher(*key) -> Callable[..., None]:
+     return get_launcher(*key)
+ 
+ 
++def split_reduce_launcher(*key) -> Callable[..., None]:
++    """The compiled 3-phase multi-CTA all-reduce launcher for >32 KiB payloads."""
++    from ._oneshot_split_tilelang import get_split_launcher
++
++    return get_split_launcher(*key)
++
++
+ def gather_launcher(*key) -> Callable[..., None]:
+     """The compiled all-gather launcher for ``key`` (world, rank, geometry)."""
+     from ._allgather_tilelang import get_launcher
+@@ -141,4 +148,5 @@ __all__ = [
+     "p2p_send_launcher",
+     "reduce_launcher",
+     "reducescatter_launcher",
++    "split_reduce_launcher",
+ ]
+diff --git a/sparknet/oneshot/_oneshot_split_tilelang.py b/sparknet/oneshot/_oneshot_split_tilelang.py
+new file mode 100644
+index 0000000..31d8f2c
+--- /dev/null
++++ b/sparknet/oneshot/_oneshot_split_tilelang.py
+@@ -0,0 +1,406 @@
++"""Split-phase multi-CTA TileLang kernels for >32 KiB RoCE one-shot all-reduce.
++
++Splits medium/large one-shot all-reduce payloads (`>= SPARKNET_MULTI_CTA_MIN_BYTES`,
++default 32769 bytes) into three sequential launches on the same CUDA stream:
++  1. `oneshot_stage_multi` (`grid_x` CTAs x 256 threads): system-scope relaxed
++     staging into the pinned send slot and proxy doorbell ring, then immediate
++     CTA exit so all SMs are freed while RDMA is in flight.
++  2. `oneshot_wait_flags` (1 CTA x 32 threads): single-warp completion wait with
++     exponential `__nanosleep` backoff (<0.07% of GB10 warp slots, zero C2C
++     coherency contention against NIC RDMA writes).
++  3. `oneshot_reduce_multi` (`grid_x` CTAs x 256 threads): fixed-rank-order FP32
++     accumulation with RNE packing and free-running epoch advance (`roce_tail`).
++
++Fully compatible with RoCE proxy ABI v10, free-running per-grid-class counters,
++and FULL CUDA Graph capture. No postponed annotations (`T.prim_func` requirement).
++"""
++
++import functools
++import logging
++import time
++from typing import Callable
++
++from . import trace as _trace
++from ._device import PACK_BYTES, default_single_lane_max_bytes, render_source
++from ._freeze import raise_if_kernel_resolution_frozen
++from ._kernels import Launch
++from ._oneshot_tilelang import _DTYPE_PACK_ELEMS, _REDUCE_FUNCTION, _lanes, _pass_configs, _resident_blocks
++
++logger = logging.getLogger(__name__)
++
++DEFAULT_SPLIT_THREADS = 256
++_PREPARED_SPLIT_LAUNCHERS: set[tuple[object, ...]] = set()
++
++
++def _wait_threads(world_size: int, lanes: int) -> int:
++    needed = max(32, int(world_size) * int(lanes))
++    return ((needed + 31) // 32) * 32
++
++
++def _build_stage(world_size: int, rank: int, threads: int, slots: int, flag_stride: int,
++                 hca_count: int, ring4: bool, traced: bool = False):
++    import tilelang
++    import tilelang.language as T
++
++    lanes, neighbor_lanes = _lanes(hca_count, ring4)
++    source = render_source(
++        world_size=world_size,
++        rank=rank,
++        slots=slots,
++        flag_stride=flag_stride,
++        hca_count=lanes,
++        neighbor_lanes=neighbor_lanes,
++        trace=_trace.device_defines() if traced else None,
++        ring4=ring4,
++        single_lane_max_bytes=default_single_lane_max_bytes(hca_count, ring4),
++    )
++    resident = _resident_blocks(threads)
++    pack_words = PACK_BYTES // 4
++    w_doorbell = _trace.W_DOORBELL
++
++    @tilelang.jit(pass_configs=_pass_configs())
++    def program():
++        n_in, n_counters = T.dynamic("n_in, n_counters")
++
++        @T.prim_func
++        def oneshot_stage_multi(
++            inp: T.Tensor((n_in,), T.int32),
++            counters: T.Tensor((n_counters,), T.int32),
++            region_base: T.int64,
++            size_packs: T.int32,
++            nbytes: T.int32,
++            send_off: T.int32,
++            ctrl_off: T.int32,
++            slot_bytes: T.int32,
++            stage_index: T.int32,
++            rung_index: T.int32,
++            grid_x: T.int32,
++            trace_base: T.int64,
++        ):
++            with T.Kernel(grid_x, threads=threads) as bx:
++                T.annotate_min_blocks_per_sm(resident)
++                T.import_source(source)
++                T.pdl_sync()
++                tx = T.get_thread_binding()
++                epoch = T.alloc_var(T.uint32)
++                epoch = T.call_extern("roce_ld_relaxed_gpu_u32", T.address_of(counters[0]), dtype=T.uint32)
++                seq = T.alloc_var(T.uint32)
++                seq = epoch + T.uint32(1)
++                slot = T.alloc_var(T.int32)
++                slot = T.cast(seq & T.uint32(1), T.int32)
++                send_slot = T.alloc_var(T.int32)
++                send_slot = send_off + slot * slot_bytes
++                index = T.alloc_var(T.int32)
++                index = bx * threads + tx
++                stride = T.alloc_var(T.int32)
++                stride = grid_x * threads
++                if traced:
++                    if bx == 0:
++                        if tx == 0:
++                            T.call_extern(
++                                "roce_trace_begin",
++                                trace_base,
++                                seq,
++                                T.cast(nbytes, T.uint32),
++                                T.cast(grid_x, T.uint32),
++                                dtype="handle",
++                            )
++                count = T.alloc_var(T.int32)
++                count = T.max(0, (size_packs - index + stride - 1) // stride)
++                for i in T.serial(count):
++                    pack = index + i * stride
++                    T.call_extern(
++                        "roce_stage_sys_pack",
++                        T.address_of(inp[pack * pack_words]),
++                        T.call_extern("roce_ptr", region_base + T.cast(send_slot + pack * PACK_BYTES, T.int64), dtype="handle"),
++                        dtype="handle",
++                    )
++                T.sync_threads()
++                if tx == 0:
++                    rang = T.alloc_var(T.uint32)
++                    rang = T.call_extern(
++                        "roce_doorbell",
++                        T.address_of(counters[stage_index]),
++                        T.cast(grid_x, T.uint32),
++                        T.call_extern("roce_ptr", region_base + T.cast(ctrl_off, T.int64), dtype="handle"),
++                        T.cast(nbytes, T.uint32),
++                        seq,
++                        dtype=T.uint32,
++                    )
++                    if rang != T.uint32(0):
++                        T.call_extern("roce_st_release_gpu_u32", T.address_of(counters[rung_index]), seq, dtype="handle")
++                        if traced:
++                            T.call_extern("roce_trace_stamp", trace_base, seq, w_doorbell, dtype="handle")
++
++        return oneshot_stage_multi
++
++    return program
++
++
++def _build_wait(world_size: int, rank: int, slots: int, flag_stride: int,
++                hca_count: int, ring4: bool, traced: bool = False):
++    import tilelang
++    import tilelang.language as T
++
++    lanes, neighbor_lanes = _lanes(hca_count, ring4)
++    w_threads = _wait_threads(world_size, lanes)
++    source = render_source(
++        world_size=world_size,
++        rank=rank,
++        slots=slots,
++        flag_stride=flag_stride,
++        hca_count=lanes,
++        neighbor_lanes=neighbor_lanes,
++        trace=_trace.device_defines() if traced else None,
++        ring4=ring4,
++        single_lane_max_bytes=default_single_lane_max_bytes(hca_count, ring4),
++    )
++    w_wait_done = _trace.W_WAIT_DONE
++
++    @tilelang.jit(pass_configs=_pass_configs())
++    def program():
++        n_counters = T.dynamic("n_counters")
++
++        @T.prim_func
++        def oneshot_wait_flags(
++            counters: T.Tensor((n_counters,), T.int32),
++            region_base: T.int64,
++            nbytes: T.int32,
++            flag_off: T.int32,
++            ctrl_off: T.int32,
++            arrival_index: T.int32,
++            trace_base: T.int64,
++        ):
++            with T.Kernel(1, threads=w_threads) as _bx:
++                T.annotate_min_blocks_per_sm(1)
++                T.import_source(source)
++                tx = T.get_thread_binding()
++                epoch = T.alloc_var(T.uint32)
++                epoch = T.call_extern("roce_ld_relaxed_gpu_u32", T.address_of(counters[0]), dtype=T.uint32)
++                seq = T.alloc_var(T.uint32)
++                seq = epoch + T.uint32(1)
++                if traced:
++                    T.call_extern(
++                        "roce_wait_flags_backoff",
++                        tx,
++                        T.call_extern("roce_ptr", region_base + T.cast(flag_off, T.int64), dtype="handle"),
++                        seq,
++                        T.call_extern("roce_ptr", region_base + T.cast(ctrl_off, T.int64), dtype="handle"),
++                        T.call_extern("roce_trace_record", trace_base, seq, dtype="handle"),
++                        T.cast(nbytes, T.uint32),
++                        dtype="handle",
++                    )
++                else:
++                    T.call_extern(
++                        "roce_wait_flags_backoff",
++                        tx,
++                        T.call_extern("roce_ptr", region_base + T.cast(flag_off, T.int64), dtype="handle"),
++                        seq,
++                        T.call_extern("roce_ptr", region_base + T.cast(ctrl_off, T.int64), dtype="handle"),
++                        T.cast(nbytes, T.uint32),
++                        dtype="handle",
++                    )
++                T.sync_threads()
++                if tx == 0:
++                    T.call_extern("roce_st_release_gpu_u32", T.address_of(counters[arrival_index]), seq, dtype="handle")
++                    if traced:
++                        T.call_extern("roce_trace_stamp", trace_base, seq, w_wait_done, dtype="handle")
++
++        return oneshot_wait_flags
++
++    return program
++
++
++def _build_reduce(dtype_name: str, world_size: int, rank: int, threads: int, slots: int, flag_stride: int,
++                  hca_count: int, ring4: bool, traced: bool = False):
++    import tilelang
++    import tilelang.language as T
++
++    lanes, neighbor_lanes = _lanes(hca_count, ring4)
++    source = render_source(
++        world_size=world_size,
++        rank=rank,
++        slots=slots,
++        flag_stride=flag_stride,
++        hca_count=lanes,
++        neighbor_lanes=neighbor_lanes,
++        trace=_trace.device_defines() if traced else None,
++        ring4=ring4,
++        single_lane_max_bytes=default_single_lane_max_bytes(hca_count, ring4),
++    )
++    reduce_pack = _REDUCE_FUNCTION[dtype_name]
++    resident = _resident_blocks(threads)
++    w_end = _trace.W_END
++
++    @tilelang.jit(pass_configs=_pass_configs())
++    def program():
++        n_in, n_out, n_counters = T.dynamic("n_in, n_out, n_counters")
++
++        @T.prim_func
++        def oneshot_reduce_multi(
++            inp: T.Tensor((n_in,), T.int32),
++            out: T.Tensor((n_out,), T.int32),
++            counters: T.Tensor((n_counters,), T.int32),
++            region_base: T.int64,
++            size_packs: T.int32,
++            recv_off: T.int32,
++            slot_bytes: T.int32,
++            tail_index: T.int32,
++            grid_x: T.int32,
++            trace_base: T.int64,
++        ):
++            with T.Kernel(grid_x, threads=threads) as bx:
++                T.annotate_min_blocks_per_sm(resident)
++                T.import_source(source)
++                tx = T.get_thread_binding()
++                epoch = T.alloc_var(T.uint32)
++                epoch = T.call_extern("roce_ld_relaxed_gpu_u32", T.address_of(counters[0]), dtype=T.uint32)
++                seq = T.alloc_var(T.uint32)
++                seq = epoch + T.uint32(1)
++                T.pdl_trigger()
++                index = T.alloc_var(T.int32)
++                index = bx * threads + tx
++                stride = T.alloc_var(T.int32)
++                stride = grid_x * threads
++                count = T.alloc_var(T.int32)
++                count = T.max(0, (size_packs - index + stride - 1) // stride)
++                for i in T.serial(count):
++                    pack = index + i * stride
++                    T.call_extern(
++                        reduce_pack,
++                        T.address_of(inp[0]),
++                        T.call_extern("roce_ptr", region_base + T.cast(recv_off, T.int64), dtype="handle"),
++                        T.cast(slot_bytes, T.int64),
++                        seq,
++                        T.address_of(out[0]),
++                        T.cast(pack, T.int64) * PACK_BYTES,
++                        dtype="handle",
++                    )
++                T.call_extern("roce_fence_sc_gpu", dtype="handle")
++                T.sync_threads()
++                if tx == 0:
++                    last = T.alloc_var(T.uint32)
++                    last = T.call_extern(
++                        "roce_tail",
++                        T.address_of(counters[tail_index]),
++                        T.cast(grid_x, T.uint32),
++                        T.address_of(counters[0]),
++                        seq,
++                        dtype=T.uint32,
++                    )
++                    if traced:
++                        if last != T.uint32(0):
++                            T.call_extern("roce_trace_stamp", trace_base, seq, w_end, dtype="handle")
++
++        return oneshot_reduce_multi
++
++    return program
++
++
++@functools.cache
++def _stage_kernel(world_size: int, rank: int, threads: int, slots: int, flag_stride: int,
++                  hca_count: int, device_index: int, ring4: bool = False, trace: bool = False):
++    del device_index
++    return _build_stage(world_size, rank, threads, slots, flag_stride, hca_count, ring4, bool(trace))()
++
++
++@functools.cache
++def _wait_kernel(world_size: int, rank: int, slots: int, flag_stride: int,
++                 hca_count: int, device_index: int, ring4: bool = False, trace: bool = False):
++    del device_index
++    return _build_wait(world_size, rank, slots, flag_stride, hca_count, ring4, bool(trace))()
++
++
++def _process_key(dtype_name, world_size, rank, threads, slots, flag_stride, hca_count, device_index, ring4=False,
++                 trace=False):
++    return (
++        str(dtype_name),
++        int(world_size),
++        int(rank),
++        int(threads),
++        int(slots),
++        int(flag_stride),
++        int(hca_count),
++        int(device_index),
++        bool(ring4),
++        bool(trace),
++    )
++
++
++def is_split_launcher_prepared(*key) -> bool:
++    return _process_key(*key) in _PREPARED_SPLIT_LAUNCHERS
++
++
++@functools.cache
++def get_split_launcher(
++    dtype_name: str,
++    world_size: int,
++    rank: int,
++    threads: int,
++    slots: int,
++    flag_stride: int,
++    hca_count: int,
++    device_index: int,
++    ring4: bool = False,
++    trace: bool = False,
++) -> Callable[[Launch], None]:
++    """Compile the 3-phase split multi-CTA launcher once and return it."""
++    if dtype_name not in _DTYPE_PACK_ELEMS:
++        raise ValueError(f"unsupported RoCE split one-shot dtype {dtype_name!r}")
++    lanes, _ = _lanes(hca_count, ring4)
++    if trace and int(world_size) * lanes > _trace.MAX_FLAG_WORDS:
++        raise ValueError(f"the trace record holds {_trace.MAX_FLAG_WORDS} peer lanes, got {int(world_size) * lanes}")
++    process_key = _process_key(
++        dtype_name, world_size, rank, threads, slots, flag_stride, hca_count, device_index, ring4, trace
++    )
++    cache_key = process_key[:7] + process_key[8:]
++    raise_if_kernel_resolution_frozen("tilelang.jit", target="oneshot_split_allreduce", cache_key=cache_key)
++    started = time.monotonic()
++    stage_k = _stage_kernel(world_size, rank, threads, slots, flag_stride, hca_count, device_index, ring4, bool(trace))
++    wait_k = _wait_kernel(world_size, rank, slots, flag_stride, hca_count, device_index, ring4, bool(trace))
++    reduce_k = _build_reduce(dtype_name, world_size, rank, threads, slots, flag_stride, hca_count, ring4, bool(trace))()
++    logger.info("compiled tilelang oneshot.split_allreduce %s in %.1f s", cache_key, time.monotonic() - started)
++
++    def run(launch: Launch) -> None:
++        region_ptr = int(launch.region.data_ptr())
++        stage_k(
++            launch.input,
++            launch.counters,
++            region_ptr,
++            int(launch.size_packs),
++            int(launch.nbytes),
++            int(launch.send_off),
++            int(launch.ctrl_off),
++            int(launch.slot_bytes),
++            int(launch.stage_index),
++            int(launch.rung_index),
++            int(launch.grid_x),
++            int(launch.trace_base),
++        )
++        wait_k(
++            launch.counters,
++            region_ptr,
++            int(launch.nbytes),
++            int(launch.flag_off),
++            int(launch.ctrl_off),
++            int(launch.arrival_index),
++            int(launch.trace_base),
++        )
++        reduce_k(
++            launch.input,
++            launch.output,
++            launch.counters,
++            region_ptr,
++            int(launch.size_packs),
++            int(launch.recv_off),
++            int(launch.slot_bytes),
++            int(launch.tail_index),
++            int(launch.grid_x),
++            int(launch.trace_base),
++        )
++
++    _PREPARED_SPLIT_LAUNCHERS.add(process_key)
++    return run
++
++
++__all__ = ["DEFAULT_SPLIT_THREADS", "get_split_launcher", "is_split_launcher_prepared"]
+diff --git a/sparknet/oneshot/runtime.py b/sparknet/oneshot/runtime.py
+index b13d92f..b9f4e32 100644
+--- a/sparknet/oneshot/runtime.py
++++ b/sparknet/oneshot/runtime.py
+@@ -52,6 +52,7 @@ from ._kernels import (
+     kernel_setting_problems,
+     reduce_launcher,
+     reducescatter_launcher,
++    split_reduce_launcher,
+ )
+ from ._proxy import Layout, Proxy, load as _load_proxy_library, wake_all as _wake_proxies
+ 
+@@ -67,6 +68,9 @@ DEFAULT_MAX_SIZE = 2 * 1024 * 1024
+ DEFAULT_MAX_GATHER_BYTES = 16 * 1024 * 1024
+ DEFAULT_THREADS = 512
+ DEFAULT_BLOCKS = 64
++DEFAULT_SPLIT_THREADS = 256
++DEFAULT_MULTI_CTA_MIN_BYTES = 32769
++DEFAULT_MULTI_CTA_GRID = 16
+ # Polls of a peer flag before the kernel gives up (each poll is a system-scope
+ # load of host memory, roughly a microsecond): about 20 s.
+ # A collective wait that sees no peer for this long stops the GPU. It is the
+@@ -403,6 +407,29 @@ def _align_up(value: int, alignment: int) -> int:
+     return (int(value) + alignment - 1) // alignment * alignment
+ 
+ 
++def _multi_cta_settings(max_blocks: int, environ: Optional[Mapping[str, str]] = None) -> tuple[bool, int, int]:
++    """Parse SPARKNET_MULTI_CTA* (>32 KiB split-phase multi-CTA AllReduce policy)."""
++    env = os.environ if environ is None else environ
++    raw_on = env.get("SPARKNET_MULTI_CTA", "1").strip().lower()
++    if raw_on in ("0", "n", "no", "off", "false"):
++        return False, 0, 1
++    raw_min = env.get("SPARKNET_MULTI_CTA_MIN_BYTES", "").strip()
++    min_bytes = max(4096, int(raw_min)) if raw_min else DEFAULT_MULTI_CTA_MIN_BYTES
++    raw_grid = (env.get("SPARKNET_MULTI_CTA_GRID") or env.get("SPARKNET_MULTI_CTA_MAX_GRID") or "").strip()
++    req_grid = int(raw_grid) if raw_grid else DEFAULT_MULTI_CTA_GRID
++    req_grid = max(2, min(int(max_blocks), req_grid))
++    pow2_grid = 1 << (req_grid.bit_length() - 1)
++    if pow2_grid < 2:
++        return False, min_bytes, 1
++    return True, min_bytes, pow2_grid
++
++
++def _split_grid_blocks(size_packs: int, split_threads: int, max_split_grid: int) -> int:
++    """Choose a power-of-two CTA count up to ``max_split_grid`` for split-phase AllReduce."""
++    required = max(1, (int(size_packs) + int(split_threads) - 1) // int(split_threads))
++    return min(1 << (required - 1).bit_length(), int(max_split_grid))
++
++
+ def _grid_blocks(size_packs: int, threads: int, max_blocks: int) -> int:
+     """Choose a power-of-two grid with one 16-byte pack per thread, up to ``max_blocks``.
+ 
+@@ -461,6 +488,7 @@ class RoceOneshotAllReduce:
+         self._lock = threading.Lock()
+         self._proxy: Optional[Any] = None
+         self._launchers: dict[torch.dtype, Callable[..., None]] = {}
++        self._split_launchers: dict[torch.dtype, Callable[..., None]] = {}
+         self._reducescatter_launchers: dict[torch.dtype, Callable[..., None]] = {}
+         self._gather_launcher: Optional[Callable[..., None]] = None
+         self._exchange_launcher: Optional[Callable[..., None]] = None
+@@ -496,6 +524,12 @@ class RoceOneshotAllReduce:
+         self.max_gather_bytes = int(max_gather_bytes)
+         self._threads = int(threads)
+         self._blocks = int(blocks)
++        self._split_threads = min(DEFAULT_SPLIT_THREADS, self._threads)
++        (
++            self._multi_cta_enabled,
++            self._multi_cta_min_bytes,
++            self._multi_cta_grid,
++        ) = _multi_cta_settings(self._blocks)
+         self._counter_classes = self._blocks.bit_length()
+         env_check = (
+             {k: v for k, v in os.environ.items() if k != "SPARKNET_ROCE_GID_INDEX"}
+@@ -630,6 +664,11 @@ class RoceOneshotAllReduce:
+             "timeout_ms": self.timeout_ms,
+             "threads": self._threads,
+             "blocks": self._blocks,
++            "multi_cta": (
++                self._multi_cta_enabled,
++                self._multi_cta_min_bytes,
++                self._multi_cta_grid,
++            ),
+         }
+         statuses = _exchange((error, blob, config), exchange_group)
+         failures = [
+@@ -830,6 +869,21 @@ class RoceOneshotAllReduce:
+             bool(self._trace_base),
+         )
+ 
++    def _split_launcher_key(self, dtype: torch.dtype) -> tuple[object, ...]:
++        """Cache key of the >32 KiB split-phase multi-CTA all-reduce launcher."""
++        return (
++            _DTYPE_NAMES[dtype],
++            self.world_size,
++            self.rank,
++            self._split_threads,
++            self._layout.slots,
++            self._layout.flag_stride,
++            self.stripe_count,
++            self.device.index,
++            self.topology == "ring4",
++            bool(self._trace_base),
++        )
++
+     def _gather_launcher_key(self) -> tuple[object, ...]:
+         """Cache key of the all-gather and exchange launchers."""
+         return (
+@@ -917,12 +971,17 @@ class RoceOneshotAllReduce:
+         num_stages: int = 1,
+         stage_packs: int = 0,
+         max_blocks: int = 0,
++        explicit_grid_blocks: int = 0,
+     ) -> Launch:
+         """The family-neutral description of one collective launch."""
+         size_packs = nbytes // PACK_BYTES
+         eff_packs = stage_packs if stage_packs > 0 else size_packs
+         block_cap = min(self._blocks, max_blocks) if max_blocks > 0 else self._blocks
+-        grid_blocks = _grid_blocks(eff_packs, self._threads, block_cap)
++        grid_blocks = (
++            int(explicit_grid_blocks)
++            if explicit_grid_blocks > 0
++            else _grid_blocks(eff_packs, self._threads, block_cap)
++        )
+         stage_index, tail_index = self._counter_indices(grid_blocks)
+         inp_words = src if raw_words else self._words(src)
+         out_words = dst if raw_words else self._words(dst)
+@@ -958,6 +1017,8 @@ class RoceOneshotAllReduce:
+         with torch.cuda.device(self.device):
+             for dtype in dtypes:
+                 self._reduce_launcher(dtype, capturing=False)
++                if self._multi_cta_enabled:
++                    self._split_reduce_launcher(dtype, capturing=False)
+                 self._reducescatter_launcher(dtype, capturing=False)
+             self._resolve_gather_launcher(capturing=False)
+             self._resolve_exchange_launcher(capturing=False)
+@@ -979,6 +1040,20 @@ class RoceOneshotAllReduce:
+             self._launchers[dtype] = launcher
+         return launcher
+ 
++    def _split_reduce_launcher(self, dtype: torch.dtype, capturing: bool) -> Callable[..., None]:
++        """The compiled split-phase multi-CTA all-reduce launcher for ``dtype``."""
++        launcher = self._split_launchers.get(dtype)
++        if launcher is None:
++            if capturing:
++                raise RuntimeError(
++                    "RoCE split-phase all-reduce dtype was not prepared before CUDA graph capture; call prepare()"
++                )
++            if dtype not in SUPPORTED_DTYPES:
++                raise ValueError(f"unsupported RoCE split-phase all-reduce dtype {dtype}")
++            launcher = split_reduce_launcher(*self._split_launcher_key(dtype))
++            self._split_launchers[dtype] = launcher
++        return launcher
++
+     def _reducescatter_launcher(self, dtype: torch.dtype, capturing: bool) -> Callable[..., None]:
+         """The compiled reduce-scatter launcher for ``dtype``; compiled on first eager use only."""
+         launcher = self._reducescatter_launchers.get(dtype)
+@@ -1059,7 +1134,21 @@ class RoceOneshotAllReduce:
+             with torch.cuda.device(self.device), context:
+                 # Capture state belongs to the target stream, so query it here.
+                 capturing = torch.cuda.is_current_stream_capturing()
+-                launcher = self._reduce_launcher(inp.dtype, capturing)
++                split_grid = (
++                    _split_grid_blocks(
++                        nbytes // PACK_BYTES,
++                        self._split_threads,
++                        self._multi_cta_grid,
++                    )
++                    if self._multi_cta_enabled and nbytes >= self._multi_cta_min_bytes
++                    else 1
++                )
++                use_split = split_grid >= 2
++                launcher = (
++                    self._split_reduce_launcher(inp.dtype, capturing)
++                    if use_split
++                    else self._reduce_launcher(inp.dtype, capturing)
++                )
+                 if out is None:
+                     out = torch.empty_like(inp)
+                 src = inp
+@@ -1072,7 +1161,14 @@ class RoceOneshotAllReduce:
+                     else self._aligned_scratch(1, out)
+                 )
+                 self._order_stream(capturing)
+-                launcher(self._launch(src, dst, nbytes))
++                launcher(
++                    self._launch(
++                        src,
++                        dst,
++                        nbytes,
++                        explicit_grid_blocks=split_grid if use_split else 0,
++                    )
++                )
+                 if dst is not out:
+                     out.copy_(dst)
+                 self._mark_stream(capturing)
+diff --git a/tests/test_oneshot_cpu.py b/tests/test_oneshot_cpu.py
+index 6c6f7ae..562dc28 100644
+--- a/tests/test_oneshot_cpu.py
++++ b/tests/test_oneshot_cpu.py
+@@ -119,7 +119,7 @@ class KernelFamilyTest(unittest.TestCase):
+                     "cvt.f32.bf16", "cvt.f32.f16", "cvt.rn.bf16.f32", "cvt.rn.f16x2.f32"):
+             self.assertIn(ptx, source, ptx)
+         # Every extern the TileLang kernels name exists in the header.
+-        for module_name in ("_oneshot_tilelang.py", "_allgather_tilelang.py", "_reducescatter_tilelang.py", "_exchange_tilelang.py", "_p2p_tilelang.py"):
++        for module_name in ("_oneshot_tilelang.py", "_oneshot_split_tilelang.py", "_allgather_tilelang.py", "_reducescatter_tilelang.py", "_exchange_tilelang.py", "_p2p_tilelang.py"):
+             text = (ROCE / module_name).read_text()
+             for name in sorted(set(re.findall(r'T\.call_extern\("(roce_[a-z0-9_]+)"', text))):
+                 self.assertIn(name, device.FUNCTIONS, (module_name, name))
+@@ -127,7 +127,7 @@ class KernelFamilyTest(unittest.TestCase):
+                 self.assertIn(name, device.FUNCTIONS, (module_name, name))
+ 
+     def test_tilelang_modules_import_without_a_gpu_stack(self):
+-        for module_name in ("_oneshot_tilelang.py", "_allgather_tilelang.py", "_reducescatter_tilelang.py", "_exchange_tilelang.py", "_p2p_tilelang.py", "_kernels.py", "_device.py", "_freeze.py"):
++        for module_name in ("_oneshot_tilelang.py", "_oneshot_split_tilelang.py", "_allgather_tilelang.py", "_reducescatter_tilelang.py", "_exchange_tilelang.py", "_p2p_tilelang.py", "_kernels.py", "_device.py", "_freeze.py"):
+             tree = ast.parse((ROCE / module_name).read_text())
+             top_level = {alias.name.split(".")[0] for node in tree.body if isinstance(node, ast.Import) for alias in node.names}
+             top_level |= {(node.module or "").split(".")[0] for node in tree.body if isinstance(node, ast.ImportFrom) and node.level == 0}
+@@ -142,7 +142,7 @@ class KernelFamilyTest(unittest.TestCase):
+     def test_tilelang_kernels_declare_full_residency(self):
+         # Without a minimum blocks-per-SM bound nvcc spends 54 to 56 registers and the
+         # all-reduce loses ~15 us per launch in a decode step (2026-10-05 profiles).
+-        for module_name in ("_oneshot_tilelang.py", "_allgather_tilelang.py", "_reducescatter_tilelang.py", "_exchange_tilelang.py", "_p2p_tilelang.py"):
++        for module_name in ("_oneshot_tilelang.py", "_oneshot_split_tilelang.py", "_allgather_tilelang.py", "_reducescatter_tilelang.py", "_exchange_tilelang.py", "_p2p_tilelang.py"):
+             text = (ROCE / module_name).read_text()
+             self.assertIn("T.annotate_min_blocks_per_sm(resident)", text, module_name)
+             self.assertIn("_resident_blocks(threads)", text, module_name)
+@@ -557,5 +557,31 @@ class P2PTopologyResolverTest(unittest.TestCase):
+             self.resolve(world_size=3, rank=0, hca_names=None, peer_hca_names={1: ("a",), 2: ("b", "c")})
+ 
+ 
++
++class MultiCtaSplitPolicyTest(unittest.TestCase):
++    def setUp(self):
++        namespace = dict(
++            vars(typing),
++            os=os,
++            DEFAULT_MULTI_CTA_MIN_BYTES=32769,
++            DEFAULT_MULTI_CTA_GRID=16,
++        )
++        _functions(ROCE / "runtime.py", {"_multi_cta_settings", "_split_grid_blocks"}, namespace)
++        self.settings = namespace["_multi_cta_settings"]
++        self.split_grid = namespace["_split_grid_blocks"]
++
++    def test_defaults_and_env_overrides(self):
++        self.assertEqual(self.settings(64, {}), (True, 32769, 16))
++        self.assertEqual(self.settings(64, {"SPARKNET_MULTI_CTA": "0"}), (False, 0, 1))
++        self.assertEqual(
++            self.settings(64, {"SPARKNET_MULTI_CTA_MIN_BYTES": "24576", "SPARKNET_MULTI_CTA_GRID": "8"}),
++            (True, 24576, 8),
++        )
++        # Non-power-of-two grid clamps down to power-of-two so free-running modulo wrap stays exact.
++        self.assertEqual(self.settings(64, {"SPARKNET_MULTI_CTA_MAX_GRID": "24"}), (True, 32769, 16))
++        # M=6 (36 KiB = 2304 packs), M=16 (96 KiB = 6144 packs), M=64 (384 KiB = 24576 packs) -> 16 CTAs.
++        for nbytes in (36864, 98304, 393216):
++            self.assertEqual(self.split_grid(nbytes // 16, 256, 16), 16)
++
+ if __name__ == "__main__":
+     unittest.main()

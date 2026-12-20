@@ -21,6 +21,7 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
 from vllm.models.mistral.mistral_large5.nvidia.indexer import MistralLarge5Indexer
+from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import ensure_sm121_ops_loaded
 from vllm.models.mistral.mistral_large5.nvidia.sp_residual import call_row_parallel
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
@@ -491,6 +492,20 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         self.num_kv_heads = 1
         self.kv_cache_dtype = kv_cache_dtype
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
+        self._use_sm121_sparse_mqa = (
+            self.is_fp8
+            and self.dcp_world_size == 1
+            and 1 <= self.num_heads <= 16
+            and os.environ.get("SPARK_M5_NATIVE_SPARSE_MQA", "1") != "0"
+            and ensure_sm121_ops_loaded()
+            and hasattr(torch.ops.m5nano_sm121, "sparse_mqa_fp8_decode")
+        )
+        if self._use_sm121_sparse_mqa:
+            torch.ops.m5nano_sm121.sparse_mqa_reserve_workspace(
+                64,
+                self.num_heads,
+                torch.device("cuda", torch.cuda.current_device()),
+            )
         if self.dcp_world_size > 1:
             vllm_config = get_current_vllm_config()
             self.cp_kv_cache_interleave_size = (
@@ -508,6 +523,21 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
                 is_lse_base_on_e=True,
                 use_pcp=False,
             )
+
+    def _run_fp8_attn(
+        self,
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        indices: torch.Tensor,
+        valid_counts: torch.Tensor | None,
+        out: torch.Tensor,
+    ) -> None:
+        if self._use_sm121_sparse_mqa and 0 < q.shape[0] <= 64:
+            torch.ops.m5nano_sm121.sparse_mqa_fp8_decode(
+                q, kv, indices, valid_counts, out, self.scale
+            )
+            return
+        self.kernel(q, kv, indices, self.scale, None, valid_counts, out)
 
     def do_kv_cache_update(
         self,
@@ -616,12 +646,10 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
                     prefill_workspace_starts=None,
                     return_valid_counts=True,
                 )
-                self.kernel(
+                self._run_fp8_attn(
                     query[n_dense:],
                     kv,
                     tail_indices.unsqueeze(1),
-                    self.scale,
-                    None,
                     tail_valid,
                     output[n_dense:],
                 )
@@ -645,16 +673,14 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         kv = rows.unsqueeze(1)
         indices = global_indices.unsqueeze(1)
         if prefill is None:
-            self.kernel(query, kv, indices, self.scale, None, valid_counts, output)
+            self._run_fp8_attn(query, kv, indices, valid_counts, output)
             return output
         fp8 = slice(attn_metadata.num_fp8_tokens)
         if fp8.stop:
-            self.kernel(
+            self._run_fp8_attn(
                 query[fp8],
                 kv,
                 indices[fp8],
-                self.scale,
-                None,
                 valid_counts[fp8],
                 output[fp8],
             )

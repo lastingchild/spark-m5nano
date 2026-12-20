@@ -20,12 +20,16 @@ ARG SPARKNET_REV
 
 USER root
 
+COPY patches/sparknet-v0.9.4-multicta.patch /tmp/sparknet-v0.9.4-multicta.patch
+
 RUN set -eux; \
     mkdir -p /workspace/sparknet; \
     git -C /workspace/sparknet init; \
     git -C /workspace/sparknet remote add origin "${SPARKNET_UPSTREAM}"; \
     git -C /workspace/sparknet fetch --depth 1 origin "${SPARKNET_REV}"; \
     git -C /workspace/sparknet checkout FETCH_HEAD; \
+    git -C /workspace/sparknet apply --check /tmp/sparknet-v0.9.4-multicta.patch; \
+    git -C /workspace/sparknet apply /tmp/sparknet-v0.9.4-multicta.patch; \
     python3 -m pip wheel --no-cache-dir --no-deps --wheel-dir /opt/sparknet-wheel /workspace/sparknet; \
     ls /opt/sparknet-wheel/dgx_spark_networking-*.whl
 
@@ -84,6 +88,7 @@ from sparknet.integration.vllm import SparknetOneShotAllReduce
 abi = load_sparknet().roce_abi_version()
 print("sparknet v0.9.4 RoCE proxy ABI:", abi, "adapter:", SparknetOneShotAllReduce.backend_name)
 assert abi == 10
+from sparknet.oneshot._oneshot_split_tilelang import get_split_launcher  # noqa: F401
 
 so_path = Path("/opt/spark-ernie55/native/m5nano_sm121_ops.so")
 assert so_path.is_file(), f"missing {so_path}"
@@ -95,6 +100,8 @@ for op_name in (
     "gdp_prefill_in_pool",
     "mxfp4_linear",
     "wide_write_read_rmsnorm_mxfp8",
+    "sparse_mqa_reserve_workspace",
+    "sparse_mqa_fp8_decode",
 ):
     assert hasattr(torch.ops.m5nano_sm121, op_name), f"missing op {op_name}"
 
