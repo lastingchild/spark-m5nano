@@ -3,6 +3,7 @@
 """Wide residual streams for ML5: fused write + read + RMSNorm (+ MXFP8 quant)."""
 
 import os
+from collections.abc import Callable
 from typing import NamedTuple, Protocol
 
 import torch
@@ -658,3 +659,245 @@ def wide_reads(
         )
     )
     return (new_streams if connection is not None else streams), results
+
+
+def slice_quantized_activation_128(
+    x: torch.Tensor | QuantizedActivation,
+    start: int,
+    end: int,
+) -> torch.Tensor | QuantizedActivation:
+    """Zero-copy row slice of a `QuantizedActivation` at a 128-row boundary."""
+    assert start >= 0 and (start % 128) == 0 and start <= end, (start, end)
+    if not isinstance(x, QuantizedActivation):
+        return x[start:end]
+    rows = end - start
+    cols = int(x.data.shape[-1])
+    assert (cols % 32) == 0, cols
+    groups = cols // 32
+    scale_start = start * groups
+    scale_end = scale_start + ((rows + 127) // 128) * 128 * groups
+    return QuantizedActivation(
+        data=x.data[start:end],
+        scale=x.scale[scale_start:scale_end],
+        orig_dtype=x.orig_dtype,
+        orig_shape=(rows, cols),
+        quant_key=x.quant_key,
+    )
+
+
+def _pack_wide_read_results(
+    store_normed: list[bool],
+    quantize: list[bool],
+    weight_dtype: torch.dtype,
+    pair1: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    pair2: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+) -> tuple[WideReadResult, ...]:
+    return tuple(
+        (
+            normed if s else None,
+            QuantizedActivation(
+                data=data,
+                scale=scale,
+                orig_dtype=weight_dtype,
+                orig_shape=data.shape,
+                quant_key=kMxfp8Dynamic,
+            )
+            if q
+            else normed,
+        )
+        for s, q, (normed, data, scale) in zip(
+            store_normed, quantize, (pair1, pair2), strict=False
+        )
+    )
+
+
+def wide_reads_split_128(
+    streams: torch.Tensor,
+    reads: tuple[WideRead, ...],
+    m0: int,
+    connection: WideResidualConnection,
+    update0: torch.Tensor,
+    extra_update0: torch.Tensor,
+    on_half0_ready: Callable[[tuple[WideReadResult, ...]], None] | None,
+    get_extra_update1: Callable[[], torch.Tensor],
+    update1: torch.Tensor,
+) -> tuple[torch.Tensor, tuple[WideReadResult, ...]]:
+    """Two-half (`[0:m0]`, `[m0:M]`, `m0 % 128 == 0`) in-place wide residual write+read.
+
+    Executes Half 0 directly into the `[0:m0]` region of full-size output buffers,
+    invokes `on_half0_ready(half0_results)` while Half 1's peer collective is still
+    in flight on `comm_stream`, then joins `get_extra_update1()` and completes
+    `[m0:M]` in-place without intermediate concatenations or extra copies.
+    """
+    num_tokens, width = streams.shape
+    weight = reads[0].norm.weight
+    hidden_size = int(weight.shape[0])
+    num_streams = width // hidden_size
+    read2 = len(reads) == 2
+
+    can_native_split = (
+        0 < m0 < num_tokens
+        and (m0 % 128) == 0
+        and len(reads) in (1, 2)
+        and current_platform.is_cuda()
+        and not envs.VLLM_BATCH_INVARIANT
+        and not torch.compiler.is_compiling()
+        and hidden_size == 3072
+        and num_streams == 3
+        and width == num_streams * hidden_size
+        and streams.is_contiguous()
+        and streams.dtype == torch.bfloat16
+        and update0.dtype == torch.bfloat16
+        and update1.dtype == torch.bfloat16
+        and extra_update0.dtype == torch.bfloat16
+        and update0.stride(1) == 1
+        and update1.stride(1) == 1
+        and extra_update0.stride(1) == 1
+        and (update0.stride(0) % 8) == 0
+        and (update1.stride(0) % 8) == 0
+        and (extra_update0.stride(0) % 8) == 0
+        and connection.write_logit.dtype == torch.float32
+        and connection.write_logit.is_contiguous()
+        and connection.retention_logit.dtype == torch.float32
+        and connection.retention_logit.is_contiguous()
+        and all(
+            r.norm.weight.shape == (hidden_size,)
+            and r.norm.weight.dtype == torch.bfloat16
+            and r.norm.weight.is_contiguous()
+            and r.readout.read_logit.shape == (num_streams,)
+            and r.readout.read_logit.dtype == torch.float32
+            and r.readout.read_logit.is_contiguous()
+            for r in reads
+        )
+        and os.environ.get("SPARK_M5_WIDE_RES_CUDA", "1") != "0"
+        and ensure_sm121_ops_loaded()
+    )
+    if not can_native_split:
+        extra_update1 = get_extra_update1()
+        full_update = torch.cat((update0, update1), dim=0)
+        full_extra = torch.cat((extra_update0, extra_update1), dim=0)
+        return wide_reads(
+            streams,
+            reads,
+            (connection, full_update, full_extra),
+            reduce_update=False,
+        )
+
+    quantize = [
+        r.linear is not None
+        and weight.dtype == torch.bfloat16
+        and weight.shape[0] % 128 == 0
+        and get_input_quant_key(r.linear) == kMxfp8Dynamic
+        for r in reads
+    ]
+    store_normed = [
+        r.store_normed or not q for r, q in zip(reads, quantize, strict=True)
+    ]
+
+    out1, q1, scales1 = _read_outputs(
+        streams, reads[0].norm.weight, store_normed[0], quantize[0]
+    )
+    if read2:
+        out2, q2, scales2 = _read_outputs(
+            streams, reads[1].norm.weight, store_normed[1], quantize[1]
+        )
+    else:
+        out2 = q2 = scales2 = streams.new_empty((0,))
+
+    groups = hidden_size // 32  # 96
+    sc_split = m0 * groups
+
+    s0 = streams[:m0]
+    o1_0 = out1[:m0] if store_normed[0] else out1
+    q1_0 = q1[:m0] if quantize[0] else q1
+    sc1_0 = scales1[:sc_split] if quantize[0] else scales1
+    o2_0 = out2[:m0] if (read2 and store_normed[1]) else out2
+    q2_0 = q2[:m0] if (read2 and quantize[1]) else q2
+    sc2_0 = scales2[:sc_split] if (read2 and quantize[1]) else scales2
+
+    torch.ops.m5nano_sm121.wide_write_read_rmsnorm_mxfp8(
+        s0,
+        update0,
+        extra_update0,
+        connection.write_logit,
+        connection.retention_logit,
+        connection.max_forget,
+        reads[0].readout.read_logit,
+        reads[0].norm.weight,
+        reads[0].norm.variance_epsilon,
+        store_normed[0],
+        quantize[0],
+        o1_0,
+        q1_0,
+        sc1_0,
+        reads[1].readout.read_logit if read2 else None,
+        reads[1].norm.weight if read2 else None,
+        reads[1].norm.variance_epsilon if read2 else 0.0,
+        read2 and store_normed[1],
+        read2 and quantize[1],
+        o2_0,
+        q2_0,
+        sc2_0,
+        s0,
+    )
+
+    if on_half0_ready is not None:
+        half0_results = _pack_wide_read_results(
+            store_normed,
+            quantize,
+            weight.dtype,
+            (o1_0, q1_0, sc1_0),
+            (o2_0, q2_0, sc2_0),
+        )
+        on_half0_ready(half0_results)
+
+    extra_update1 = get_extra_update1()
+    if not (
+        extra_update1.dtype == torch.bfloat16
+        and extra_update1.stride(1) == 1
+        and (extra_update1.stride(0) % 8) == 0
+    ):
+        extra_update1 = extra_update1.to(torch.bfloat16).contiguous()
+
+    s1 = streams[m0:]
+    o1_1 = out1[m0:] if store_normed[0] else out1
+    q1_1 = q1[m0:] if quantize[0] else q1
+    sc1_1 = scales1[sc_split:] if quantize[0] else scales1
+    o2_1 = out2[m0:] if (read2 and store_normed[1]) else out2
+    q2_1 = q2[m0:] if (read2 and quantize[1]) else q2
+    sc2_1 = scales2[sc_split:] if (read2 and quantize[1]) else scales2
+
+    torch.ops.m5nano_sm121.wide_write_read_rmsnorm_mxfp8(
+        s1,
+        update1,
+        extra_update1,
+        connection.write_logit,
+        connection.retention_logit,
+        connection.max_forget,
+        reads[0].readout.read_logit,
+        reads[0].norm.weight,
+        reads[0].norm.variance_epsilon,
+        store_normed[0],
+        quantize[0],
+        o1_1,
+        q1_1,
+        sc1_1,
+        reads[1].readout.read_logit if read2 else None,
+        reads[1].norm.weight if read2 else None,
+        reads[1].norm.variance_epsilon if read2 else 0.0,
+        read2 and store_normed[1],
+        read2 and quantize[1],
+        o2_1,
+        q2_1,
+        sc2_1,
+        s1,
+    )
+
+    full_results = _pack_wide_read_results(
+        store_normed,
+        quantize,
+        weight.dtype,
+        (out1, q1, scales1),
+        (out2, q2, scales2),
+    )
+    return streams, full_results

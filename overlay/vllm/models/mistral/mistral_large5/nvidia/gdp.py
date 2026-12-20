@@ -27,6 +27,7 @@ from vllm.model_executor.layers.layernorm import RMSNormGated
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import (
@@ -1059,11 +1060,27 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             output[num_decode_tokens:] = prefill_output
             ssm_state[prefill_indices] = final_state.to(ssm_state.dtype)
 
+    def can_direct_mm_decay_beta(self, hidden_states: torch.Tensor) -> bool:
+        weight = getattr(self.w_decay_beta, "weight", None)
+        return (
+            not torch.compiler.is_compiling()
+            and not self._use_fused_decode_prep()
+            and not self.ll_bf16_decay_beta
+            and not isinstance(self.w_decay_beta, BaseLayerWithLoRA)
+            and isinstance(self.w_decay_beta.quant_method, UnquantizedLinearMethod)
+            and getattr(self.w_decay_beta, "bias", None) is None
+            and isinstance(weight, torch.Tensor)
+            and hidden_states.ndim == 2
+            and hidden_states.dtype == weight.dtype
+        )
+
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         qkv_gate_input: torch.Tensor | QuantizedActivation,
+        *,
+        precomputed_decay_beta: torch.Tensor | None = None,
     ) -> torch.Tensor:
         del positions
         qkv_gate, _ = self.wqkv_gate(qkv_gate_input)
@@ -1075,15 +1092,16 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             dim=-1,
         )
         layer_name = _encode_layer_name(self.prefix)
-        decay_beta = (
-            torch.ops.vllm.mistral_large5_gdp_decay_beta(
+        if precomputed_decay_beta is not None:
+            decay_beta = precomputed_decay_beta
+        elif torch.compiler.is_compiling():
+            decay_beta = torch.ops.vllm.mistral_large5_gdp_decay_beta(
                 hidden_states,
                 layer_name=layer_name,
                 num_outputs=self.local_v_heads * (1 + self.num_householder),
             )
-            if torch.compiler.is_compiling()
-            else self._decay_beta(hidden_states)
-        )
+        else:
+            decay_beta = self._decay_beta(hidden_states)
         decay, beta = decay_beta.split(
             [self.local_v_heads, self.local_v_heads * self.num_householder], dim=-1
         )

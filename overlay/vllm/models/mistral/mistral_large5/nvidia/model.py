@@ -18,7 +18,7 @@ linear-attention, MoE, and quantization stacks:
 
 import os
 from collections.abc import Callable, Iterable, Sequence
-from typing import ClassVar, cast
+from typing import ClassVar, NamedTuple, cast
 
 import regex as re
 import torch
@@ -108,7 +108,9 @@ from vllm.models.mistral.mistral_large5.nvidia.wide_residual import (
     WideReadResult,
     WideResidualConnection,
     WideResidualReadout,
+    slice_quantized_activation_128,
     wide_reads,
+    wide_reads_split_128,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
@@ -312,7 +314,16 @@ _PrefillCommCtx = tuple[
     torch.cuda.Event,
     torch.cuda.Event,
     torch.cuda.Event,
+    torch.cuda.Event,
+    torch.cuda.Event,
 ]
+
+
+class _PrefetchedPrologue(NamedTuple):
+    m0: int
+    router_logits: torch.Tensor
+    routed_input: torch.Tensor
+    decay_beta: torch.Tensor | None
 
 
 class MistralLarge5DecoderLayer(nn.Module):
@@ -408,6 +419,8 @@ class MistralLarge5DecoderLayer(nn.Module):
         # Populated by MistralLarge5Model to fuse this block's final write with
         # the next block's reads (or the final readout on the last block).
         self.next_wide_reads: Callable[[], tuple[WideRead, ...]] | None = None
+        self._next_layer: MistralLarge5DecoderLayer | None = None
+        self._prefetched_prologue: _PrefetchedPrologue | None = None
 
     def sp_residual_mxfp8_readers(
         self,
@@ -473,16 +486,7 @@ class MistralLarge5DecoderLayer(nn.Module):
         reduce_update = self.fuse_wide_ar and not sp_residual
         overlap = self.routed_moe_overlap
 
-        if (
-            self._prefill_comm_ctx is not None
-            and num_tokens >= 1366
-            and isinstance(self.mlp, MistralLatentMoE)
-            and overlap is None
-            and not sp_residual
-            and not reduce_update
-            and not torch.cuda.is_current_stream_capturing()
-            and not torch.compiler.is_compiling()
-        ):
+        if self._uses_prefill_comm_overlap(num_tokens, sp_residual=sp_residual):
             return self._forward_prefill_comm_overlap(
                 positions, residual_streams, block_input
             )
@@ -707,6 +711,77 @@ class MistralLarge5DecoderLayer(nn.Module):
             reduce_update=reduce_update,
         )
 
+    def _uses_prefill_comm_overlap(
+        self, num_tokens: int, *, sp_residual: bool = False
+    ) -> bool:
+        reduce_update = self.fuse_wide_ar and not sp_residual
+        return (
+            self._prefill_comm_ctx is not None
+            and num_tokens >= 1366
+            and isinstance(self.mlp, MistralLatentMoE)
+            and self.routed_moe_overlap is None
+            and not sp_residual
+            and not reduce_update
+            and not torch.cuda.is_current_stream_capturing()
+            and not torch.compiler.is_compiling()
+        )
+
+    @staticmethod
+    def _compute_down_proj_slice(
+        mlp: MistralLatentMoE,
+        down_in: torch.Tensor | QuantizedActivation,
+        out_slice: torch.Tensor,
+    ) -> None:
+        down_proj = mlp.routed_expert_down_proj
+        weight = getattr(down_proj, "weight", None)
+        if (
+            isinstance(down_in, torch.Tensor)
+            and isinstance(down_proj.quant_method, UnquantizedLinearMethod)
+            and getattr(down_proj, "bias", None) is None
+            and isinstance(weight, torch.Tensor)
+            and down_in.ndim == 2
+            and down_in.dtype == weight.dtype
+        ):
+            torch.mm(down_in, weight.t(), out=out_slice)
+        else:
+            part, _ = down_proj(down_in)
+            out_slice.copy_(part)
+
+    def _prefetch_half0_prologue(
+        self,
+        num_tokens: int,
+        m0: int,
+        half0_input: tuple[WideReadResult, ...],
+    ) -> None:
+        normed0, _ = half0_input[0]
+        shortcut0, down_in0 = half0_input[1]
+        assert shortcut0 is not None
+        mlp = cast(MistralLatentMoE, self.mlp)
+
+        decay_beta_buf: torch.Tensor | None = None
+        if (
+            isinstance(self.self_attn, MistralGDPAttention)
+            and normed0 is not None
+            and self.self_attn.can_direct_mm_decay_beta(normed0)
+        ):
+            db_weight = cast(torch.Tensor, self.self_attn.w_decay_beta.weight)
+            decay_beta_buf = normed0.new_empty((num_tokens, int(db_weight.shape[0])))
+            torch.mm(normed0, db_weight.t(), out=decay_beta_buf[:m0])
+
+        r0, _ = mlp.gate(shortcut0)
+        router_logits_buf = r0.new_empty((num_tokens, int(r0.shape[-1])))
+        router_logits_buf[:m0].copy_(r0)
+
+        routed_input_buf = shortcut0.new_empty((num_tokens, mlp.latent_size))
+        self._compute_down_proj_slice(mlp, down_in0, routed_input_buf[:m0])
+
+        self._prefetched_prologue = _PrefetchedPrologue(
+            m0=m0,
+            router_logits=router_logits_buf,
+            routed_input=routed_input_buf,
+            decay_beta=decay_beta_buf,
+        )
+
     def _forward_prefill_comm_overlap(
         self,
         positions: torch.Tensor,
@@ -723,10 +798,16 @@ class MistralLarge5DecoderLayer(nn.Module):
             ev_r_done,
             ev_s_ready,
             ev_s_done,
+            ev_s1_ready,
+            ev_s1_done,
         ) = self._prefill_comm_ctx
         main_stream = torch.cuda.current_stream()
+        prefetched = self._prefetched_prologue
+        self._prefetched_prologue = None
 
+        num_tokens = int(positions.shape[-1])
         if block_input is None:
+            prefetched = None
             _, block_input = wide_reads(residual_streams, self.input_reads())
         normed, linear_input = block_input[0]
         shortcut, down_proj_input = block_input[1]
@@ -739,12 +820,47 @@ class MistralLarge5DecoderLayer(nn.Module):
         self.self_attn.o_proj.reduce_results = False
         mlp.experts.moe_config.skip_final_all_reduce = True
         mlp.shared_experts.w2.reduce_results = False
+
+        pipe_min = max(
+            512, int(os.environ.get("SPARK_M5_PREFILL_SHARED_PIPE_MIN_TOKENS", "512"))
+        )
+        m0 = ((num_tokens // 2 + 64) // 128) * 128
+        use_shared_pipe = (
+            os.environ.get("SPARK_M5_PREFILL_SHARED_PIPE", "1") != "0"
+            and num_tokens >= pipe_min
+            and 128 <= m0 <= (num_tokens - 128)
+        )
+        use_next_prologue = (
+            use_shared_pipe
+            and os.environ.get("SPARK_M5_PREFILL_NEXT_PROLOGUE", "1") != "0"
+        )
+
+        shared_reduced: torch.Tensor | None = None
+        shared_0_reduced: torch.Tensor | None = None
+        shared_1_reduced: torch.Tensor | None = None
         try:
             # 1. Mixer compute on main_stream -> all_reduce(mixer_partial) on comm_stream.
             if isinstance(self.self_attn, MistralGDPAttention):
                 assert normed is not None
+                pre_db: torch.Tensor | None = None
+                if (
+                    prefetched is not None
+                    and prefetched.decay_beta is not None
+                    and 0 < prefetched.m0 < num_tokens
+                    and self.self_attn.can_direct_mm_decay_beta(normed)
+                ):
+                    db_weight = cast(torch.Tensor, self.self_attn.w_decay_beta.weight)
+                    torch.mm(
+                        normed[prefetched.m0 :],
+                        db_weight.t(),
+                        out=prefetched.decay_beta[prefetched.m0 :],
+                    )
+                    pre_db = prefetched.decay_beta
                 mixer_partial = self.self_attn(
-                    positions, normed, qkv_gate_input=linear_input
+                    positions,
+                    normed,
+                    qkv_gate_input=linear_input,
+                    precomputed_decay_beta=pre_db,
                 )
             else:
                 mixer_partial = self.self_attn(
@@ -760,8 +876,21 @@ class MistralLarge5DecoderLayer(nn.Module):
                 ev_m_done.record(comm_stream)
 
             # 2. Shortcut-Latent-MoE routed compute concurrently on main_stream.
-            router_logits, _ = mlp.gate(shortcut)
-            routed_input, _ = mlp.routed_expert_down_proj(down_proj_input)
+            if prefetched is not None and 0 < prefetched.m0 < num_tokens:
+                pm0 = prefetched.m0
+                r1, _ = mlp.gate(shortcut[pm0:])
+                prefetched.router_logits[pm0:].copy_(r1)
+                router_logits = prefetched.router_logits
+                down_in1 = slice_quantized_activation_128(
+                    down_proj_input, pm0, num_tokens
+                )
+                self._compute_down_proj_slice(
+                    mlp, down_in1, prefetched.routed_input[pm0:]
+                )
+                routed_input = prefetched.routed_input
+            else:
+                router_logits, _ = mlp.gate(shortcut)
+                routed_input, _ = mlp.routed_expert_down_proj(down_proj_input)
             routed_partial = mlp.experts(routed_input, router_logits)
             if not routed_partial.is_contiguous():
                 routed_partial = routed_partial.contiguous()
@@ -772,7 +901,7 @@ class MistralLarge5DecoderLayer(nn.Module):
                 routed_reduced = tensor_model_parallel_all_reduce(routed_partial)
                 ev_r_done.record(comm_stream)
 
-            # 3. Join mixer_reduced, update residual, run shared_experts concurrently.
+            # 3. Join mixer_reduced, update residual, run shared_experts (pipelined M0/M1 when enabled).
             main_stream.wait_event(ev_m_done)
             mixer_reduced.record_stream(main_stream)
             assert self.ffn_wide_residual is not None
@@ -792,43 +921,116 @@ class MistralLarge5DecoderLayer(nn.Module):
                     reduce_update=False,
                 )
             )
-            shared_partial = mlp.shared_experts(ffn_result[1])
-            if not shared_partial.is_contiguous():
-                shared_partial = shared_partial.contiguous()
-            ev_s_ready.record(main_stream)
-            shared_partial.record_stream(comm_stream)
-            with torch.cuda.stream(comm_stream):
-                comm_stream.wait_event(ev_s_ready)
-                shared_reduced = tensor_model_parallel_all_reduce(shared_partial)
-                ev_s_done.record(comm_stream)
+            if use_shared_pipe:
+                ffn_in_0 = slice_quantized_activation_128(ffn_result[1], 0, m0)
+                ffn_in_1 = slice_quantized_activation_128(
+                    ffn_result[1], m0, num_tokens
+                )
+                shared_0 = mlp.shared_experts(ffn_in_0)
+                if not shared_0.is_contiguous():
+                    shared_0 = shared_0.contiguous()
+                ev_s_ready.record(main_stream)
+                shared_0.record_stream(comm_stream)
+                with torch.cuda.stream(comm_stream):
+                    comm_stream.wait_event(ev_s_ready)
+                    shared_0_reduced = tensor_model_parallel_all_reduce(shared_0)
+                    ev_s_done.record(comm_stream)
 
-            # 4. Join routed_reduced, run latent norm + up_proj concurrently.
+                shared_1 = mlp.shared_experts(ffn_in_1)
+                if not shared_1.is_contiguous():
+                    shared_1 = shared_1.contiguous()
+                ev_s1_ready.record(main_stream)
+                shared_1.record_stream(comm_stream)
+                with torch.cuda.stream(comm_stream):
+                    comm_stream.wait_event(ev_s1_ready)
+                    shared_1_reduced = tensor_model_parallel_all_reduce(shared_1)
+                    ev_s1_done.record(comm_stream)
+            else:
+                shared_partial = mlp.shared_experts(ffn_result[1])
+                if not shared_partial.is_contiguous():
+                    shared_partial = shared_partial.contiguous()
+                ev_s_ready.record(main_stream)
+                shared_partial.record_stream(comm_stream)
+                with torch.cuda.stream(comm_stream):
+                    comm_stream.wait_event(ev_s_ready)
+                    shared_reduced = tensor_model_parallel_all_reduce(shared_partial)
+                    ev_s_done.record(comm_stream)
+
+            # 4. Join routed_reduced, run latent norm + up_proj concurrently with shared_0 all-reduce.
             main_stream.wait_event(ev_r_done)
             routed_reduced.record_stream(main_stream)
             routed_output = mlp.routed_expert_norm(routed_reduced)
             routed_output, _ = mlp.routed_expert_up_proj(routed_output)
 
-            # 5. Join shared_reduced before next block / final FFN write.
+            # 5. Join shared_0 (or full shared_reduced).
             main_stream.wait_event(ev_s_done)
-            shared_reduced.record_stream(main_stream)
+            if use_shared_pipe:
+                assert shared_0_reduced is not None
+                shared_0_reduced.record_stream(main_stream)
+            else:
+                assert shared_reduced is not None
+                shared_reduced.record_stream(main_stream)
         finally:
             self.self_attn.o_proj.reduce_results = orig_mixer_reduce
             mlp.experts.moe_config.skip_final_all_reduce = orig_moe_skip
             mlp.shared_experts.w2.reduce_results = orig_shared_reduce
 
-        if self.next_wide_reads is None:
-            return (
-                self.ffn_wide_residual.write(
-                    residual_streams, routed_output + shared_reduced
-                ),
-                None,
+        if not use_shared_pipe:
+            assert shared_reduced is not None
+            if self.next_wide_reads is None:
+                return (
+                    self.ffn_wide_residual.write(
+                        residual_streams, routed_output + shared_reduced
+                    ),
+                    None,
+                )
+            return self.ffn_wide_residual.write_and_read(
+                residual_streams,
+                routed_output,
+                shared_reduced,
+                self.next_wide_reads(),
+                reduce_update=False,
             )
-        return self.ffn_wide_residual.write_and_read(
+
+        assert shared_0_reduced is not None and shared_1_reduced is not None
+        if self.next_wide_reads is None:
+            half0_ws = self.ffn_wide_residual.write(
+                residual_streams[:m0], routed_output[:m0] + shared_0_reduced
+            )
+            main_stream.wait_event(ev_s1_done)
+            shared_1_reduced.record_stream(main_stream)
+            half1_ws = self.ffn_wide_residual.write(
+                residual_streams[m0:], routed_output[m0:] + shared_1_reduced
+            )
+            return torch.cat((half0_ws, half1_ws), dim=0), None
+
+        next_layer = self._next_layer
+        can_prefetch_next = (
+            use_next_prologue
+            and next_layer is not None
+            and next_layer._uses_prefill_comm_overlap(num_tokens)
+        )
+
+        def _on_half0_ready(half0_res: tuple[WideReadResult, ...]) -> None:
+            if can_prefetch_next and next_layer is not None:
+                next_layer._prefetch_half0_prologue(num_tokens, m0, half0_res)
+
+        def _join_shared1() -> torch.Tensor:
+            main_stream.wait_event(ev_s1_done)
+            assert shared_1_reduced is not None
+            shared_1_reduced.record_stream(main_stream)
+            return shared_1_reduced
+
+        return wide_reads_split_128(
             residual_streams,
-            routed_output,
-            shared_reduced,
             self.next_wide_reads(),
-            reduce_update=False,
+            m0,
+            self.ffn_wide_residual,
+            routed_output[:m0],
+            shared_0_reduced,
+            _on_half0_ready if can_prefetch_next else None,
+            _join_shared1,
+            routed_output[m0:],
         )
 
 
@@ -893,6 +1095,8 @@ class MistralLarge5Model(nn.Module):
                 torch.cuda.Event(),
                 torch.cuda.Event(),
                 torch.cuda.Event(),
+                torch.cuda.Event(),
+                torch.cuda.Event(),
             )
 
         self.start_layer, self.end_layer, self.layers = make_layers(
@@ -918,11 +1122,12 @@ class MistralLarge5Model(nn.Module):
             self.wide_residual_readout = PPMissingLayer()
             self.norm = PPMissingLayer()
 
-        # Wire cross-block wide-residual write+read fusion.
+        # Wire cross-block wide-residual write+read fusion and next-layer prologue handle.
         for idx in range(self.start_layer, self.end_layer - 1):
             cur_layer = cast(MistralLarge5DecoderLayer, self.layers[idx])
             next_layer = cast(MistralLarge5DecoderLayer, self.layers[idx + 1])
             cur_layer.next_wide_reads = next_layer.input_reads
+            cur_layer._next_layer = next_layer
         if get_pp_group().is_last_rank and self.end_layer > self.start_layer:
             last_layer = cast(
                 MistralLarge5DecoderLayer, self.layers[self.end_layer - 1]
@@ -979,11 +1184,17 @@ class MistralLarge5Model(nn.Module):
             return gather(block_input[0][0])
 
         block_input = None
-        for idx in range(self.start_layer, self.end_layer):
-            layer = self.layers[idx]
-            residual_streams, block_input = layer(
-                positions, residual_streams, block_input
-            )
+        try:
+            for idx in range(self.start_layer, self.end_layer):
+                layer = self.layers[idx]
+                residual_streams, block_input = layer(
+                    positions, residual_streams, block_input
+                )
+        finally:
+            for idx in range(self.start_layer, self.end_layer):
+                layer_obj = self.layers[idx]
+                if isinstance(layer_obj, MistralLarge5DecoderLayer):
+                    layer_obj._prefetched_prologue = None
 
         if not get_pp_group().is_last_rank:
             return IntermediateTensors({"hidden_states": residual_streams})
