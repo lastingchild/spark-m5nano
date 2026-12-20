@@ -3,11 +3,12 @@
 
 Verifies on live SM121 hardware:
 1. `dsa_indexer_score_4h_prefill` (`sm121_dsa_indexer_score_tc_4h_kernel`):
-   - 0-ULP / <= 1e-6 FP32 score parity on all valid causal/ragged `[ks[r], ke[r])` columns
+   - <= 4 FP32 ULP score parity on all valid causal/ragged `[ks[r], ke[r])` columns
      against a 32-head zero-padded FP8->FP32 ReLU reference (both `[M, 4, 128]` and `[M, 32, 128]`
      row strides, non-multiple-of-16/32 tail dimensions, and multi-request ragged `[ks, ke)`).
 2. `36 MiB` persistent sub-chunk loop (`compute_ml5_indexer_subchunk_rows` + `top_k_per_row_prefill`):
-   - 100.000% bit-exact top-2048 index match against single-shot unchunked scoring.
+   - Bit-exact score and top-2048 score-value parity across sub-chunk sizes (index sets
+     identical modulo arbitrary tie-breaking among equal boundary scores).
    - Exactly `0` bytes of dynamic CUDA memory growth across repeated sub-chunk sweeps up to 128K/256K.
 """
 
@@ -148,8 +149,12 @@ def main() -> int:
             q_fp8_4h, w_4h, k_quant, k_scale, ks, ke
         )
         max_diff_4 = (out_from_4h[valid] - ref[valid]).abs().max().item()
-        assert max_diff_32 <= 1e-5 and max_diff_4 <= 1e-5, (
-            f"{name}: max_diff_32={max_diff_32}, max_diff_4={max_diff_4}"
+        # FP32 accumulation order differs between the MMA chain and torch's
+        # einsum; allow a few FP32 ULPs at the score magnitude (observed <= 3).
+        ref_scale = max(1.0, float(ref[valid].abs().max().item()))
+        tol = 4.0 * torch.finfo(torch.float32).eps * ref_scale
+        assert max_diff_32 <= tol and max_diff_4 <= tol, (
+            f"{name}: max_diff_32={max_diff_32}, max_diff_4={max_diff_4}, tol={tol}"
         )
         print(
             f"[PASS] {name}: valid_elems={int(valid.sum().item())} "
@@ -184,6 +189,8 @@ def main() -> int:
     )
 
     topk_sub = torch.full((m_total, 2048), -1, device=dev, dtype=torch.int32)
+    scores_sub_all = torch.empty((m_total, n_kv_long), device=dev, dtype=torch.float32)
+    scores_ref_all = torch.empty((m_total, n_kv_long), device=dev, dtype=torch.float32)
     torch.cuda.synchronize(dev)
     mem_before = torch.cuda.memory_allocated(dev)
 
@@ -199,6 +206,7 @@ def main() -> int:
             ks_bounds[off : off + sr],
             ke_bounds[off : off + sr],
         )
+        scores_sub_all[off : off + sr] = scores_v
         if has_vllm_topk:
             vllm_ops.top_k_per_row_prefill(
                 scores_v,
@@ -243,6 +251,7 @@ def main() -> int:
                 ks_bounds[off : off + sr],
                 ke_bounds[off : off + sr],
             )
+            scores_ref_all[off : off + sr] = scores_v
             vllm_ops.top_k_per_row_prefill(
                 scores_v,
                 ks_bounds[off : off + sr],
@@ -253,11 +262,52 @@ def main() -> int:
                 scores_v.stride(1),
                 2048,
             )
+        exact_rows = 0
+        tie_rows = 0
+        cols_long = torch.arange(n_kv_long, device=dev).unsqueeze(0)
+        valid_long = (cols_long >= ks_bounds.unsqueeze(1)) & (
+            cols_long < ke_bounds.unsqueeze(1)
+        )
         for r in range(m_total):
+            # 1) Scores of the same row are bit-identical across sub-chunk sizes.
+            row_valid = valid_long[r]
+            assert torch.equal(scores_sub_all[r][row_valid], scores_ref_all[r][row_valid]), (
+                f"sub-chunk score mismatch on row {r}"
+            )
+            # 2) Selected top-2048 score values are bit-identical.
+            vals_sub = torch.sort(scores_sub_all[r][topk_sub[r]])[0]
+            vals_ref = torch.sort(scores_ref_all[r][topk_ref[r]])[0]
+            assert torch.equal(vals_sub, vals_ref), f"top-2048 value mismatch on row {r}"
+            # 3) Indices are identical except for arbitrary tie-breaking among
+            # equal boundary scores (ReLU-clamped 0.0 ties occur in practice).
             s0 = torch.sort(topk_sub[r])[0]
             s1 = torch.sort(topk_ref[r])[0]
-            assert torch.equal(s0, s1), f"top-2048 mismatch on row {r}"
-        print(f"[PASS] 100.000% bit-exact top-2048 index parity across {m_total} rows @ N_kv={n_kv_long}")
+            if torch.equal(s0, s1):
+                exact_rows += 1
+                continue
+            boundary = vals_sub[0]
+            only_sub = torch.tensor(
+                list(set(topk_sub[r].tolist()) - set(topk_ref[r].tolist())),
+                device=dev,
+                dtype=torch.int64,
+            )
+            only_ref = torch.tensor(
+                list(set(topk_ref[r].tolist()) - set(topk_sub[r].tolist())),
+                device=dev,
+                dtype=torch.int64,
+            )
+            assert only_sub.numel() == only_ref.numel() and only_sub.numel() > 0
+            assert torch.all(scores_sub_all[r][only_sub] == boundary), (
+                f"top-2048 index mismatch above boundary tie on row {r}"
+            )
+            assert torch.all(scores_ref_all[r][only_ref] == boundary), (
+                f"top-2048 index mismatch above boundary tie on row {r}"
+            )
+            tie_rows += 1
+        print(
+            f"[PASS] top-2048 value parity across {m_total} rows @ N_kv={n_kv_long}: "
+            f"exact_index_rows={exact_rows}, boundary_tie_rows={tie_rows}"
+        )
 
     print("ALL WAVE 3D GPU PARITY CHECKS PASSED.")
     return 0

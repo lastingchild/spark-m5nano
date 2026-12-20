@@ -33,8 +33,8 @@ def _check_spills(so_path: str) -> None:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "csrc"))
     import build_ops
 
-    kernels = build_ops.audit_zero_spills(Path(so_path))
-    print(f"[PASS] Zero-spill audit: {kernels} kernels verified (0 B stack, 0 B local).")
+    kernels = build_ops.verify_zero_spills(Path(so_path))
+    print(f"[PASS] Zero-spill audit: {len(kernels)} kernels verified (0 B stack, 0 B local).")
 
 
 def _dump_moe_outputs(so_path: str) -> bytes:
