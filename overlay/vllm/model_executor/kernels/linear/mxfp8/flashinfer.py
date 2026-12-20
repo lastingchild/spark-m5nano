@@ -482,3 +482,8 @@ class FlashInferAutoMxfp8LinearKernel(Mxfp8LinearKernel):
 
         output_shape = (*input_shape[:-1], N)
         return output.view(output_shape)
+
+
+# The base vLLM registry (`vllm.model_executor.kernels.linear`) imports this
+# legacy class name; keep it bound to the backend='auto' implementation.
+FlashInferTrtllmMxfp8LinearKernel = FlashInferAutoMxfp8LinearKernel

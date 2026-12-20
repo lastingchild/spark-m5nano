@@ -469,9 +469,9 @@ def _ml5_indexer_q_quant_scale(
     n_heads_padded: int,
     weights_scale: float,
     amax_floor: float,
-    topk_indices_buffer: torch.Tensor | None = None,
-    k_cache_prefix: LayerNameType = "",
-    allow_unpadded_prefill: bool = False,
+    topk_indices_buffer: torch.Tensor | None,
+    k_cache_prefix: LayerNameType,
+    allow_unpadded_prefill: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert current_platform.is_cuda()
     if not torch.compiler.is_compiling():
@@ -557,9 +557,9 @@ def _ml5_indexer_q_quant_scale_fake(
     n_heads_padded: int,
     weights_scale: float,
     amax_floor: float,
-    topk_indices_buffer: torch.Tensor | None = None,
-    k_cache_prefix: LayerNameType = "",
-    allow_unpadded_prefill: bool = False,
+    topk_indices_buffer: torch.Tensor | None,
+    k_cache_prefix: LayerNameType,
+    allow_unpadded_prefill: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     del (
         weights,
