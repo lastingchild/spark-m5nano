@@ -618,7 +618,11 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             (workspace,) = current_workspace_manager().get_simultaneous(
                 self.workspace_spec
             )
-            dense_slots = attn_metadata.slot_mapping[:n_dense].to(torch.int32)
+            dense_slots = _slot_mapping_to_flat_rows(
+                attn_metadata.slot_mapping[:n_dense],
+                page_size,
+                block_stride_rows,
+            )
             dense_kv = self.dequantize_rows(kv, dense_slots, workspace[:n_dense])
             cu = attn_metadata.cold_dense_cu_seqlens
             fa_varlen(
@@ -733,6 +737,28 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             valid_counts,
         )
         return self.dcp_manager.combine(out, lse)  # type: ignore[call-arg]
+
+
+def _slot_mapping_to_flat_rows(
+    slot_mapping: torch.Tensor,
+    page_size: int,
+    block_stride_rows: int,
+) -> torch.Tensor:
+    """Map logical `block_id * page_size + offset` slots to physical rows in
+    `flat_kv_row_view` (`block_id * block_stride_rows + offset`).
+
+    In unified `BLHNC` hybrid pools, other layers' pages and GDP recurrent
+    states sit between consecutive blocks of a Sparse-MQA cache, so
+    `block_stride_rows > page_size` and block 0 is reserved as the null block.
+    """
+    if block_stride_rows == page_size:
+        return slot_mapping.to(torch.int32)
+    slots_i64 = slot_mapping.to(torch.int64)
+    phys_rows = (
+        torch.div(slots_i64, page_size, rounding_mode="floor") * block_stride_rows
+        + torch.remainder(slots_i64, page_size)
+    )
+    return torch.where(slots_i64 >= 0, phys_rows, -1).to(torch.int32)
 
 
 def _workspace_rows(

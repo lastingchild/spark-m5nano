@@ -207,6 +207,7 @@ def verify_gdp_wy_parity_and_speed() -> None:
 
 
 def verify_wide_reads_split_bit_exact() -> None:
+    from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
     from vllm.model_executor.layers.layernorm import RMSNorm
     from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
@@ -240,8 +241,9 @@ def verify_wide_reads_split_bit_exact() -> None:
     ro2 = WideResidualReadout(n_streams).to(device)
     ro2.read_logit.data.normal_(0.0, 0.5)
 
-    norm1 = RMSNorm(hidden, eps=1e-5).to(device=device, dtype=torch.bfloat16)
-    norm2 = RMSNorm(hidden, eps=1e-5).to(device=device, dtype=torch.bfloat16)
+    with set_current_vllm_config(VllmConfig()):
+        norm1 = RMSNorm(hidden, eps=1e-5).to(device=device, dtype=torch.bfloat16)
+        norm2 = RMSNorm(hidden, eps=1e-5).to(device=device, dtype=torch.bfloat16)
     norm1.weight.data.uniform_(0.7, 1.3)
     norm2.weight.data.uniform_(0.7, 1.3)
     mxfp8_lin = _DummyMxfp8Linear()
