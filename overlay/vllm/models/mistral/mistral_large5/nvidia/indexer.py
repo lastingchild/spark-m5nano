@@ -12,7 +12,8 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PreTrainedConfig
 
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm import _custom_ops as ops
+from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import LayerNorm
@@ -24,14 +25,22 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import get_fp8_min_max
-from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
+from vllm.model_executor.layers.indexer_topk import get_indexer_topk
+from vllm.model_executor.layers.sparse_attn_indexer import (
+    SparseAttnIndexer,
+    _gather_workspace_shapes,
+    kv_cache_as_quant_view,
+)
 from vllm.models.mistral.common.layer_pattern import get_ml5_layer_specs
+from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
+    ensure_sm121_ops_loaded,
+)
 from vllm.models.mistral.mistral_large5.nvidia.ytree import (
     maybe_mask_ml5_ytree_indexer_topk,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-from vllm.utils.deep_gemm import is_deep_gemm_supported
+from vllm.utils.deep_gemm import fp8_fp4_paged_mqa_logits, is_deep_gemm_supported
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
     LayerNameType,
@@ -59,8 +68,10 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     SparseCacheRole,
 )
+from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
+from vllm.v1.worker.workspace import current_workspace_manager
 
 _DEEP_GEMM_MQA_LOGITS_NUM_HEADS = (32, 64)
 
@@ -89,6 +100,37 @@ def _pack_ue8m0_x4(scale: tl.tensor) -> tl.tensor:
 
 
 _INDEXER_KERNEL_BLOCK_SIZE = 64
+_DEFAULT_INDEXER_SCORE_CAP_MIB = 36
+
+
+def compute_ml5_indexer_subchunk_rows(n_kv: int, score_cap_bytes: int) -> int:
+    """Bound [sub_m, n_kv] FP32 indexer score working set to score_cap_bytes.
+
+    Matches Basalt Stage 8 (36 MiB cap -> 256 @ <=36K, 128 @ 64K, 64 @ 128K)
+    while stepping down in 16-row Tensor Core tiles at >147K..262K (32 @ 256K)
+    so the persistent device workspace never reallocates.
+    """
+    if n_kv <= 0:
+        return 256
+    budget_floats = max(1, int(score_cap_bytes) // 4)
+    raw_rows = budget_floats // int(n_kv)
+    if raw_rows >= 64:
+        return min(256, (raw_rows // 64) * 64)
+    if raw_rows >= 16:
+        return (raw_rows // 16) * 16
+    return max(1, raw_rows)
+
+
+def _ml5_native_4h_indexer_requested() -> bool:
+    return os.environ.get("SPARK_M5_NATIVE_4H_INDEXER", "1") != "0"
+
+
+def _ml5_indexer_score_cap_bytes() -> int:
+    mib = max(
+        4,
+        int(os.environ.get("SPARK_M5_INDEXER_SCORE_CAP_MIB", str(_DEFAULT_INDEXER_SCORE_CAP_MIB))),
+    )
+    return mib * 1024 * 1024
 
 
 class ML5SelfAddressedIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
@@ -129,6 +171,17 @@ class ML5SelfAddressedIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         self.kernel_block_size = _INDEXER_KERNEL_BLOCK_SIZE
         if self.use_pcp:
             raise NotImplementedError("ML5 packed DSA caches do not support PCP")
+        hf_text_config = self.vllm_config.model_config.hf_text_config
+        self._use_sm121_4h_subchunk = (
+            self.dcp_world_size == 1
+            and not self.use_pcp
+            and getattr(hf_text_config, "dsa_fp8_indexer", True)
+            and int(getattr(hf_text_config, "index_n_heads", 0)) == 4
+            and int(getattr(hf_text_config, "index_head_dim", 0)) == 128
+            and _ml5_native_4h_indexer_requested()
+            and ensure_sm121_ops_loaded()
+            and hasattr(torch.ops.m5nano_sm121, "dsa_indexer_score_4h_prefill")
+        )
         self.slot_mapping_buffer = torch.zeros(
             self.vllm_config.scheduler_config.max_num_batched_tokens,
             dtype=torch.int64,
@@ -153,6 +206,32 @@ class ML5SelfAddressedIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
     def set_kernel_block_size(self, kernel_block_size: int) -> None:
         del kernel_block_size
         self.kernel_block_size = _INDEXER_KERNEL_BLOCK_SIZE
+
+    def _split_prefill_chunks(
+        self,
+        compressed_seq_lens_cpu: torch.Tensor,
+        prefill_query_lens_cpu: torch.Tensor,
+        num_decodes: int,
+        max_logits_bytes: int,
+    ) -> list[tuple[slice, slice]]:
+        if self._use_sm121_4h_subchunk:
+            step_m = max(1, int(prefill_query_lens_cpu.sum().item()))
+            effective_budget = max(
+                max_logits_bytes,
+                self.max_prefill_buffer_size * step_m * 4,
+            )
+            return super()._split_prefill_chunks(
+                compressed_seq_lens_cpu,
+                prefill_query_lens_cpu,
+                num_decodes,
+                effective_budget,
+            )
+        return super()._split_prefill_chunks(
+            compressed_seq_lens_cpu,
+            prefill_query_lens_cpu,
+            num_decodes,
+            max_logits_bytes,
+        )
 
     def _map_block_table(self, block_table: torch.Tensor) -> torch.Tensor:
         if self.pages_per_block <= 1:
@@ -391,6 +470,8 @@ def _ml5_indexer_q_quant_scale(
     weights_scale: float,
     amax_floor: float,
     topk_indices_buffer: torch.Tensor | None = None,
+    k_cache_prefix: LayerNameType = "",
+    allow_unpadded_prefill: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert current_platform.is_cuda()
     if not torch.compiler.is_compiling():
@@ -424,8 +505,25 @@ def _ml5_indexer_q_quant_scale(
         topk_stride = 0
         topk_ptr = q
 
+    launch_heads = n_heads_padded
+    if (
+        allow_unpadded_prefill
+        and n_heads < n_heads_padded
+        and k_cache_prefix
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        attn_metadata = get_forward_context().attn_metadata
+        if isinstance(attn_metadata, dict):
+            meta = attn_metadata.get(_resolve_layer_name(k_cache_prefix))
+            if (
+                isinstance(meta, DeepseekV32IndexerMetadata)
+                and meta.num_decodes == 0
+                and meta.num_prefills > 0
+            ):
+                launch_heads = n_heads
+
     fp8_min, fp8_max = get_fp8_min_max()
-    _fused_indexer_q_quant_scale_kernel[(num_tokens, n_heads_padded)](
+    _fused_indexer_q_quant_scale_kernel[(num_tokens, launch_heads)](
         q,
         q.stride(0),
         q.stride(1),
@@ -460,8 +558,17 @@ def _ml5_indexer_q_quant_scale_fake(
     weights_scale: float,
     amax_floor: float,
     topk_indices_buffer: torch.Tensor | None = None,
+    k_cache_prefix: LayerNameType = "",
+    allow_unpadded_prefill: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    del weights, weights_scale, amax_floor, topk_indices_buffer
+    del (
+        weights,
+        weights_scale,
+        amax_floor,
+        topk_indices_buffer,
+        k_cache_prefix,
+        allow_unpadded_prefill,
+    )
     return (
         torch.empty(
             (q.shape[0], n_heads_padded, q.shape[2]),
@@ -688,6 +795,289 @@ direct_register_custom_op(
     op_func=_ml5_indexer_ytree_mask,
     mutates_args=["topk_indices_buffer"],
     fake_impl=_ml5_indexer_ytree_mask_fake,
+)
+
+
+def _ml5_sparse_attn_indexer(
+    hidden_states: torch.Tensor,
+    k_cache_prefix: LayerNameType,
+    kv_cache: torch.Tensor,
+    q_quant: torch.Tensor,
+    weights: torch.Tensor,
+    quant_block_size: int,
+    scale_fmt: str | None,
+    topk_tokens: int,
+    head_dim: int,
+    max_model_len: int,
+    total_seq_lens: int,
+    topk_indices_buffer: torch.Tensor,
+    skip_k_cache_insert: bool,
+    use_pcp: bool,
+    dense_mha_metadata_layer_name: LayerNameType,
+    use_fp4_cache: bool = False,
+    dcp_rank: int = 0,
+    dcp_world_size: int = 1,
+    cp_kv_cache_interleave_size: int = 1,
+    skip_topk_buffer_clear: bool = True,
+    topk_backend: str = "auto",
+    use_sm121_4h_prefill: bool = False,
+    score_cap_bytes: int = _DEFAULT_INDEXER_SCORE_CAP_MIB * 1024 * 1024,
+) -> torch.Tensor:
+    forward_context = get_forward_context()
+    attn_metadata = forward_context.attn_metadata
+    if not isinstance(attn_metadata, dict) or not use_sm121_4h_prefill:
+        return torch.ops.vllm.sparse_attn_indexer(
+            hidden_states,
+            k_cache_prefix,
+            kv_cache,
+            q_quant,
+            None,
+            None,
+            weights,
+            quant_block_size,
+            scale_fmt,
+            topk_tokens,
+            head_dim,
+            max_model_len,
+            total_seq_lens,
+            topk_indices_buffer,
+            skip_k_cache_insert,
+            use_pcp,
+            dense_mha_metadata_layer_name,
+            use_fp4_cache,
+            dcp_rank,
+            dcp_world_size,
+            cp_kv_cache_interleave_size,
+            skip_topk_buffer_clear,
+            candidate_blocks=None,
+            candidate_block_size=0,
+            candidate_write=False,
+            topk_backend=topk_backend,
+        )
+
+    resolved_prefix = _resolve_layer_name(k_cache_prefix)
+    attn_metadata_narrowed = attn_metadata[resolved_prefix]
+    assert isinstance(attn_metadata_narrowed, DeepseekV32IndexerMetadata)
+    has_prefill = attn_metadata_narrowed.num_prefills > 0
+    has_decode = attn_metadata_narrowed.num_decodes > 0
+    if (
+        not has_prefill
+        or torch.cuda.is_current_stream_capturing()
+        or use_fp4_cache
+        or use_pcp
+        or dcp_world_size > 1
+    ):
+        return torch.ops.vllm.sparse_attn_indexer(
+            hidden_states,
+            k_cache_prefix,
+            kv_cache,
+            q_quant,
+            None,
+            None,
+            weights,
+            quant_block_size,
+            scale_fmt,
+            topk_tokens,
+            head_dim,
+            max_model_len,
+            total_seq_lens,
+            topk_indices_buffer,
+            skip_k_cache_insert,
+            use_pcp,
+            dense_mha_metadata_layer_name,
+            use_fp4_cache,
+            dcp_rank,
+            dcp_world_size,
+            cp_kv_cache_interleave_size,
+            skip_topk_buffer_clear,
+            candidate_blocks=None,
+            candidate_block_size=0,
+            candidate_write=False,
+            topk_backend=topk_backend,
+        )
+
+    if forward_context.cudagraph_runtime_mode != CUDAGraphMode.FULL:
+        dense_mha_layer = _resolve_layer_name(dense_mha_metadata_layer_name)
+        if dense_mha_layer:
+            mla_metadata = attn_metadata.get(dense_mha_layer)
+            prefill_mha = getattr(mla_metadata, "prefill", None)
+            if (
+                getattr(prefill_mha, "use_dense_mha", False)
+                and getattr(mla_metadata, "num_decode_tokens", -1) == 0
+            ):
+                return topk_indices_buffer
+
+    if not skip_topk_buffer_clear:
+        topk_indices_buffer[: hidden_states.shape[0]] = -1
+
+    prefill_metadata = attn_metadata_narrowed.prefill
+    assert prefill_metadata is not None
+    fp8_dtype = current_platform.fp8_dtype()
+    values_spec, scales_spec = _gather_workspace_shapes(
+        total_seq_lens, head_dim, fp8_dtype, False
+    )
+    k_quant_full, k_scale_full = current_workspace_manager().get_simultaneous(
+        values_spec,
+        scales_spec,
+    )
+
+    for chunk in prefill_metadata.chunks:
+        cu_seqlen_ks = chunk.cu_seqlen_ks
+        cu_seqlen_ke = chunk.cu_seqlen_ke
+        assert chunk.local_cu_seq_lens is not None
+        k_quant = k_quant_full[: chunk.max_local_total_seq_lens]
+        k_scale = k_scale_full[: chunk.max_local_total_seq_lens]
+        if not chunk.skip_kv_gather and chunk.local_total_seq_lens > 0:
+            ops.cp_gather_indexer_k_quant_cache(
+                kv_cache,
+                k_quant,
+                k_scale,
+                chunk.block_table,
+                chunk.local_cu_seq_lens,
+            )
+
+        q_chunk = q_quant[chunk.token_start : chunk.token_end, :4, :]
+        w_chunk = weights[chunk.token_start : chunk.token_end, :4]
+        topk_chunk = topk_indices_buffer[
+            chunk.token_start : chunk.token_end, :topk_tokens
+        ]
+        m_chunk = int(q_chunk.shape[0])
+        n_kv = int(k_quant.shape[0])
+        if chunk.local_total_seq_lens == 0 or m_chunk == 0 or n_kv == 0:
+            topk_chunk.fill_(-1)
+            continue
+
+        k_scale_f32 = k_scale.view(torch.float32).squeeze(-1)
+        sub_step = compute_ml5_indexer_subchunk_rows(n_kv, score_cap_bytes)
+        for q_off in range(0, m_chunk, sub_step):
+            sub_rows = min(sub_step, m_chunk - q_off)
+            ks_sub = cu_seqlen_ks[q_off : q_off + sub_rows]
+            ke_sub = cu_seqlen_ke[q_off : q_off + sub_rows]
+            scores_view = torch.ops.m5nano_sm121.dsa_indexer_score_4h_prefill(
+                q_chunk[q_off : q_off + sub_rows],
+                w_chunk[q_off : q_off + sub_rows],
+                k_quant,
+                k_scale_f32,
+                ks_sub,
+                ke_sub,
+            )
+            ops.top_k_per_row_prefill(
+                scores_view,
+                ks_sub,
+                ke_sub,
+                topk_chunk[q_off : q_off + sub_rows],
+                sub_rows,
+                scores_view.stride(0),
+                scores_view.stride(1),
+                topk_tokens,
+            )
+
+    if has_decode:
+        decode_metadata = attn_metadata_narrowed.decode
+        assert decode_metadata is not None
+        num_decode_tokens = attn_metadata_narrowed.num_decode_tokens
+        kv_cache_view = kv_cache_as_quant_view(kv_cache, head_dim, False)
+        decode_lens = decode_metadata.decode_lens
+        if num_decode_tokens == 0:
+            padded_q = q_quant[:1].reshape(1, 1, *q_quant.shape[1:])
+        elif decode_metadata.requires_padding:
+            padded_q = pack_seq_triton(q_quant[:num_decode_tokens], decode_lens)
+        else:
+            padded_q = q_quant[:num_decode_tokens].reshape(
+                decode_lens.shape[0], -1, *q_quant.shape[1:]
+            )
+        batch_size = padded_q.shape[0]
+        next_n = padded_q.shape[1]
+        num_padded_tokens = batch_size * next_n
+        seq_lens = decode_metadata.seq_lens[:batch_size]
+        logits = fp8_fp4_paged_mqa_logits(
+            (padded_q, None),
+            kv_cache_view,
+            weights[:num_padded_tokens],
+            seq_lens,
+            decode_metadata.block_table,
+            decode_metadata.schedule_metadata,
+            max_model_len=max_model_len,
+            clean_logits=False,
+            indices=decode_metadata.indices,
+        )
+        topk_decode = topk_indices_buffer[:num_padded_tokens, :topk_tokens]
+        get_indexer_topk(topk_backend)(
+            logits,
+            seq_lens,
+            next_n,
+            topk_decode,
+            topk_tokens,
+            attn_metadata_narrowed.max_seq_len,
+        )
+        if decode_metadata.requires_padding:
+            unpacked = unpack_seq_triton(
+                topk_decode.reshape(batch_size, -1, topk_decode.shape[-1]),
+                decode_lens,
+            )
+            topk_indices_buffer[: unpacked.shape[0], : unpacked.shape[-1]] = unpacked
+
+    return topk_indices_buffer
+
+
+def _ml5_sparse_attn_indexer_fake(
+    hidden_states: torch.Tensor,
+    k_cache_prefix: LayerNameType,
+    kv_cache: torch.Tensor,
+    q_quant: torch.Tensor,
+    weights: torch.Tensor,
+    quant_block_size: int,
+    scale_fmt: str | None,
+    topk_tokens: int,
+    head_dim: int,
+    max_model_len: int,
+    total_seq_lens: int,
+    topk_indices_buffer: torch.Tensor,
+    skip_k_cache_insert: bool,
+    use_pcp: bool,
+    dense_mha_metadata_layer_name: LayerNameType,
+    use_fp4_cache: bool = False,
+    dcp_rank: int = 0,
+    dcp_world_size: int = 1,
+    cp_kv_cache_interleave_size: int = 1,
+    skip_topk_buffer_clear: bool = True,
+    topk_backend: str = "auto",
+    use_sm121_4h_prefill: bool = False,
+    score_cap_bytes: int = _DEFAULT_INDEXER_SCORE_CAP_MIB * 1024 * 1024,
+) -> torch.Tensor:
+    del (
+        hidden_states,
+        k_cache_prefix,
+        kv_cache,
+        q_quant,
+        weights,
+        quant_block_size,
+        scale_fmt,
+        topk_tokens,
+        head_dim,
+        max_model_len,
+        total_seq_lens,
+        skip_k_cache_insert,
+        use_pcp,
+        dense_mha_metadata_layer_name,
+        use_fp4_cache,
+        dcp_rank,
+        dcp_world_size,
+        cp_kv_cache_interleave_size,
+        skip_topk_buffer_clear,
+        topk_backend,
+        use_sm121_4h_prefill,
+        score_cap_bytes,
+    )
+    return topk_indices_buffer
+
+
+direct_register_custom_op(
+    op_name="mistral_large5_sparse_attn_indexer",
+    op_func=_ml5_sparse_attn_indexer,
+    mutates_args=["topk_indices_buffer"],
+    fake_impl=_ml5_sparse_attn_indexer_fake,
+    dispatch_key=current_platform.dispatch_key,
 )
 
 
@@ -933,6 +1323,25 @@ class MistralLarge5Indexer(nn.Module):
             topk_indices_buffer,
             skip_k_cache_insert=self.use_fused_fp8,
         )
+        self._score_cap_bytes = _ml5_indexer_score_cap_bytes()
+        self._use_sm121_4h_indexer = (
+            self.use_fused_fp8
+            and self.n_heads == 4
+            and self.head_dim == 128
+            and not self.indexer_op.use_fp4_cache
+            and not self.indexer_op.use_pcp
+            and self.indexer_op.dcp_world_size == 1
+            and self.indexer_op.candidate_blocks is None
+            and not _mqa_logits_use_mx_scales()
+            and _ml5_native_4h_indexer_requested()
+            and ensure_sm121_ops_loaded()
+            and hasattr(torch.ops.m5nano_sm121, "dsa_indexer_score_4h_prefill")
+        )
+        if self._use_sm121_4h_indexer:
+            torch.ops.m5nano_sm121.dsa_indexer_reserve_workspace(
+                self._score_cap_bytes,
+                torch.device("cuda", torch.cuda.current_device()),
+            )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         q_in = self.q_input_norm(hidden_states)
@@ -942,6 +1351,7 @@ class MistralLarge5Indexer(nn.Module):
         k, weights = kw.split([self.head_dim, self.n_heads], dim=-1)
 
         if self.use_fused_fp8:
+            encoded_prefix = _encode_layer_name(self.k_cache.prefix)
             q_fp8, weights = torch.ops.vllm.mistral_large5_indexer_q_quant_scale(
                 q,
                 weights,
@@ -949,6 +1359,8 @@ class MistralLarge5Indexer(nn.Module):
                 self.weights_scale,
                 self.q_amax_floor,
                 self.topk_indices_buffer,
+                encoded_prefix,
+                self._use_sm121_4h_indexer,
             )
             assert self.k_norm.weight is not None and self.k_norm.bias is not None
             torch.ops.vllm.mistral_large5_indexer_k_norm_cache_write(
@@ -957,17 +1369,15 @@ class MistralLarge5Indexer(nn.Module):
                 self.k_norm.bias,
                 float(self.k_norm.eps),
                 self.k_cache.paged_kv_cache,
-                _encode_layer_name(self.k_cache.prefix),
+                encoded_prefix,
                 self.k_amax_floor,
             )
             op = self.indexer_op
-            res = torch.ops.vllm.sparse_attn_indexer(
+            res = torch.ops.vllm.mistral_large5_sparse_attn_indexer(
                 hidden_states,
-                _encode_layer_name(self.k_cache.prefix),
+                encoded_prefix,
                 self.k_cache.paged_kv_cache,
                 q_fp8,
-                None,
-                None,
                 weights,
                 op.quant_block_size,
                 op.scale_fmt,
@@ -984,10 +1394,9 @@ class MistralLarge5Indexer(nn.Module):
                 op.dcp_world_size,
                 op.cp_kv_cache_interleave_size,
                 True,
-                candidate_blocks=op.candidate_blocks,
-                candidate_block_size=op.candidate_block_size,
-                candidate_write=op.candidate_write,
-                topk_backend=op.topk_backend,
+                op.topk_backend,
+                self._use_sm121_4h_indexer,
+                self._score_cap_bytes,
             )
             if self._is_target_layer:
                 torch.ops.vllm.mistral_large5_indexer_ytree_mask(

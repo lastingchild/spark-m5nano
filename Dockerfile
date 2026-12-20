@@ -106,6 +106,8 @@ for op_name in (
     "lm_head_build_exact_screen",
     "lm_head_exact_screen_argmax",
     "mxfp8_small_m_gemv",
+    "dsa_indexer_reserve_workspace",
+    "dsa_indexer_score_4h_prefill",
 ):
     assert hasattr(torch.ops.m5nano_sm121, op_name), f"missing op {op_name}"
 

@@ -6,6 +6,7 @@
 //   4. m5nano_sm121::sparse_mqa_fp8_decode   (Double-Buffered cp.async Split-K 528B fp8_ds_mla Sparse-MQA Decode/Verify)
 //   5. m5nano_sm121::lm_head_exact_screen_*  (Certified Lossless 6-Bit Planar Upper-Bound Screen + Exact BF16 Argmax, KL=0)
 //   6. m5nano_sm121::mxfp8_small_m_gemv      (M <= 4 Launch-Free Inline-Quant & Swizzled-QA MXFP8 GEMV)
+//   7. m5nano_sm121::dsa_indexer_score_4h_*  (4-Head SM121 FP8 TC ReLU Indexer + 36 MiB Static Sub-Chunk Buffer)
 
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -6528,6 +6529,410 @@ void mxfp8_small_m_gemv_op(
     }
 }
 
+
+// ============================================================================
+// Part 9: SM121 Native 4-Head Tensor-Core DSA Indexer Scoring & Static Buffer
+//   - Eliminates 4 -> 32 head zero-padding waste (8x fewer Tensor Core MMAs)
+//   - Reuses a single per-device static FP32 score buffer (default 36 MiB)
+//     across query sub-chunks (256 @ <=32K, 128 @ 64K, 64 @ 128K, 32 @ 256K),
+//     removing dynamic [M, N_kv] logits allocations on 123.18 GiB GB10 UMA
+//   - Early-exits [16 x 32] tiles completely outside [min_ks, max_ke)
+//   - Named scalar registers only (STACK = 0, LOCAL = 0 under build_ops.py)
+// ============================================================================
+
+constexpr int kDsaIdxHeads = 4;
+constexpr int kDsaIdxDim = 128;
+constexpr int64_t kDefaultDsaScoreBudgetBytes = 36LL * 1024LL * 1024LL;
+
+struct DeviceDsaIndexerWorkspace {
+    int device_idx = -1;
+    int64_t cap_floats = 0;
+    torch::Tensor scores_buf;
+
+    void ensure(int dev, int64_t req_floats) {
+        if (device_idx == dev && req_floats <= cap_floats) {
+            return;
+        }
+        const int64_t min_floats = kDefaultDsaScoreBudgetBytes / static_cast<int64_t>(sizeof(float));
+        const int64_t alloc_floats = std::max<int64_t>(req_floats, min_floats);
+        scores_buf = torch::empty(
+            {alloc_floats},
+            torch::TensorOptions().device(torch::kCUDA, dev).dtype(torch::kFloat32)
+        );
+        device_idx = dev;
+        cap_floats = alloc_floats;
+    }
+};
+
+DeviceDsaIndexerWorkspace& get_dsa_indexer_workspace(int dev, int64_t score_budget_bytes) {
+    static std::mutex mu;
+    static DeviceDsaIndexerWorkspace workspaces[16];
+    TORCH_CHECK(dev >= 0 && dev < 16, "Unsupported CUDA device index: ", dev);
+    const int64_t req_floats = std::max<int64_t>(
+        1,
+        (score_budget_bytes + static_cast<int64_t>(sizeof(float)) - 1) /
+            static_cast<int64_t>(sizeof(float))
+    );
+    DeviceDsaIndexerWorkspace& ws = workspaces[dev];
+    if (ws.device_idx != dev || req_floats > ws.cap_floats) {
+        std::lock_guard<std::mutex> lock(mu);
+        ws.ensure(dev, req_floats);
+    }
+    return ws;
+}
+
+void dsa_indexer_reserve_workspace_op(int64_t score_budget_bytes, c10::Device device) {
+    const int dev = device.has_index() ? device.index() : c10::cuda::current_device();
+    c10::cuda::CUDAGuard guard(dev);
+    const int64_t budget = (score_budget_bytes > 0) ? score_budget_bytes : kDefaultDsaScoreBudgetBytes;
+    (void)get_dsa_indexer_workspace(dev, budget);
+}
+
+M5_DEVICE void mma_e4m3_m16n8k32_4s(
+    float& d0,
+    float& d1,
+    float& d2,
+    float& d3,
+    uint32_t a0,
+    uint32_t a1,
+    uint32_t a2,
+    uint32_t a3,
+    uint32_t b0,
+    uint32_t b1
+) noexcept {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+    );
+#else
+    (void)d0;
+    (void)d1;
+    (void)d2;
+    (void)d3;
+    (void)a0;
+    (void)a1;
+    (void)a2;
+    (void)a3;
+    (void)b0;
+    (void)b1;
+#endif
+}
+
+template <bool kQAligned16, bool kKAligned16>
+__global__ void __launch_bounds__(128, 4) sm121_dsa_indexer_score_tc_4h_kernel(
+    const uint8_t* __restrict__ q_fp8,
+    const float* __restrict__ w_eff,
+    const uint8_t* __restrict__ k_quant,
+    const float* __restrict__ k_scale,
+    const int32_t* __restrict__ cu_seqlen_ks,
+    const int32_t* __restrict__ cu_seqlen_ke,
+    float* __restrict__ scores_out,
+    int sub_m,
+    int n_kv,
+    int64_t stride_q_m,
+    int64_t stride_w_m
+) {
+    __shared__ __align__(16) uint32_t s_q[16][kDsaIdxHeads][32];
+    __shared__ float s_w[16][kDsaIdxHeads];
+    __shared__ int32_t s_ks[16];
+    __shared__ int32_t s_ke[16];
+    __shared__ int32_t s_bounds[2];
+    __shared__ __align__(16) uint32_t s_k[32][36];
+    __shared__ float s_kscale[32];
+
+    const int k_base = static_cast<int>(blockIdx.x) * 32;
+    const int t_base = static_cast<int>(blockIdx.y) * 16;
+    if (k_base >= n_kv || t_base >= sub_m) {
+        return;
+    }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int valid_t = (sub_m - t_base < 16) ? (sub_m - t_base) : 16;
+
+    if (tid < 32) {
+        int32_t ks_v = INT32_MAX;
+        int32_t ke_v = 0;
+        if (tid < valid_t) {
+            ks_v = __ldg(cu_seqlen_ks + t_base + tid);
+            ke_v = __ldg(cu_seqlen_ke + t_base + tid);
+        }
+        if (tid < 16) {
+            s_ks[tid] = (tid < valid_t) ? ks_v : 0;
+            s_ke[tid] = (tid < valid_t) ? ke_v : 0;
+        }
+        #pragma unroll
+        for (int offset = 16; offset >= 1; offset >>= 1) {
+            const int32_t o_ks = __shfl_xor_sync(0xFFFFFFFFU, ks_v, offset);
+            const int32_t o_ke = __shfl_xor_sync(0xFFFFFFFFU, ke_v, offset);
+            ks_v = (o_ks < ks_v) ? o_ks : ks_v;
+            ke_v = (o_ke > ke_v) ? o_ke : ke_v;
+        }
+        if (tid == 0) {
+            s_bounds[0] = ks_v;
+            s_bounds[1] = ke_v;
+        }
+    }
+    __syncthreads();
+
+    if (k_base >= s_bounds[1] || (k_base + 32) <= s_bounds[0]) {
+        return;
+    }
+
+    for (int t = warp; t < valid_t; t += 4) {
+        const uint8_t* q_row =
+            q_fp8 + static_cast<size_t>(t_base + t) * static_cast<size_t>(stride_q_m);
+        if constexpr (kQAligned16) {
+            reinterpret_cast<uint4*>(s_q[t])[lane] =
+                __ldg(reinterpret_cast<const uint4*>(q_row) + lane);
+        } else {
+            uint32_t* q_dst32 = &s_q[t][0][0];
+            const uint32_t* q_src32 = reinterpret_cast<const uint32_t*>(q_row);
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                q_dst32[lane * 4 + u] = __ldg(q_src32 + lane * 4 + u);
+            }
+        }
+        if (lane < kDsaIdxHeads) {
+            s_w[t][lane] = __ldg(
+                w_eff + static_cast<size_t>(t_base + t) * static_cast<size_t>(stride_w_m) + lane
+            );
+        }
+    }
+
+    const int valid_k = (n_kv - k_base < 32) ? (n_kv - k_base) : 32;
+    #pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const int idx = pass * 128 + tid;
+        const int k = idx >> 3;
+        const int u4 = idx & 7;
+        if (k < valid_k) {
+            const uint8_t* k_row =
+                k_quant + static_cast<size_t>(k_base + k) * static_cast<size_t>(kDsaIdxDim);
+            if constexpr (kKAligned16) {
+                reinterpret_cast<uint4*>(s_k[k])[u4] =
+                    moe_ld_u4_cs(reinterpret_cast<const uint4*>(k_row) + u4);
+            } else {
+                const uint32_t* k_src32 = reinterpret_cast<const uint32_t*>(k_row) + u4 * 4;
+                s_k[k][u4 * 4 + 0] = __ldg(k_src32 + 0);
+                s_k[k][u4 * 4 + 1] = __ldg(k_src32 + 1);
+                s_k[k][u4 * 4 + 2] = __ldg(k_src32 + 2);
+                s_k[k][u4 * 4 + 3] = __ldg(k_src32 + 3);
+            }
+        } else {
+            reinterpret_cast<uint4*>(s_k[k])[u4] = make_uint4(0U, 0U, 0U, 0U);
+        }
+    }
+    if (tid < 32) {
+        s_kscale[tid] = (tid < valid_k) ? __ldg(k_scale + k_base + tid) : 0.0f;
+    }
+    __syncthreads();
+
+    const int group = lane >> 2;
+    const int tig = lane & 3;
+    const int wk = warp * 8;
+    const int my_k = wk + group;
+    const bool my_k_ok = (my_k < valid_k);
+    const uint32_t* kr = s_k[my_k];
+
+    const bool r0_ok = (group < valid_t);
+    const bool r1_ok = ((group + 8) < valid_t);
+
+    float tot0 = 0.0f;
+    float tot1 = 0.0f;
+    float tot2 = 0.0f;
+    float tot3 = 0.0f;
+
+    #pragma unroll
+    for (int h = 0; h < kDsaIdxHeads; ++h) {
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        float acc2 = 0.0f;
+        float acc3 = 0.0f;
+        const uint32_t* ql = s_q[group][h];
+        const uint32_t* qh = s_q[group + 8][h];
+
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const uint32_t a0 = r0_ok ? ql[ks * 8 + tig] : 0U;
+            const uint32_t a1 = r1_ok ? qh[ks * 8 + tig] : 0U;
+            const uint32_t a2 = r0_ok ? ql[ks * 8 + 4 + tig] : 0U;
+            const uint32_t a3 = r1_ok ? qh[ks * 8 + 4 + tig] : 0U;
+            const uint32_t b0 = my_k_ok ? kr[ks * 8 + tig] : 0U;
+            const uint32_t b1 = my_k_ok ? kr[ks * 8 + 4 + tig] : 0U;
+            mma_e4m3_m16n8k32_4s(acc0, acc1, acc2, acc3, a0, a1, a2, a3, b0, b1);
+        }
+
+        const float w0 = r0_ok ? s_w[group][h] : 0.0f;
+        const float w1 = r1_ok ? s_w[group + 8][h] : 0.0f;
+        if (acc0 > 0.0f) tot0 = fmaf(w0, acc0, tot0);
+        if (acc1 > 0.0f) tot1 = fmaf(w0, acc1, tot1);
+        if (acc2 > 0.0f) tot2 = fmaf(w1, acc2, tot2);
+        if (acc3 > 0.0f) tot3 = fmaf(w1, acc3, tot3);
+    }
+
+    const int local_c0 = wk + tig * 2;
+    const int local_c1 = local_c0 + 1;
+    const int j0 = k_base + local_c0;
+    const int j1 = j0 + 1;
+    const float ks0 = (local_c0 < valid_k) ? s_kscale[local_c0] : 0.0f;
+    const float ks1 = (local_c1 < valid_k) ? s_kscale[local_c1] : 0.0f;
+
+    if (r0_ok) {
+        const int32_t row_ks = s_ks[group];
+        const int32_t row_ke = s_ke[group];
+        float* dst = scores_out + static_cast<size_t>(t_base + group) * static_cast<size_t>(n_kv);
+        if (j0 < n_kv) {
+            dst[j0] = (j0 >= row_ks && j0 < row_ke) ? (tot0 * ks0) : -INFINITY;
+        }
+        if (j1 < n_kv) {
+            dst[j1] = (j1 >= row_ks && j1 < row_ke) ? (tot1 * ks1) : -INFINITY;
+        }
+    }
+    if (r1_ok) {
+        const int32_t row_ks = s_ks[group + 8];
+        const int32_t row_ke = s_ke[group + 8];
+        float* dst =
+            scores_out + static_cast<size_t>(t_base + group + 8) * static_cast<size_t>(n_kv);
+        if (j0 < n_kv) {
+            dst[j0] = (j0 >= row_ks && j0 < row_ke) ? (tot2 * ks0) : -INFINITY;
+        }
+        if (j1 < n_kv) {
+            dst[j1] = (j1 >= row_ks && j1 < row_ke) ? (tot3 * ks1) : -INFINITY;
+        }
+    }
+}
+
+torch::Tensor dsa_indexer_score_4h_prefill_op(
+    const torch::Tensor& q_fp8,
+    const torch::Tensor& weights,
+    const torch::Tensor& k_quant,
+    const torch::Tensor& k_scale,
+    const torch::Tensor& cu_seqlen_ks,
+    const torch::Tensor& cu_seqlen_ke
+) {
+    TORCH_CHECK(q_fp8.is_cuda(), "q_fp8 must be a CUDA tensor");
+    TORCH_CHECK(
+        q_fp8.dim() == 3 && q_fp8.size(1) >= kDsaIdxHeads && q_fp8.size(2) == kDsaIdxDim &&
+            q_fp8.stride(1) == kDsaIdxDim && q_fp8.stride(2) == 1 && q_fp8.element_size() == 1,
+        "q_fp8 must have shape [M, >=4, 128] with contiguous headxdim bytes"
+    );
+    const int64_t sub_m = q_fp8.size(0);
+    TORCH_CHECK(
+        weights.is_cuda() && weights.scalar_type() == torch::kFloat32 && weights.dim() == 2 &&
+            weights.size(0) == sub_m && weights.size(1) >= kDsaIdxHeads && weights.stride(1) == 1,
+        "weights must be CUDA float32 [M, >=4] with stride(1) == 1"
+    );
+    TORCH_CHECK(
+        k_quant.is_cuda() && k_quant.is_contiguous() && k_quant.dim() == 2 &&
+            k_quant.size(1) == kDsaIdxDim && k_quant.element_size() == 1,
+        "k_quant must be contiguous CUDA 1-byte [N_kv, 128]"
+    );
+    const int64_t n_kv = k_quant.size(0);
+    const bool scale_is_f32_1d =
+        (k_scale.scalar_type() == torch::kFloat32 && k_scale.dim() == 1 && k_scale.size(0) == n_kv);
+    const bool scale_is_u8_4 =
+        (k_scale.scalar_type() == torch::kUInt8 && k_scale.dim() == 2 &&
+         k_scale.size(0) == n_kv && k_scale.size(1) == 4);
+    TORCH_CHECK(
+        k_scale.is_cuda() && k_scale.is_contiguous() && (scale_is_f32_1d || scale_is_u8_4),
+        "k_scale must be contiguous CUDA float32[N_kv] or uint8[N_kv, 4]"
+    );
+    TORCH_CHECK(
+        (reinterpret_cast<uintptr_t>(k_scale.data_ptr()) & 3ULL) == 0ULL,
+        "k_scale base pointer must be 4-byte aligned"
+    );
+    TORCH_CHECK(
+        cu_seqlen_ks.is_cuda() && cu_seqlen_ks.is_contiguous() &&
+            cu_seqlen_ks.scalar_type() == torch::kInt32 && cu_seqlen_ks.dim() == 1 &&
+            cu_seqlen_ks.size(0) == sub_m,
+        "cu_seqlen_ks must be contiguous CUDA int32[M]"
+    );
+    TORCH_CHECK(
+        cu_seqlen_ke.is_cuda() && cu_seqlen_ke.is_contiguous() &&
+            cu_seqlen_ke.scalar_type() == torch::kInt32 && cu_seqlen_ke.dim() == 1 &&
+            cu_seqlen_ke.size(0) == sub_m,
+        "cu_seqlen_ke must be contiguous CUDA int32[M]"
+    );
+
+    const int dev = q_fp8.get_device();
+    c10::cuda::CUDAGuard guard(dev);
+    if (sub_m == 0 || n_kv == 0) {
+        return torch::empty(
+            {sub_m, n_kv},
+            torch::TensorOptions().device(torch::kCUDA, dev).dtype(torch::kFloat32)
+        );
+    }
+
+    const int64_t req_bytes = sub_m * n_kv * static_cast<int64_t>(sizeof(float));
+    DeviceDsaIndexerWorkspace& ws = get_dsa_indexer_workspace(dev, req_bytes);
+    torch::Tensor scores_view = ws.scores_buf.as_strided({sub_m, n_kv}, {n_kv, 1});
+
+    const uint8_t* q_ptr = reinterpret_cast<const uint8_t*>(q_fp8.data_ptr());
+    const float* w_ptr = weights.data_ptr<float>();
+    const uint8_t* k_ptr = reinterpret_cast<const uint8_t*>(k_quant.data_ptr());
+    const float* ks_ptr = reinterpret_cast<const float*>(k_scale.data_ptr());
+    const int64_t stride_q_m = q_fp8.stride(0);
+    const int64_t stride_w_m = weights.stride(0);
+
+    const bool q_aligned16 =
+        ((reinterpret_cast<uintptr_t>(q_ptr) & 15ULL) == 0ULL) && ((stride_q_m & 15LL) == 0LL);
+    const bool k_aligned16 = ((reinterpret_cast<uintptr_t>(k_ptr) & 15ULL) == 0ULL);
+    if (!q_aligned16) {
+        TORCH_CHECK(
+            ((reinterpret_cast<uintptr_t>(q_ptr) & 3ULL) == 0ULL) && ((stride_q_m & 3LL) == 0LL),
+            "q_fp8 pointer/stride must be at least 4-byte aligned"
+        );
+    }
+    if (!k_aligned16) {
+        TORCH_CHECK(
+            (reinterpret_cast<uintptr_t>(k_ptr) & 3ULL) == 0ULL,
+            "k_quant pointer must be at least 4-byte aligned"
+        );
+    }
+
+    const uint32_t grid_x = static_cast<uint32_t>((n_kv + 31) / 32);
+    const uint32_t grid_y = static_cast<uint32_t>((sub_m + 15) / 16);
+    TORCH_CHECK(grid_y <= 65535U, "sub_m exceeds CUDA gridDim.y limit: ", sub_m);
+
+    cudaStream_t st = c10::cuda::getCurrentCUDAStream(dev).stream();
+    dim3 grid(grid_x, grid_y, 1U);
+    if (q_aligned16 && k_aligned16) {
+        sm121_dsa_indexer_score_tc_4h_kernel<true, true><<<grid, 128, 0, st>>>(
+            q_ptr,
+            w_ptr,
+            k_ptr,
+            ks_ptr,
+            cu_seqlen_ks.data_ptr<int32_t>(),
+            cu_seqlen_ke.data_ptr<int32_t>(),
+            scores_view.data_ptr<float>(),
+            static_cast<int>(sub_m),
+            static_cast<int>(n_kv),
+            stride_q_m,
+            stride_w_m
+        );
+    } else {
+        sm121_dsa_indexer_score_tc_4h_kernel<false, false><<<grid, 128, 0, st>>>(
+            q_ptr,
+            w_ptr,
+            k_ptr,
+            ks_ptr,
+            cu_seqlen_ks.data_ptr<int32_t>(),
+            cu_seqlen_ke.data_ptr<int32_t>(),
+            scores_view.data_ptr<float>(),
+            static_cast<int>(sub_m),
+            static_cast<int>(n_kv),
+            stride_q_m,
+            stride_w_m
+        );
+    }
+    return scores_view;
+}
+
 } // namespace
 } // namespace spark_m5nano
 
@@ -6571,6 +6976,13 @@ TORCH_LIBRARY(m5nano_sm121, m) {
     m.def(
         "mxfp8_small_m_gemv(Tensor? x_bf16, Tensor? q_fp8, Tensor? q_scale, Tensor weight, Tensor weight_scale, Tensor? bias, Tensor(a!) output) -> ()"
     );
+    m.def(
+        "dsa_indexer_reserve_workspace(int score_budget_bytes, Device device) -> ()",
+        &spark_m5nano::dsa_indexer_reserve_workspace_op
+    );
+    m.def(
+        "dsa_indexer_score_4h_prefill(Tensor q_fp8, Tensor weights, Tensor k_quant, Tensor k_scale, Tensor cu_seqlen_ks, Tensor cu_seqlen_ke) -> Tensor"
+    );
 }
 
 TORCH_LIBRARY_IMPL(m5nano_sm121, CUDA, m) {
@@ -6583,4 +6995,5 @@ TORCH_LIBRARY_IMPL(m5nano_sm121, CUDA, m) {
     m.impl("lm_head_build_exact_screen", &spark_m5nano::lm_head_build_exact_screen_op);
     m.impl("lm_head_exact_screen_argmax", &spark_m5nano::lm_head_exact_screen_argmax_op);
     m.impl("mxfp8_small_m_gemv", &spark_m5nano::mxfp8_small_m_gemv_op);
+    m.impl("dsa_indexer_score_4h_prefill", &spark_m5nano::dsa_indexer_score_4h_prefill_op);
 }

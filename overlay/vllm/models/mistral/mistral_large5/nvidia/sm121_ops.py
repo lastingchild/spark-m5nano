@@ -192,6 +192,22 @@ def ensure_sm121_ops_loaded() -> bool:
     ) -> None:
         return None
 
+    @torch.library.register_fake("m5nano_sm121::dsa_indexer_score_4h_prefill")
+    def _dsa_indexer_score_4h_prefill_fake(
+        q_fp8: torch.Tensor,
+        weights: torch.Tensor,
+        k_quant: torch.Tensor,
+        k_scale: torch.Tensor,
+        cu_seqlen_ks: torch.Tensor,
+        cu_seqlen_ke: torch.Tensor,
+    ) -> torch.Tensor:
+        del weights, k_scale, cu_seqlen_ks, cu_seqlen_ke
+        return torch.empty(
+            (q_fp8.shape[0], k_quant.shape[0]),
+            dtype=torch.float32,
+            device=q_fp8.device,
+        )
+
     logger.info("Loaded SM121 native CUDA ops from %s", so_path)
     _LOADED = True
     return True
