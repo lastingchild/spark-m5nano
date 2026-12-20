@@ -1554,54 +1554,52 @@ __global__ void __launch_bounds__(256, 2) sm121_moe_tc_csr_w1_quant_kernel(
                 ? reinterpret_cast<const uint4*>(all_lat_fp8 + static_cast<size_t>(s_gt[r]) * latent_dim)[c16]
                 : make_uint4(0U, 0U, 0U, 0U);
     }
-    uint32_t pre_sa4 = 0x7f7f7f7fU;
-    if (n_it4 > 0U && threadIdx.x < kTileM && threadIdx.x < cnt) {
-        const uint8_t* sp = all_lat_scale + static_cast<size_t>(s_gt[threadIdx.x]) * latent_blocks;
-        pre_sa4 = ((reinterpret_cast<uintptr_t>(sp) & 3ULL) == 0ULL)
-                      ? *reinterpret_cast<const uint32_t*>(sp)
-                      : (static_cast<uint32_t>(sp[0]) | (static_cast<uint32_t>(sp[1]) << 8) |
-                         (static_cast<uint32_t>(sp[2]) << 16) | (static_cast<uint32_t>(sp[3]) << 24));
-    }
-
     uint4 pre[kBPasses];
-    uint32_t pre_sc[kBPasses];
     #pragma unroll
     for (uint32_t bp = 0U; bp < kBPasses; ++bp) {
         const uint32_t nt = bp * 8U + wid;
         const uint32_t nr = cta_n0 + nt * 8U + r_sub;
-        const uint32_t sc_nr = cta_n0 + nt * 8U + lane;
         if (n_it4 > 0U && nt < kNTiles && nr < local_expert_inter) {
             const uint8_t* w1_row = experts_w1_mxfp4 + (static_cast<size_t>(eid) * local_expert_inter + nr) * packed_latent;
             pre[bp] = moe_ld_u4_cs(reinterpret_cast<const uint4*>(w1_row) + c_u4);
         } else {
             pre[bp] = make_uint4(0U, 0U, 0U, 0U);
         }
-        if (n_it4 > 0U && nt < kNTiles && lane < 8U && sc_nr < local_expert_inter) {
-            pre_sc[bp] = fetch_cute_ue8m0_x4(experts_w1_scale, eid, sc_nr, 0U, local_expert_inter, latent_blocks);
-        } else {
-            pre_sc[bp] = 0x7f7f7f7fU;
-        }
     }
 
     uint32_t d[kNTilesPerWarp][4][4] = {};
 
     for (uint32_t it = 0U; it < n_it4; ++it) {
+        const uint32_t cur_blk = it << 2;
+        uint8_t* const sa_store =
+            &s_a[0][0] + static_cast<uint32_t>(threadIdx.x >> 3) * 144U +
+            static_cast<uint32_t>(threadIdx.x & 7U) * 16U;
         #pragma unroll
         for (uint32_t pass = 0U; pass < kLoadPasses; ++pass) {
-            const uint32_t idx = pass * 256U + threadIdx.x;
-            const uint32_t r = idx >> 3;
-            const uint32_t c16 = idx & 7U;
-            reinterpret_cast<uint4*>(s_a[r])[c16] = pre_a[pass];
+            *reinterpret_cast<uint4*>(sa_store + pass * (32U * 144U)) = pre_a[pass];
         }
         if (threadIdx.x < kTileM) {
-            s_sa4[threadIdx.x] = pre_sa4;
+            uint32_t sa4 = 0x7f7f7f7fU;
+            if (threadIdx.x < cnt) {
+                const uint8_t* sp = all_lat_scale + static_cast<size_t>(s_gt[threadIdx.x]) * latent_blocks + cur_blk;
+                sa4 = ((reinterpret_cast<uintptr_t>(sp) & 3ULL) == 0ULL)
+                          ? *reinterpret_cast<const uint32_t*>(sp)
+                          : (static_cast<uint32_t>(sp[0]) | (static_cast<uint32_t>(sp[1]) << 8) |
+                             (static_cast<uint32_t>(sp[2]) << 16) | (static_cast<uint32_t>(sp[3]) << 24));
+            }
+            s_sa4[threadIdx.x] = sa4;
         }
         #pragma unroll
         for (uint32_t bp = 0U; bp < kBPasses; ++bp) {
             const uint32_t nt = bp * 8U + wid;
             if (nt < kNTiles) {
                 s_b[nt][r_sub][c_u4] = pre[bp];
-                if (lane < 8U) s_bs[nt][lane] = pre_sc[bp];
+                if (lane < 8U) {
+                    const uint32_t sc_nr = cta_n0 + nt * 8U + lane;
+                    s_bs[nt][lane] = (sc_nr < local_expert_inter)
+                                         ? fetch_cute_ue8m0_x4(experts_w1_scale, eid, sc_nr, cur_blk, local_expert_inter, latent_blocks)
+                                         : 0x7f7f7f7fU;
+                }
             }
         }
         __syncthreads();
@@ -1618,41 +1616,19 @@ __global__ void __launch_bounds__(256, 2) sm121_moe_tc_csr_w1_quant_kernel(
                         ? reinterpret_cast<const uint4*>(all_lat_fp8 + static_cast<size_t>(s_gt[r]) * latent_dim + (next_blk << 5))[c16]
                         : make_uint4(0U, 0U, 0U, 0U);
             }
-            if (threadIdx.x < kTileM && threadIdx.x < cnt) {
-                const uint8_t* sp = all_lat_scale + static_cast<size_t>(s_gt[threadIdx.x]) * latent_blocks + next_blk;
-                pre_sa4 = ((reinterpret_cast<uintptr_t>(sp) & 3ULL) == 0ULL)
-                              ? *reinterpret_cast<const uint32_t*>(sp)
-                              : (static_cast<uint32_t>(sp[0]) | (static_cast<uint32_t>(sp[1]) << 8) |
-                                 (static_cast<uint32_t>(sp[2]) << 16) | (static_cast<uint32_t>(sp[3]) << 24));
-            }
             #pragma unroll
             for (uint32_t bp = 0U; bp < kBPasses; ++bp) {
                 const uint32_t nt = bp * 8U + wid;
                 const uint32_t nr = cta_n0 + nt * 8U + r_sub;
-                const uint32_t sc_nr = cta_n0 + nt * 8U + lane;
                 if (nt < kNTiles && nr < local_expert_inter) {
                     const uint8_t* w1_row = experts_w1_mxfp4 + (static_cast<size_t>(eid) * local_expert_inter + nr) * packed_latent;
                     pre[bp] = moe_ld_u4_cs(reinterpret_cast<const uint4*>(w1_row + (next_blk << 4)) + c_u4);
-                }
-                if (nt < kNTiles && lane < 8U && sc_nr < local_expert_inter) {
-                    pre_sc[bp] = fetch_cute_ue8m0_x4(experts_w1_scale, eid, sc_nr, next_blk, local_expert_inter, latent_blocks);
                 }
             }
         }
 
         const uint32_t m_off = wid_m * 64U;
         const uint32_t nt0 = wid_n * kNTilesPerWarp;
-        uint32_t sfb[kNTilesPerWarp];
-        #pragma unroll
-        for (uint32_t ni = 0U; ni < kNTilesPerWarp; ++ni) {
-            sfb[ni] = (tid == 0U) ? s_bs[nt0 + ni][gid] : 0x7f7f7f7fU;
-        }
-        uint32_t sfa_w[4];
-        #pragma unroll
-        for (uint32_t mt = 0U; mt < 4U; ++mt) {
-            const uint32_t rm = m_off + mt * 16U + gid;
-            sfa_w[mt] = (tid == 0U) ? s_sa4[rm] : ((tid == 1U) ? s_sa4[rm + 8U] : 0x7f7f7f7fU);
-        }
 
         #pragma unroll
         for (uint32_t s = 0U; s < 4U; ++s) {
@@ -1675,16 +1651,23 @@ __global__ void __launch_bounds__(256, 2) sm121_moe_tc_csr_w1_quant_kernel(
                     a_reg[1] = *reinterpret_cast<const uint32_t*>(&s_a[rm + 8U][k0]);
                     a_reg[2] = *reinterpret_cast<const uint32_t*>(&s_a[rm][k0 + 16U]);
                     a_reg[3] = *reinterpret_cast<const uint32_t*>(&s_a[rm + 8U][k0 + 16U]);
+                    const uint32_t sfa_v =
+                        (tid == 0U) ? static_cast<volatile const uint32_t*>(&s_sa4[rm])[0]
+                                    : ((tid == 1U) ? static_cast<volatile const uint32_t*>(&s_sa4[rm + 8U])[0]
+                                                   : 0x7f7f7f7fU);
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
                     #pragma unroll
                     for (uint32_t ni = 0U; ni < kNTilesPerWarp; ++ni) {
+                        const uint32_t sfb_v =
+                            (tid == 0U) ? static_cast<volatile const uint32_t*>(&s_bs[nt0 + ni][gid])[0]
+                                        : 0x7f7f7f7fU;
                         asm volatile(
                             "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e2m1.f32.ue8m0 "
                             "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {%12, 0}, %11, {%12, 0};\n"
                             : "+r"(d[ni][mt][0]), "+r"(d[ni][mt][1]), "+r"(d[ni][mt][2]), "+r"(d[ni][mt][3])
                             : "r"(a_reg[0]), "r"(a_reg[1]), "r"(a_reg[2]), "r"(a_reg[3]),
-                              "r"(b0[ni]), "r"(b1[ni]), "r"(sfa_w[mt]), "r"(sfb[ni]), "h"(bid)
+                              "r"(b0[ni]), "r"(b1[ni]), "r"(sfa_v), "r"(sfb_v), "h"(bid)
                         );
                     }
 #endif
@@ -1828,51 +1811,49 @@ __global__ void __launch_bounds__(256, 2) sm121_moe_tc_csr_w2_kernel(
                 ? moe_ld_u4_cs(reinterpret_cast<const uint4*>(all_inter_fp8 + static_cast<size_t>(csr_off + r) * local_expert_inter) + c16)
                 : make_uint4(0U, 0U, 0U, 0U);
     }
-    uint32_t pre_sa4 = 0x7f7f7f7fU;
-    if (n_it4 > 0U && threadIdx.x < kTileM && threadIdx.x < cnt) {
-        const uint8_t* sp = all_inter_scale + static_cast<size_t>(csr_off + threadIdx.x) * inter_blocks;
-        pre_sa4 = *reinterpret_cast<const uint32_t*>(sp);
-    }
-
     uint4 pre[kBPasses];
-    uint32_t pre_sc[kBPasses];
     #pragma unroll
     for (uint32_t bp = 0U; bp < kBPasses; ++bp) {
         const uint32_t nt = bp * 8U + wid;
         const uint32_t nr = cta_n0 + nt * 8U + r_sub;
-        const uint32_t sc_nr = cta_n0 + nt * 8U + lane;
         if (n_it4 > 0U && nt < kNTiles && nr < latent_dim) {
             const uint8_t* w2_row = experts_w2_mxfp4 + (static_cast<size_t>(eid) * latent_dim + nr) * packed_inter;
             pre[bp] = moe_ld_u4_cs(reinterpret_cast<const uint4*>(w2_row) + c_u4);
         } else {
             pre[bp] = make_uint4(0U, 0U, 0U, 0U);
         }
-        if (n_it4 > 0U && nt < kNTiles && lane < 8U && sc_nr < latent_dim) {
-            pre_sc[bp] = fetch_cute_ue8m0_x4(experts_w2_scale, eid, sc_nr, 0U, latent_dim, inter_blocks);
-        } else {
-            pre_sc[bp] = 0x7f7f7f7fU;
-        }
     }
 
     uint32_t d[kNTilesPerWarp][4][4] = {};
 
     for (uint32_t it = 0U; it < n_it4; ++it) {
+        const uint32_t cur_blk = it << 2;
+        uint8_t* const sa_store =
+            &s_a[0][0] + static_cast<uint32_t>(threadIdx.x >> 3) * 144U +
+            static_cast<uint32_t>(threadIdx.x & 7U) * 16U;
         #pragma unroll
         for (uint32_t pass = 0U; pass < kLoadPasses; ++pass) {
-            const uint32_t idx = pass * 256U + threadIdx.x;
-            const uint32_t r = idx >> 3;
-            const uint32_t c16 = idx & 7U;
-            reinterpret_cast<uint4*>(s_a[r])[c16] = pre_a[pass];
+            *reinterpret_cast<uint4*>(sa_store + pass * (32U * 144U)) = pre_a[pass];
         }
         if (threadIdx.x < kTileM) {
-            s_sa4[threadIdx.x] = pre_sa4;
+            uint32_t sa4 = 0x7f7f7f7fU;
+            if (threadIdx.x < cnt) {
+                const uint8_t* sp = all_inter_scale + static_cast<size_t>(csr_off + threadIdx.x) * inter_blocks + cur_blk;
+                sa4 = *reinterpret_cast<const uint32_t*>(sp);
+            }
+            s_sa4[threadIdx.x] = sa4;
         }
         #pragma unroll
         for (uint32_t bp = 0U; bp < kBPasses; ++bp) {
             const uint32_t nt = bp * 8U + wid;
             if (nt < kNTiles) {
                 s_b[nt][r_sub][c_u4] = pre[bp];
-                if (lane < 8U) s_bs[nt][lane] = pre_sc[bp];
+                if (lane < 8U) {
+                    const uint32_t sc_nr = cta_n0 + nt * 8U + lane;
+                    s_bs[nt][lane] = (sc_nr < latent_dim)
+                                         ? fetch_cute_ue8m0_x4(experts_w2_scale, eid, sc_nr, cur_blk, latent_dim, inter_blocks)
+                                         : 0x7f7f7f7fU;
+                }
             }
         }
         __syncthreads();
@@ -1889,38 +1870,19 @@ __global__ void __launch_bounds__(256, 2) sm121_moe_tc_csr_w2_kernel(
                         ? moe_ld_u4_cs(reinterpret_cast<const uint4*>(all_inter_fp8 + static_cast<size_t>(csr_off + r) * local_expert_inter + (next_blk << 5)) + c16)
                         : make_uint4(0U, 0U, 0U, 0U);
             }
-            if (threadIdx.x < kTileM && threadIdx.x < cnt) {
-                const uint8_t* sp = all_inter_scale + static_cast<size_t>(csr_off + threadIdx.x) * inter_blocks + next_blk;
-                pre_sa4 = *reinterpret_cast<const uint32_t*>(sp);
-            }
             #pragma unroll
             for (uint32_t bp = 0U; bp < kBPasses; ++bp) {
                 const uint32_t nt = bp * 8U + wid;
                 const uint32_t nr = cta_n0 + nt * 8U + r_sub;
-                const uint32_t sc_nr = cta_n0 + nt * 8U + lane;
                 if (nt < kNTiles && nr < latent_dim) {
                     const uint8_t* w2_row = experts_w2_mxfp4 + (static_cast<size_t>(eid) * latent_dim + nr) * packed_inter;
                     pre[bp] = moe_ld_u4_cs(reinterpret_cast<const uint4*>(w2_row + (next_blk << 4)) + c_u4);
-                }
-                if (nt < kNTiles && lane < 8U && sc_nr < latent_dim) {
-                    pre_sc[bp] = fetch_cute_ue8m0_x4(experts_w2_scale, eid, sc_nr, next_blk, latent_dim, inter_blocks);
                 }
             }
         }
 
         const uint32_t m_off = wid_m * 64U;
         const uint32_t nt0 = wid_n * kNTilesPerWarp;
-        uint32_t sfb[kNTilesPerWarp];
-        #pragma unroll
-        for (uint32_t ni = 0U; ni < kNTilesPerWarp; ++ni) {
-            sfb[ni] = (tid == 0U) ? s_bs[nt0 + ni][gid] : 0x7f7f7f7fU;
-        }
-        uint32_t sfa_w[4];
-        #pragma unroll
-        for (uint32_t mt = 0U; mt < 4U; ++mt) {
-            const uint32_t rm = m_off + mt * 16U + gid;
-            sfa_w[mt] = (tid == 0U) ? s_sa4[rm] : ((tid == 1U) ? s_sa4[rm + 8U] : 0x7f7f7f7fU);
-        }
 
         #pragma unroll
         for (uint32_t s = 0U; s < 4U; ++s) {
@@ -1943,16 +1905,23 @@ __global__ void __launch_bounds__(256, 2) sm121_moe_tc_csr_w2_kernel(
                     a_reg[1] = *reinterpret_cast<const uint32_t*>(&s_a[rm + 8U][k0]);
                     a_reg[2] = *reinterpret_cast<const uint32_t*>(&s_a[rm][k0 + 16U]);
                     a_reg[3] = *reinterpret_cast<const uint32_t*>(&s_a[rm + 8U][k0 + 16U]);
+                    const uint32_t sfa_v =
+                        (tid == 0U) ? static_cast<volatile const uint32_t*>(&s_sa4[rm])[0]
+                                    : ((tid == 1U) ? static_cast<volatile const uint32_t*>(&s_sa4[rm + 8U])[0]
+                                                   : 0x7f7f7f7fU);
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
                     #pragma unroll
                     for (uint32_t ni = 0U; ni < kNTilesPerWarp; ++ni) {
+                        const uint32_t sfb_v =
+                            (tid == 0U) ? static_cast<volatile const uint32_t*>(&s_bs[nt0 + ni][gid])[0]
+                                        : 0x7f7f7f7fU;
                         asm volatile(
                             "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e2m1.f32.ue8m0 "
                             "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {%12, 0}, %11, {%12, 0};\n"
                             : "+r"(d[ni][mt][0]), "+r"(d[ni][mt][1]), "+r"(d[ni][mt][2]), "+r"(d[ni][mt][3])
                             : "r"(a_reg[0]), "r"(a_reg[1]), "r"(a_reg[2]), "r"(a_reg[3]),
-                              "r"(b0[ni]), "r"(b1[ni]), "r"(sfa_w[mt]), "r"(sfb[ni]), "h"(bid)
+                              "r"(b0[ni]), "r"(b1[ni]), "r"(sfa_v), "r"(sfb_v), "h"(bid)
                         );
                     }
 #endif
@@ -5151,7 +5120,7 @@ __global__ void __launch_bounds__(kWarps * 32, (kWarps == 8 ? 3 : 2)) sm121_spar
 }
 
 template <int kSplits>
-__global__ void __launch_bounds__(256, 4) sm121_sparse_mqa_fp8_reduce_kernel(
+__global__ void __launch_bounds__(256, 2) sm121_sparse_mqa_fp8_reduce_kernel(
     const float* __restrict__ split_buf,
     uint16_t* __restrict__ out_bf16,
     int n_heads,
