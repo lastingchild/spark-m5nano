@@ -28,7 +28,9 @@ from vllm.triton_utils import tl, triton
 logger = init_logger(__name__)
 
 ML5_YTREE_MAX_TOKENS = 16
+_YTREE_MAX_TOKENS_TL = tl.constexpr(ML5_YTREE_MAX_TOKENS)
 ML5_SCREEN_SMALL_M_MAX = 4
+_SCREEN_SMALL_M_MAX_TL = tl.constexpr(ML5_SCREEN_SMALL_M_MAX)
 _YTREE_BLOCK_VOCAB = 512
 
 # Per-device static 5-int32 GPU control tensor:
@@ -374,7 +376,7 @@ def _ml5_prepare_step_ctrl_kernel(
         & (split_s < l_p)
         & (l_a >= 1)
         & (sched_m > (1 + l_p))
-        & (sched_m <= ML5_YTREE_MAX_TOKENS)
+        & (sched_m <= _YTREE_MAX_TOKENS_TL)
         & (past_len >= 0)
         & (seq_len <= index_topk)
         & ((past_len // hybrid_block_size) == ((seq_len - 1) // hybrid_block_size))
@@ -516,7 +518,7 @@ def _ml5_linear_greedy_verify_small_m_kernel(
     cap_drafts = tl.minimum(m_rows - 1, max_spec_steps)
     cur = 0
     keep_going = True
-    for step in range(0, ML5_SCREEN_SMALL_M_MAX):
+    for step in range(0, _SCREEN_SMALL_M_MAX_TL):
         if keep_going & (step < cap_drafts):
             pred = tl.load(row_argmax_ptr + start + step).to(tl.int64)
             draft_tok = tl.load(draft_inputs_ptr + start + step + 1).to(tl.int64)
@@ -638,7 +640,6 @@ def _ml5_ytree_greedy_verify_kernel(
     max_spec_steps,
 ):
     """Exact T=0 greedy verifier supporting both 1-split Y-Tree and linear fallback."""
-    del sampled_stride
     start = tl.load(cu_num_logits_ptr + 0)
     end = tl.load(cu_num_logits_ptr + 1)
     m_rows = end - start
@@ -656,7 +657,7 @@ def _ml5_ytree_greedy_verify_kernel(
         cap_drafts = tl.minimum(m_rows - 1, max_spec_steps)
         cur = 0
         keep_going = True
-        for step in range(0, ML5_YTREE_MAX_TOKENS):
+        for step in range(0, _YTREE_MAX_TOKENS_TL):
             if keep_going & (step < cap_drafts):
                 pred = tl.load(row_argmax_ptr + start + step).to(tl.int64)
                 draft_tok = tl.load(draft_inputs_ptr + start + step + 1).to(tl.int64)
@@ -679,7 +680,7 @@ def _ml5_ytree_greedy_verify_kernel(
     # 1) Shared prefix u = 0 .. split_s - 1
     cur = 0
     alive = True
-    for u in range(0, ML5_YTREE_MAX_TOKENS):
+    for u in range(0, _YTREE_MAX_TOKENS_TL):
         if alive & (u < split_s):
             pred = tl.load(row_argmax_ptr + start + u).to(tl.int64)
             prim_tok = tl.load(draft_inputs_ptr + start + u + 1).to(tl.int64)
@@ -708,7 +709,7 @@ def _ml5_ytree_greedy_verify_kernel(
         # Primary branch won at split: continue walking primary suffix split_s + 1 .. l_p - 1
         p_alive = True
         last_p_row = split_s + 1
-        for u in range(0, ML5_YTREE_MAX_TOKENS):
+        for u in range(0, _YTREE_MAX_TOKENS_TL):
             if p_alive & (u > split_s) & (u < l_p):
                 pred_u = tl.load(row_argmax_ptr + start + u).to(tl.int64)
                 next_p_tok = tl.load(draft_inputs_ptr + start + u + 1).to(tl.int64)
@@ -734,7 +735,7 @@ def _ml5_ytree_greedy_verify_kernel(
         l_a = m_rows - (l_p + 1)
         a_alive = True
         k_a = 1
-        for ua in range(0, ML5_YTREE_MAX_TOKENS):
+        for ua in range(0, _YTREE_MAX_TOKENS_TL):
             if a_alive & (ua + 1 < l_a):
                 w_cur = l_p + 1 + ua
                 pred_a = tl.load(row_argmax_ptr + start + w_cur).to(tl.int64)
@@ -799,7 +800,7 @@ def _ml5_compact_dsa_caches_kernel(
         blk_stride_u32 = tl.load(mqa_block_strides_ptr + lid) // 4
         blk_sz = tl.load(mqa_block_sizes_ptr + lid)
         # Forward memmove order u = 0 .. k_a - 1 (w_dst < w_src strictly!)
-        for u in range(0, ML5_YTREE_MAX_TOKENS):
+        for u in range(0, _YTREE_MAX_TOKENS_TL):
             if u < k_a:
                 src_slot = tl.load(slot_mapping_ptr + l_p + 1 + u).to(tl.int64)
                 dst_slot = tl.load(slot_mapping_ptr + split_s + 1 + u).to(tl.int64)
@@ -821,7 +822,7 @@ def _ml5_compact_dsa_caches_kernel(
         page_stride_u32 = tl.load(idx_page_strides_ptr + lid) // 4
         kstride = tl.load(idx_kstrides_ptr + lid)
         blk_sz = tl.load(mqa_block_sizes_ptr + 0)
-        for u in range(0, ML5_YTREE_MAX_TOKENS):
+        for u in range(0, _YTREE_MAX_TOKENS_TL):
             if u < k_a:
                 src_slot = tl.load(slot_mapping_ptr + l_p + 1 + u).to(tl.int64)
                 dst_slot = tl.load(slot_mapping_ptr + split_s + 1 + u).to(tl.int64)
@@ -888,7 +889,7 @@ def _ml5_compact_gdp_states_kernel(
             st_dim = tl.load(conv_stride_dim_ptr + layer_id)
             st_tok = tl.load(conv_stride_tok_ptr + layer_id)
             c_base = c_ptr + conv_slot * st_seq + offs * st_dim
-            for u in range(0, ML5_YTREE_MAX_TOKENS):
+            for u in range(0, _YTREE_MAX_TOKENS_TL):
                 if u < k_a:
                     c_src = 2 + l_p + 1 + u
                     c_dst = 2 + split_s + 1 + u
@@ -900,7 +901,7 @@ def _ml5_compact_gdp_states_kernel(
     ssm_mask = offs < ssm_elems
     if chunk_id * BLOCK_ELEM < ssm_elems:
         s_ptr = tl.load(ssm_ptrs_ptr + layer_id).to(tl.pointer_type(tl.float32))
-        for u in range(0, ML5_YTREE_MAX_TOKENS):
+        for u in range(0, _YTREE_MAX_TOKENS_TL):
             if u < k_a:
                 s_src = tl.load(si_ptr + (l_p + 1 + u) * si_cstride).to(tl.int64)
                 s_dst = tl.load(si_ptr + (split_s + 1 + u) * si_cstride).to(tl.int64)
@@ -935,7 +936,7 @@ def _ml5_compact_hidden_states_kernel(
         return
     cols = tl.program_id(0).to(tl.int64) * BLOCK_H + tl.arange(0, BLOCK_H).to(tl.int64)
     mask = cols < hidden_size
-    for u in range(0, ML5_YTREE_MAX_TOKENS):
+    for u in range(0, _YTREE_MAX_TOKENS_TL):
         if u < k_a:
             v = tl.load(hidden_ptr + (l_p + 1 + u) * hidden_stride + cols, mask=mask)
             tl.store(
