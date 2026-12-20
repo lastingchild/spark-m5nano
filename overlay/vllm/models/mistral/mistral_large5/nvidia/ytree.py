@@ -43,7 +43,7 @@ _SMALL_M_SCRATCH_BY_DEVICE: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 def spark_m5_tree_verify_enabled() -> bool:
-    return os.environ.get("SPARK_M5_TREE_VERIFY", "1") not in (
+    return os.environ.get("SPARK_M5_TREE_VERIFY", "0") not in (
         "0",
         "false",
         "False",
@@ -133,8 +133,6 @@ def maybe_mask_ml5_ytree_indexer_topk(
 ) -> None:
     if num_tokens <= 1 or num_tokens > ML5_YTREE_MAX_TOKENS:
         return
-    if not spark_m5_tree_verify_enabled():
-        return
     ctrl = get_ml5_ytree_ctrl(topk_indices_buffer.device)
     topk_cols = int(topk_indices_buffer.shape[1])
     if topk_cols <= 0 or topk_cols > 4096:
@@ -184,6 +182,7 @@ def _ml5_plan_ytree_kernel(
     neural_cap,
     total_spec_steps,
     max_alt_len,
+    max_sched_m,
     min_alt_prob,
     alt_conf_fill,
     hist_min_match,
@@ -248,7 +247,8 @@ def _ml5_plan_ytree_kernel(
     if best_s < 0 or best_alt_id < 0:
         return
 
-    avail_tail = tl.minimum(total_spec_steps - neural_cap, 15 - neural_cap)
+    max_tree_drafts = tl.minimum(15, tl.maximum(1, max_sched_m - 1))
+    avail_tail = tl.minimum(total_spec_steps - neural_cap, max_tree_drafts - neural_cap)
     cap_alt = tl.minimum(max_alt_len, avail_tail)
     if cap_alt <= 0:
         return
@@ -949,6 +949,41 @@ def _ml5_mask_obs_idx_kernel(out_idx_ptr, in_idx_ptr, verdict_ptr):
     tl.store(out_idx_ptr + 0, tl.where(alt_won != 0, -1, orig))
 
 
+@triton.jit
+def _ml5_adjust_observation_kernel(
+    out_idx_ptr,
+    out_rej_ptr,
+    in_idx_ptr,
+    in_rej_ptr,
+    step_meta_ptr,
+    verdict_ptr,
+):
+    """Exclude unaccepted alternate-branch tokens (`alt_len`) from `observed_rejected`.
+
+    When a 1-split Y-Tree was active (`step_meta[0] != 0`) and `alt_won == 0`,
+    `get_num_sampled_and_rejected` counts all `sched_m - num_sampled` rollback
+    rows (which include `alt_len = sched_m - (1 + l_p)` alternate-branch tokens).
+    Subtracting `alt_len` gives the exact primary-branch rejection count so
+    `AdaptiveVerification` never sees phantom rejections. When `alt_won != 0`,
+    `obs_idx` is masked to `-1`.
+    """
+    active = tl.load(step_meta_ptr + 0)
+    l_p = tl.load(step_meta_ptr + 2)
+    sched_m = tl.load(step_meta_ptr + 4)
+    alt_won = tl.load(verdict_ptr + 0)
+    orig_idx = tl.load(in_idx_ptr + 0)
+    orig_rej = tl.load(in_rej_ptr + 0)
+    alt_len = tl.maximum(0, sched_m - (1 + l_p))
+    out_idx = tl.where((active != 0) & (alt_won != 0), -1, orig_idx)
+    adj_rej = tl.where(
+        active == 0,
+        orig_rej,
+        tl.where(alt_won != 0, 0, tl.maximum(0, orig_rej - alt_len)),
+    )
+    tl.store(out_idx_ptr + 0, out_idx)
+    tl.store(out_rej_ptr + 0, adj_rej)
+
+
 @dataclass
 class ML5YTreeVerdict:
     verdict_gpu: torch.Tensor  # int32[4]: [alt_won, split_s, l_p, num_sampled]
@@ -1231,9 +1266,16 @@ class ML5YTreeManager:
         self.tp_size = int(tp_size)
         self.device = device
 
-        self.min_alt_prob = float(os.environ.get("SPARK_M5_TREE_MIN_ALT_PROB", "0.04"))
+        self.min_alt_prob = float(os.environ.get("SPARK_M5_TREE_MIN_ALT_PROB", "0.15"))
         self.max_alt_len = max(
             1, min(int(os.environ.get("SPARK_M5_TREE_MAX_ALT_LEN", "5")), 8)
+        )
+        self.max_sched_m = max(
+            3,
+            min(
+                int(os.environ.get("SPARK_M5_TREE_MAX_SCHED_M", "8")),
+                ML5_YTREE_MAX_TOKENS,
+            ),
         )
         self.alt_conf_fill = float(os.environ.get("SPARK_M5_TREE_ALT_CONF", "0.85"))
         self.hist_min_match = max(
@@ -1251,6 +1293,7 @@ class ML5YTreeManager:
         # Current step's verification verdict: [alt_won, split_s, L_p, num_sampled]
         self.verdict_gpu = torch.zeros((4,), dtype=torch.int32, device=device)
         self.obs_idx_buf = torch.empty((1,), dtype=torch.int32, device=device)
+        self.obs_rej_buf = torch.empty((1,), dtype=torch.int32, device=device)
 
         self._nblk = triton.cdiv(self.local_vocab, _YTREE_BLOCK_VOCAB)
         self._padded_nblk = triton.next_power_of_2(self._nblk)
@@ -1482,6 +1525,35 @@ class ML5YTreeManager:
         )
         return self.obs_idx_buf.to(idx_mapping.dtype)
 
+    def adjust_observation(
+        self,
+        idx_mapping: torch.Tensor,
+        observed_rejected: torch.Tensor,
+        verdict: ML5YTreeVerdict,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if int(idx_mapping.shape[0]) != 1 or int(observed_rejected.shape[0]) != 1:
+            return idx_mapping, observed_rejected
+        _ml5_adjust_observation_kernel[(1,)](
+            self.obs_idx_buf,
+            self.obs_rej_buf,
+            idx_mapping,
+            observed_rejected,
+            self.step_meta_gpu,
+            verdict.verdict_gpu,
+            num_warps=1,
+        )
+        out_idx = (
+            self.obs_idx_buf
+            if idx_mapping.dtype == torch.int32
+            else self.obs_idx_buf.to(idx_mapping.dtype)
+        )
+        out_rej = (
+            self.obs_rej_buf
+            if observed_rejected.dtype == torch.int32
+            else self.obs_rej_buf.to(observed_rejected.dtype)
+        )
+        return out_idx, out_rej
+
     def plan_draft_tree(
         self,
         input_batch: Any,
@@ -1561,6 +1633,7 @@ class ML5YTreeManager:
             neural_cap,
             total_spec_steps,
             self.max_alt_len,
+            self.max_sched_m,
             self.min_alt_prob,
             self.alt_conf_fill,
             self.hist_min_match,

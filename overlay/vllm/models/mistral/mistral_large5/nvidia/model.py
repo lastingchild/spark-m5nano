@@ -26,11 +26,13 @@ from torch import nn
 from transformers import PreTrainedConfig
 
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import (
     get_pp_group,
+    get_tp_group,
     tensor_model_parallel_all_reduce,
 )
+from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
@@ -353,6 +355,9 @@ class MistralLarge5DecoderLayer(nn.Module):
         self.fuse_wide_ar = fuse_wide_ar
         self.routed_moe_overlap: RoutedMoEOverlap | None = None
         self._prefill_comm_ctx = prefill_comm_ctx
+        self._prefill_comm_min_tokens = max(
+            512, int(os.environ.get("SPARK_M5_PREFILL_COMM_MIN_TOKENS", "512"))
+        )
         num_streams = config.num_residual_streams
         max_forget = config.wide_residual_max_forget
 
@@ -713,13 +718,37 @@ class MistralLarge5DecoderLayer(nn.Module):
             reduce_update=reduce_update,
         )
 
+    @staticmethod
+    def _prefill_comm_all_reduce(tensor: torch.Tensor) -> torch.Tensor:
+        """Dispatch `comm_stream` prefill all-reduce directly to PyNCCL when active.
+
+        Bypassing `SparknetOneShotAllReduce` on `comm_stream` guarantees that
+        sub-2 MiB latent or split-half slices (`routed_partial`, `shared_0`,
+        `shared_1`) never serialize against `main_stream` on SparkNet's
+        single-slot RDMA ring.
+        """
+        tp_group = get_tp_group()
+        dev_comm = getattr(tp_group, "device_communicator", None)
+        pynccl = getattr(dev_comm, "pynccl_comm", None)
+        if (
+            dev_comm is not None
+            and getattr(dev_comm, "world_size", 1) > 1
+            and pynccl is not None
+            and not getattr(pynccl, "disabled", True)
+        ):
+            src = tensor if tensor.is_contiguous() else tensor.contiguous()
+            out = pynccl.all_reduce(src)
+            if out is not None:
+                return out
+        return tensor_model_parallel_all_reduce(tensor)
+
     def _uses_prefill_comm_overlap(
         self, num_tokens: int, *, sp_residual: bool = False
     ) -> bool:
         reduce_update = self.fuse_wide_ar and not sp_residual
         return (
             self._prefill_comm_ctx is not None
-            and num_tokens >= 1366
+            and num_tokens >= self._prefill_comm_min_tokens
             and isinstance(self.mlp, MistralLatentMoE)
             and self.routed_moe_overlap is None
             and not sp_residual
@@ -836,6 +865,14 @@ class MistralLarge5DecoderLayer(nn.Module):
             use_shared_pipe
             and os.environ.get("SPARK_M5_PREFILL_NEXT_PROLOGUE", "1") != "0"
         )
+        logger.info_once(
+            "ML5 dual-stream prefill PyNCCL comm overlap active "
+            "(min_tokens=%d, first_batch=%d, shared_pipe=%s, next_prologue=%s).",
+            self._prefill_comm_min_tokens,
+            num_tokens,
+            use_shared_pipe,
+            use_next_prologue,
+        )
 
         shared_reduced: torch.Tensor | None = None
         shared_0_reduced: torch.Tensor | None = None
@@ -874,7 +911,7 @@ class MistralLarge5DecoderLayer(nn.Module):
             mixer_partial.record_stream(comm_stream)
             with torch.cuda.stream(comm_stream):
                 comm_stream.wait_event(ev_m_ready)
-                mixer_reduced = tensor_model_parallel_all_reduce(mixer_partial)
+                mixer_reduced = self._prefill_comm_all_reduce(mixer_partial)
                 ev_m_done.record(comm_stream)
 
             # 2. Shortcut-Latent-MoE routed compute concurrently on main_stream.
@@ -900,7 +937,7 @@ class MistralLarge5DecoderLayer(nn.Module):
             routed_partial.record_stream(comm_stream)
             with torch.cuda.stream(comm_stream):
                 comm_stream.wait_event(ev_r_ready)
-                routed_reduced = tensor_model_parallel_all_reduce(routed_partial)
+                routed_reduced = self._prefill_comm_all_reduce(routed_partial)
                 ev_r_done.record(comm_stream)
 
             # 3. Join mixer_reduced, update residual, run shared_experts (pipelined M0/M1 when enabled).
@@ -935,7 +972,7 @@ class MistralLarge5DecoderLayer(nn.Module):
                 shared_0.record_stream(comm_stream)
                 with torch.cuda.stream(comm_stream):
                     comm_stream.wait_event(ev_s_ready)
-                    shared_0_reduced = tensor_model_parallel_all_reduce(shared_0)
+                    shared_0_reduced = self._prefill_comm_all_reduce(shared_0)
                     ev_s_done.record(comm_stream)
 
                 shared_1 = mlp.shared_experts(ffn_in_1)
@@ -945,7 +982,7 @@ class MistralLarge5DecoderLayer(nn.Module):
                 shared_1.record_stream(comm_stream)
                 with torch.cuda.stream(comm_stream):
                     comm_stream.wait_event(ev_s1_ready)
-                    shared_1_reduced = tensor_model_parallel_all_reduce(shared_1)
+                    shared_1_reduced = self._prefill_comm_all_reduce(shared_1)
                     ev_s1_done.record(comm_stream)
             else:
                 shared_partial = mlp.shared_experts(ffn_result[1])
@@ -955,7 +992,7 @@ class MistralLarge5DecoderLayer(nn.Module):
                 shared_partial.record_stream(comm_stream)
                 with torch.cuda.stream(comm_stream):
                     comm_stream.wait_event(ev_s_ready)
-                    shared_reduced = tensor_model_parallel_all_reduce(shared_partial)
+                    shared_reduced = self._prefill_comm_all_reduce(shared_partial)
                     ev_s_done.record(comm_stream)
 
             # 4. Join routed_reduced, run latent norm + up_proj concurrently with shared_0 all-reduce.
@@ -1139,6 +1176,11 @@ class MistralLarge5Model(nn.Module):
             )
 
         self.sp_residual = make_sp_residual(vllm_config, self)
+        self._prefill_comm_ctx = prefill_comm_ctx
+        self._prefill_comm_min_tokens = max(
+            512, int(os.environ.get("SPARK_M5_PREFILL_COMM_MIN_TOKENS", "512"))
+        )
+        self._compiled_once = False
 
         self.make_empty_intermediate_tensors = (
             _make_empty_wide_residual_intermediate_tensors_factory(
@@ -1151,7 +1193,37 @@ class MistralLarge5Model(nn.Module):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
-    def forward(
+    def should_run_eager_prefill_overlap(self, positions: torch.Tensor) -> bool:
+        """Bypass Dynamo-compiled trunk on non-captured prefills above threshold.
+
+        `@support_torch_compile` traces `MistralLarge5Model.forward` with
+        `torch.compiler.is_compiling() == True`, which constant-folded
+        `_uses_prefill_comm_overlap` to `False`. Once initial compilation for
+        piecewise/FULL decode CUDA graphs has completed (`_compiled_once`),
+        routing `CUDAGraphMode.NONE` prefills (`num_tokens >= min_tokens`) to
+        `_forward_trunk_impl` enables dual-stream `comm_stream` PyNCCL overlap
+        + 128-aligned `M0/M1` shared-MLP pipelining + cross-block prologue
+        prefetch without affecting Inductor or FULL decode CUDA graphs.
+        """
+        if (
+            not self._compiled_once
+            or self._prefill_comm_ctx is None
+            or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return False
+        num_tokens = int(positions.shape[-1])
+        if num_tokens < self._prefill_comm_min_tokens:
+            return False
+        if self.sp_residual is not None and self.sp_residual.applies(num_tokens):
+            return False
+        fwd_ctx = get_forward_context()
+        return (
+            fwd_ctx.cudagraph_runtime_mode == CUDAGraphMode.NONE
+            and fwd_ctx.attn_metadata is not None
+        )
+
+    def _forward_trunk_impl(
         self,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
@@ -1206,6 +1278,17 @@ class MistralLarge5Model(nn.Module):
             assert output is not None
             return output
         return self.wide_residual_readout.read_normed(residual_streams, self.norm)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor | IntermediateTensors:
+        return self._forward_trunk_impl(
+            input_ids, positions, intermediate_tensors, inputs_embeds
+        )
 
 
 class MistralLarge5HybridState(HasInnerState, IsHybrid, SupportsMambaPrefixCaching):
@@ -1538,7 +1621,14 @@ class MistralLarge5ForCausalLM(
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
-        return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
+        if self.model.should_run_eager_prefill_overlap(positions):
+            return self.model._forward_trunk_impl(
+                input_ids, positions, intermediate_tensors, inputs_embeds
+            )
+        out = self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
+        if not torch.compiler.is_compiling():
+            self.model._compiled_once = True
+        return out
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
@@ -1763,6 +1853,24 @@ class MistralLarge5ForConditionalGeneration(
             num_physical_experts, num_local_physical_experts
         )
         self._sync_moe_metadata_from_language_model()
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        **kwargs: object,
+    ) -> torch.Tensor | IntermediateTensors:
+        del kwargs
+        if intermediate_tensors is not None:
+            inputs_embeds = None
+        return self.language_model(
+            input_ids,
+            positions,
+            intermediate_tensors,
+            inputs_embeds=inputs_embeds,
+        )
 
     def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.language_model.compute_logits_local(hidden_states)

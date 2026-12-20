@@ -37,6 +37,7 @@ from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
 )
 from vllm.models.mistral.mistral_large5.nvidia.ytree import (
     maybe_mask_ml5_ytree_indexer_topk,
+    spark_m5_tree_verify_enabled,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -101,6 +102,66 @@ def _pack_ue8m0_x4(scale: tl.tensor) -> tl.tensor:
 
 _INDEXER_KERNEL_BLOCK_SIZE = 64
 _DEFAULT_INDEXER_SCORE_CAP_MIB = 36
+_DEEP_GEMM_JIT_WARMED = False
+
+
+def _maybe_warmup_deep_gemm_paged_mqa(
+    paged_kv_cache: torch.Tensor,
+    head_dim: int,
+    n_heads_padded: int = 32,
+) -> bool:
+    """Eagerly initialize DeepGEMM JIT before FULL decode CUDA graph capture.
+
+    When `NO_SPEC=1` runs with `SPARK_M5_NATIVE_4H_INDEXER=1`, eager prefill
+    dummy passes execute `m5nano_sm121::dsa_indexer_score_4h_prefill` instead of
+    DeepGEMM, which previously delayed `deep_gemm::init_jit` (`cudaFree(nullptr)`)
+    into FULL decode CUDA graph stream capture (`cudaErrorStreamCaptureUnsupported`).
+    """
+    global _DEEP_GEMM_JIT_WARMED
+    if _DEEP_GEMM_JIT_WARMED:
+        return True
+    if (
+        not is_deep_gemm_supported()
+        or not current_platform.is_cuda()
+        or not isinstance(paged_kv_cache, torch.Tensor)
+        or not paged_kv_cache.is_cuda
+        or paged_kv_cache.numel() == 0
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return False
+    try:
+        import deep_gemm
+
+        dev = paged_kv_cache.device
+        fp8_dtype = current_platform.fp8_dtype()
+        q_dummy = torch.zeros(
+            (1, 1, n_heads_padded, head_dim), dtype=fp8_dtype, device=dev
+        )
+        w_dummy = torch.zeros((1, n_heads_padded), dtype=torch.float32, device=dev)
+        seq_lens = torch.ones((1,), dtype=torch.int32, device=dev)
+        block_table = torch.zeros((1, 1), dtype=torch.int32, device=dev)
+        num_sms = int(
+            torch.cuda.get_device_properties(dev).multi_processor_count
+        )
+        get_meta = getattr(deep_gemm, "get_paged_mqa_logits_metadata", None)
+        if get_meta is None:
+            return False
+        sched_meta = get_meta(seq_lens, _INDEXER_KERNEL_BLOCK_SIZE, num_sms)
+        kv_view = kv_cache_as_quant_view(paged_kv_cache, head_dim, False)
+        _ = fp8_fp4_paged_mqa_logits(
+            (q_dummy, None),
+            kv_view,
+            w_dummy,
+            seq_lens,
+            block_table,
+            sched_meta,
+            max_model_len=_INDEXER_KERNEL_BLOCK_SIZE,
+            clean_logits=False,
+        )
+        _DEEP_GEMM_JIT_WARMED = True
+        return True
+    except Exception:
+        return False
 
 
 def compute_ml5_indexer_subchunk_rows(n_kv: int, score_cap_bytes: int) -> int:
@@ -508,6 +569,7 @@ def _ml5_indexer_q_quant_scale(
     launch_heads = n_heads_padded
     if (
         allow_unpadded_prefill
+        and (_DEEP_GEMM_JIT_WARMED or not is_deep_gemm_supported())
         and n_heads < n_heads_padded
         and k_cache_prefix
         and not torch.cuda.is_current_stream_capturing()
@@ -858,15 +920,25 @@ def _ml5_sparse_attn_indexer(
     resolved_prefix = _resolve_layer_name(k_cache_prefix)
     attn_metadata_narrowed = attn_metadata[resolved_prefix]
     assert isinstance(attn_metadata_narrowed, DeepseekV32IndexerMetadata)
+    global _DEEP_GEMM_JIT_WARMED
     has_prefill = attn_metadata_narrowed.num_prefills > 0
     has_decode = attn_metadata_narrowed.num_decodes > 0
+    needs_eager_deep_gemm_warmup = (
+        not _DEEP_GEMM_JIT_WARMED
+        and is_deep_gemm_supported()
+        and (has_prefill or has_decode)
+        and not torch.cuda.is_current_stream_capturing()
+    )
     if (
         not has_prefill
+        or needs_eager_deep_gemm_warmup
         or torch.cuda.is_current_stream_capturing()
         or use_fp4_cache
         or use_pcp
         or dcp_world_size > 1
     ):
+        if needs_eager_deep_gemm_warmup:
+            _DEEP_GEMM_JIT_WARMED = True
         return torch.ops.vllm.sparse_attn_indexer(
             hidden_states,
             k_cache_prefix,
@@ -1193,10 +1265,21 @@ class MistralIndexerCache(nn.Module, AttentionLayerBase):
                 (num_pages, _INDEXER_KERNEL_BLOCK_SIZE, cache.shape[2]),
                 (page_stride, cache.stride(1), cache.stride(2)),
             )
+            _maybe_warmup_deep_gemm_paged_mqa(
+                self.paged_kv_cache,
+                128,
+                _padded_indexer_num_heads(4),
+            )
             return
         self.pages_per_block = 1
         self.kernel_block_stride = 1
         self.paged_kv_cache = cache
+        if cache.ndim == 3 and cache.shape[2] == 132:
+            _maybe_warmup_deep_gemm_paged_mqa(
+                self.paged_kv_cache,
+                128,
+                _padded_indexer_num_heads(4),
+            )
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         if self.self_addressed:
@@ -1295,6 +1378,9 @@ class MistralLarge5Indexer(nn.Module):
         self.weights_scale = self.head_dim**-0.5 * self.n_heads**-0.5
         self.topk_indices_buffer = topk_indices_buffer
         self._is_target_layer = prefix.startswith("model.layers.")
+        self._enable_ytree_mask = (
+            self._is_target_layer and spark_m5_tree_verify_enabled()
+        )
         self.use_fused_fp8 = (
             self.is_fp8
             and current_platform.is_cuda()
@@ -1398,7 +1484,7 @@ class MistralLarge5Indexer(nn.Module):
                 self._use_sm121_4h_indexer,
                 self._score_cap_bytes,
             )
-            if self._is_target_layer:
+            if self._enable_ytree_mask:
                 torch.ops.vllm.mistral_large5_indexer_ytree_mask(
                     hidden_states, self.topk_indices_buffer
                 )
@@ -1413,7 +1499,7 @@ class MistralLarge5Indexer(nn.Module):
         if not self.is_fp8:
             weights = weights * self.weights_scale
             res = self.indexer_op(hidden_states, q, k, weights)
-            if self._is_target_layer:
+            if self._enable_ytree_mask:
                 torch.ops.vllm.mistral_large5_indexer_ytree_mask(
                     hidden_states, self.topk_indices_buffer
                 )
@@ -1429,7 +1515,7 @@ class MistralLarge5Indexer(nn.Module):
         q_scale = q_scale.view(-1, self.n_heads_padded)
         weights = weights * q_scale * self.weights_scale
         res = self.indexer_op(hidden_states, q_fp8, k, weights)
-        if self._is_target_layer:
+        if self._enable_ytree_mask:
             torch.ops.vllm.mistral_large5_indexer_ytree_mask(
                 hidden_states, self.topk_indices_buffer
             )

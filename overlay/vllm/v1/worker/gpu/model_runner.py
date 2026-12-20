@@ -5976,8 +5976,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     ml5_ytree_verdict is not None
                     and self.ml5_ytree_manager is not None
                 ):
-                    obs_idx_mapping = self.ml5_ytree_manager.mask_obs_idx_mapping(
-                        input_batch.idx_mapping, ml5_ytree_verdict
+                    obs_idx_mapping, observed_rejected = (
+                        self.ml5_ytree_manager.adjust_observation(
+                            input_batch.idx_mapping,
+                            observed_rejected,
+                            ml5_ytree_verdict,
+                        )
                     )
                 elif ytree_alt_won is not None and self.ytree_manager is not None:
                     obs_idx_mapping = self.ytree_manager.mask_obs_idx_mapping(
