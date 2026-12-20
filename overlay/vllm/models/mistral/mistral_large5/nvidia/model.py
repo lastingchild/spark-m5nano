@@ -420,7 +420,8 @@ class MistralLarge5DecoderLayer(nn.Module):
         # Populated by MistralLarge5Model to fuse this block's final write with
         # the next block's reads (or the final readout on the last block).
         self.next_wide_reads: Callable[[], tuple[WideRead, ...]] | None = None
-        self._next_layer: MistralLarge5DecoderLayer | None = None
+        # Plain reference, not a submodule (module __setattr__ would register it).
+        object.__setattr__(self, "_next_layer", None)
         self._prefetched_prologue: _PrefetchedPrologue | None = None
 
     def sp_residual_mxfp8_readers(
@@ -1128,7 +1129,7 @@ class MistralLarge5Model(nn.Module):
             cur_layer = cast(MistralLarge5DecoderLayer, self.layers[idx])
             next_layer = cast(MistralLarge5DecoderLayer, self.layers[idx + 1])
             cur_layer.next_wide_reads = next_layer.input_reads
-            cur_layer._next_layer = next_layer
+            object.__setattr__(cur_layer, "_next_layer", next_layer)
         if get_pp_group().is_last_rank and self.end_layer > self.start_layer:
             last_layer = cast(
                 MistralLarge5DecoderLayer, self.layers[self.end_layer - 1]
