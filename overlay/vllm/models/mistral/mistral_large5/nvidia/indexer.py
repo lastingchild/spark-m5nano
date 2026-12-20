@@ -26,6 +26,9 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import get_fp8_min_max
 from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
 from vllm.models.mistral.common.layer_pattern import get_ml5_layer_specs
+from vllm.models.mistral.mistral_large5.nvidia.ytree import (
+    maybe_mask_ml5_ytree_indexer_topk,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import is_deep_gemm_supported
@@ -665,6 +668,29 @@ direct_register_custom_op(
 )
 
 
+def _ml5_indexer_ytree_mask(
+    hidden_states: torch.Tensor,
+    topk_indices_buffer: torch.Tensor,
+) -> None:
+    maybe_mask_ml5_ytree_indexer_topk(topk_indices_buffer, int(hidden_states.shape[0]))
+
+
+def _ml5_indexer_ytree_mask_fake(
+    hidden_states: torch.Tensor,
+    topk_indices_buffer: torch.Tensor,
+) -> None:
+    del hidden_states, topk_indices_buffer
+    return None
+
+
+direct_register_custom_op(
+    op_name="mistral_large5_indexer_ytree_mask",
+    op_func=_ml5_indexer_ytree_mask,
+    mutates_args=["topk_indices_buffer"],
+    fake_impl=_ml5_indexer_ytree_mask_fake,
+)
+
+
 def indexer_cache_row(config: PreTrainedConfig) -> tuple[int, torch.dtype]:
     head_dim = config.index_head_dim
     if getattr(config, "dsa_fp8_indexer", True):
@@ -878,6 +904,7 @@ class MistralLarge5Indexer(nn.Module):
         self.k_norm = LayerNorm(self.head_dim, eps=eps)
         self.weights_scale = self.head_dim**-0.5 * self.n_heads**-0.5
         self.topk_indices_buffer = topk_indices_buffer
+        self._is_target_layer = prefix.startswith("model.layers.")
         self.use_fused_fp8 = (
             self.is_fp8
             and current_platform.is_cuda()
@@ -934,7 +961,7 @@ class MistralLarge5Indexer(nn.Module):
                 self.k_amax_floor,
             )
             op = self.indexer_op
-            return torch.ops.vllm.sparse_attn_indexer(
+            res = torch.ops.vllm.sparse_attn_indexer(
                 hidden_states,
                 _encode_layer_name(self.k_cache.prefix),
                 self.k_cache.paged_kv_cache,
@@ -962,6 +989,11 @@ class MistralLarge5Indexer(nn.Module):
                 candidate_write=op.candidate_write,
                 topk_backend=op.topk_backend,
             )
+            if self._is_target_layer:
+                torch.ops.vllm.mistral_large5_indexer_ytree_mask(
+                    hidden_states, self.topk_indices_buffer
+                )
+            return res
 
         k = self.k_norm(k)
         if self.n_heads_padded != self.n_heads:
@@ -971,7 +1003,12 @@ class MistralLarge5Indexer(nn.Module):
 
         if not self.is_fp8:
             weights = weights * self.weights_scale
-            return self.indexer_op(hidden_states, q, k, weights)
+            res = self.indexer_op(hidden_states, q, k, weights)
+            if self._is_target_layer:
+                torch.ops.vllm.mistral_large5_indexer_ytree_mask(
+                    hidden_states, self.topk_indices_buffer
+                )
+            return res
 
         q_fp8, q_scale = per_token_group_quant_fp8(
             q.reshape(-1, self.head_dim),
@@ -982,4 +1019,9 @@ class MistralLarge5Indexer(nn.Module):
         q_fp8 = q_fp8.view(-1, self.n_heads_padded, self.head_dim)
         q_scale = q_scale.view(-1, self.n_heads_padded)
         weights = weights * q_scale * self.weights_scale
-        return self.indexer_op(hidden_states, q_fp8, k, weights)
+        res = self.indexer_op(hidden_states, q_fp8, k, weights)
+        if self._is_target_layer:
+            torch.ops.vllm.mistral_large5_indexer_ytree_mask(
+                hidden_states, self.topk_indices_buffer
+            )
+        return res

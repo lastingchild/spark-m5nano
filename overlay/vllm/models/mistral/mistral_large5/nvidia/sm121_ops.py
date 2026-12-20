@@ -16,6 +16,21 @@ _DEFAULT_OPS_SO = "/opt/spark-ernie55/native/m5nano_sm121_ops.so"
 _LOADED: bool | None = None
 
 
+def _align256(n: int) -> int:
+    return (n + 255) & ~255
+
+
+def lm_head_exact_screen_bytes(vocab_rows: int, hidden_size: int) -> int:
+    v = int(vocab_rows)
+    k = int(hidden_size)
+    return (
+        _align256(v * (k // 2))
+        + _align256(v * (k // 4))
+        + _align256(v * (k // 32) * 2)
+        + _align256(v * (k // 128) * 4)
+    )
+
+
 def ensure_sm121_ops_loaded() -> bool:
     """Load `m5nano_sm121_ops.so` once on SM12x CUDA GPUs."""
     global _LOADED
@@ -73,6 +88,7 @@ def ensure_sm121_ops_loaded() -> bool:
         output: torch.Tensor,
         lower_bound: float,
         has_lower_bound: bool,
+        ytree_ctrl: torch.Tensor | None = None,
     ) -> None:
         return None
 
@@ -146,6 +162,36 @@ def ensure_sm121_ops_loaded() -> bool:
     ) -> None:
         return None
 
+    @torch.library.register_fake("m5nano_sm121::lm_head_build_exact_screen")
+    def _lm_head_build_screen_fake(weight_bf16: torch.Tensor) -> torch.Tensor:
+        total = lm_head_exact_screen_bytes(
+            int(weight_bf16.shape[0]), int(weight_bf16.shape[1])
+        )
+        return torch.empty((total,), dtype=torch.uint8, device=weight_bf16.device)
+
+    @torch.library.register_fake("m5nano_sm121::lm_head_exact_screen_argmax")
+    def _lm_head_screen_argmax_fake(
+        x_bf16: torch.Tensor,
+        weight_bf16: torch.Tensor,
+        screen_buf: torch.Tensor,
+        vocab_start: int,
+        out_max_logit: torch.Tensor,
+        out_best_id: torch.Tensor,
+    ) -> None:
+        return None
+
+    @torch.library.register_fake("m5nano_sm121::mxfp8_small_m_gemv")
+    def _mxfp8_small_m_gemv_fake(
+        x_bf16: torch.Tensor | None,
+        q_fp8: torch.Tensor | None,
+        q_scale: torch.Tensor | None,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        bias: torch.Tensor | None,
+        output: torch.Tensor,
+    ) -> None:
+        return None
+
     logger.info("Loaded SM121 native CUDA ops from %s", so_path)
     _LOADED = True
     return True
@@ -185,4 +231,3 @@ def quantize_mxfp4_linear_weight(
             | (sf4[..., 3].to(torch.int64) << 24)
         ).to(torch.uint32)
     return packed, sf_packed
-

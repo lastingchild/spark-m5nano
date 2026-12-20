@@ -10,6 +10,7 @@ Runs the projection as:
 
 import torch
 
+from vllm.models.mistral.mistral_large5.nvidia.ytree import get_ml5_ytree_ctrl
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -52,6 +53,7 @@ def _conv(
     stride_si: tl.tensor,
     query_start_loc_ptr: tl.tensor,
     num_accepted_tokens_ptr: tl.tensor,
+    ytree_ctrl_ptr: tl.tensor,
     null_block_id: tl.tensor,
     seq: tl.tensor,
     block: tl.tensor,
@@ -104,7 +106,21 @@ def _conv(
         s2 = tl.load(prior + 2 * stride_cs_tok, m, 0.0)
         tl.store(base, s1, m)
         tl.store(base + stride_cs_tok, s2, m)
+        yt_on = False
+        yt_split_w = tl.zeros([], dtype=tl.int64)
+        yt_alt_w0 = tl.full([], -1, dtype=tl.int64)
+        if IS_SPEC:
+            if seq == 0:
+                if tl.load(ytree_ctrl_ptr + 0) != 0:
+                    yt_on = True
+                    yt_split_w = tl.load(ytree_ctrl_ptr + 1).to(tl.int64)
+                    yt_alt_w0 = tl.load(ytree_ctrl_ptr + 2).to(tl.int64) + 1
         for t in tl.range(seqlen):
+            if IS_SPEC:
+                if yt_on & (t == yt_alt_w0):
+                    s0 = tl.load(base + yt_split_w * stride_cs_tok, m, 0.0)
+                    s1 = tl.load(base + (yt_split_w + 1) * stride_cs_tok, m, 0.0)
+                    s2 = tl.load(base + (yt_split_w + 2) * stride_cs_tok, m, 0.0)
             xp = x_ptr + (q_start + t) * stride_x_tok + c
             xv = tl.load(xp, m, 0.0)
             tl.store(base + (2 + t) * stride_cs_tok, xv, m)
@@ -253,6 +269,7 @@ def _gdn_decode_prep_gemv_kernel(
     stride_si: tl.tensor,
     query_start_loc_ptr: tl.tensor,
     num_accepted_tokens_ptr: tl.tensor,
+    ytree_ctrl_ptr: tl.tensor,
     hidden_ptr: tl.tensor,
     stride_hidden: tl.tensor,
     weight_ptr: tl.tensor,
@@ -293,6 +310,7 @@ def _gdn_decode_prep_gemv_kernel(
             stride_si,
             query_start_loc_ptr,
             num_accepted_tokens_ptr,
+            ytree_ctrl_ptr,
             null_block_id,
             (conv_pid // num_conv_blocks).to(tl.int64),
             conv_pid % num_conv_blocks,
@@ -348,6 +366,7 @@ def _gdn_decode_prep_gemm_kernel(
     stride_si: tl.tensor,
     query_start_loc_ptr: tl.tensor,
     num_accepted_tokens_ptr: tl.tensor,
+    ytree_ctrl_ptr: tl.tensor,
     hidden_ptr: tl.tensor,
     stride_hidden: tl.tensor,
     weight_ptr: tl.tensor,
@@ -396,6 +415,7 @@ def _gdn_decode_prep_gemm_kernel(
             stride_si,
             query_start_loc_ptr,
             num_accepted_tokens_ptr,
+            ytree_ctrl_ptr,
             null_block_id,
             (conv_pid // num_conv_blocks).to(tl.int64),
             conv_pid % num_conv_blocks,
@@ -592,6 +612,7 @@ def gdn_decode_prep(
         return _split_decay_beta(out, num_heads, num_householder, split_kv)
     qsl = state_indices if query_start_loc is None else query_start_loc
     accepted = state_indices if num_accepted_tokens is None else num_accepted_tokens
+    ytree_ctrl = get_ml5_ytree_ctrl(out.device)
     launch_pdl = current_platform.is_arch_support_pdl()
     common_args = (
         mixed_qkv,
@@ -603,6 +624,7 @@ def gdn_decode_prep(
         state_indices.stride(0),
         qsl,
         accepted,
+        ytree_ctrl,
         hidden_states,
         hidden_states.stride(0),
         decay_beta_weight,

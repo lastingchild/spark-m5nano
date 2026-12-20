@@ -46,6 +46,7 @@ from vllm.models.mistral.mistral_large5.nvidia.gdp_decode_prep import (
     get_gdn_decode_prep_semaphores,
 )
 from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import ensure_sm121_ops_loaded
+from vllm.models.mistral.mistral_large5.nvidia.ytree import get_ml5_ytree_ctrl
 from vllm.models.mistral.mistral_large5.nvidia.sp_residual import call_row_parallel
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops import (
@@ -317,6 +318,7 @@ def gated_delta_net_decode_fp32_state_sm121(
             state_indices, num_accepted_tokens
         )
 
+    ytree_ctrl = get_ml5_ytree_ctrl(q.device) if batch == 1 else None
     if query_start_loc is None and (batch == 1 or num_tokens == batch * max_width):
         width = num_tokens // batch
         if num_tokens == batch * width and width <= max_width:
@@ -335,6 +337,7 @@ def gated_delta_net_decode_fp32_state_sm121(
                 output.view(batch, width, num_heads, value_dim),
                 lb_val,
                 has_lb,
+                ytree_ctrl,
             )
             return
 
@@ -360,6 +363,7 @@ def gated_delta_net_decode_fp32_state_sm121(
         output.view(1, num_tokens, num_heads, value_dim),
         lb_val,
         has_lb,
+        ytree_ctrl,
     )
 
 

@@ -91,6 +91,7 @@ from vllm.models.mistral.mistral_large5.nvidia.routed_moe_overlap import (
     RoutedMoEOverlap,
     make_routed_moe_stream,
 )
+from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import ensure_sm121_ops_loaded
 from vllm.models.mistral.mistral_large5.nvidia.sp_residual import (
     LocalPrologue,
     SPResidual,
@@ -1446,6 +1447,10 @@ class MistralLarge5ForCausalLM(
         else:
             self.lm_head = PPMissingLayer()
 
+        self._lm_head_screen_buf: torch.Tensor | None = None
+        self._lm_head_screen_disabled: bool = False
+        self._lm_head_screen_max_val: torch.Tensor | None = None
+        self._lm_head_screen_best_id: torch.Tensor | None = None
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
         )
@@ -1539,6 +1544,100 @@ class MistralLarge5ForCausalLM(
 
     def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
+
+    def ensure_lm_head_exact_screen(self) -> bool:
+        if self._lm_head_screen_buf is not None:
+            return True
+        if self._lm_head_screen_disabled:
+            return False
+        if os.environ.get("SPARK_M5_LMHEAD_EXACT_SCREEN", "1") in (
+            "0",
+            "false",
+            "False",
+            "off",
+            "OFF",
+        ):
+            self._lm_head_screen_disabled = True
+            return False
+        if isinstance(self.lm_head, PPMissingLayer):
+            self._lm_head_screen_disabled = True
+            return False
+        w = getattr(self.lm_head, "weight", None)
+        si = getattr(self.lm_head, "shard_indices", None)
+        proc = getattr(self, "logits_processor", None)
+        if (
+            not isinstance(w, torch.Tensor)
+            or not w.is_cuda
+            or w.dtype != torch.bfloat16
+            or w.ndim != 2
+            or not w.is_contiguous()
+            or int(w.shape[1]) < 128
+            or int(w.shape[1]) > 8192
+            or (int(w.shape[1]) % 128) != 0
+            or si is None
+            or int(si.num_org_vocab_padding) != 0
+            or int(si.num_added_elements) != 0
+            or int(si.num_org_elements) <= 0
+            or int(si.num_org_elements) > int(w.shape[0])
+            or proc is None
+            or getattr(proc, "soft_cap", None) is not None
+            or getattr(proc, "scale", 1.0) != 1.0
+            or not ensure_sm121_ops_loaded()
+            or not hasattr(torch.ops.m5nano_sm121, "lm_head_build_exact_screen")
+            or not hasattr(torch.ops.m5nano_sm121, "lm_head_exact_screen_argmax")
+        ):
+            self._lm_head_screen_disabled = True
+            return False
+        if torch.cuda.is_current_stream_capturing():
+            return False
+        local_v = int(si.num_org_elements)
+        w_valid = w[:local_v]
+        self._lm_head_screen_buf = torch.ops.m5nano_sm121.lm_head_build_exact_screen(
+            w_valid
+        )
+        self._lm_head_screen_max_val = torch.empty(
+            (4,), dtype=torch.float32, device=w.device
+        )
+        self._lm_head_screen_best_id = torch.empty(
+            (4,), dtype=torch.int64, device=w.device
+        )
+        logger.info_once(
+            "Target BF16 lm_head 6-bit Cauchy-Schwarz exact argmax screen ready "
+            "(shard [%d, %d), %.1f MiB read-only screen, target BF16 weight untouched).",
+            int(si.org_vocab_start_index),
+            int(si.org_vocab_end_index),
+            float(self._lm_head_screen_buf.numel()) / (1024.0 * 1024.0),
+        )
+        return True
+
+    def exact_screen_argmax_local(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if self._lm_head_screen_buf is None and not self.ensure_lm_head_exact_screen():
+            return None
+        assert self._lm_head_screen_buf is not None
+        assert self._lm_head_screen_max_val is not None
+        assert self._lm_head_screen_best_id is not None
+        hs2d = hidden_states.reshape(-1, hidden_states.shape[-1])
+        m = int(hs2d.shape[0])
+        if m < 1 or m > 4 or hs2d.dtype != torch.bfloat16:
+            return None
+        if hs2d.stride(-1) != 1:
+            hs2d = hs2d.contiguous()
+        si = self.lm_head.shard_indices
+        local_v = int(si.num_org_elements)
+        w_valid = self.lm_head.weight[:local_v]
+        out_val = self._lm_head_screen_max_val[:m]
+        out_id = self._lm_head_screen_best_id[:m]
+        torch.ops.m5nano_sm121.lm_head_exact_screen_argmax(
+            hs2d,
+            w_valid,
+            self._lm_head_screen_buf,
+            int(si.org_vocab_start_index),
+            out_val,
+            out_id,
+        )
+        return out_val, out_id
 
     def _packed_weights_mapper(self) -> WeightsMapper:
         stacked: dict[str, tuple[str, int | str]] = {}
@@ -1666,6 +1765,14 @@ class MistralLarge5ForConditionalGeneration(
 
     def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.language_model.compute_logits_local(hidden_states)
+
+    def ensure_lm_head_exact_screen(self) -> bool:
+        return self.language_model.ensure_lm_head_exact_screen()
+
+    def exact_screen_argmax_local(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        return self.language_model.exact_screen_argmax_local(hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return super().load_weights(self._trainer_vision_mapper.apply(weights))

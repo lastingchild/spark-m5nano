@@ -143,6 +143,11 @@ def _vp_greedy_reduce_kernel(
     row_raw_max = tl.max(raw_maxes, axis=0)
     win_id = tl.sum(tl.where(offs == win_blk, ids, 0), axis=0)
 
+    sec_raws = tl.where(offs == win_blk, float("-inf"), raw_maxes)
+    sec_blk = tl.argmax(sec_raws, axis=0, tie_break_left=True)
+    row_raw_sec = tl.max(sec_raws, axis=0)
+    sec_id = tl.sum(tl.where(offs == sec_blk, ids, 0), axis=0)
+
     s_maxes = tl.load(blk_scaled_max_ptr + base, mask=mask, other=float("-inf"))
     s_sums = tl.load(blk_scaled_sum_ptr + base, mask=mask, other=0.0)
     row_s_max = tl.max(s_maxes, axis=0)
@@ -152,11 +157,13 @@ def _vp_greedy_reduce_kernel(
         0.0,
     )
 
-    out_base = row * 4
+    out_base = row * 6
     tl.store(stats_ptr + out_base + 0, row_raw_max)
     tl.store(stats_ptr + out_base + 1, win_id.to(tl.float32))
-    tl.store(stats_ptr + out_base + 2, row_s_max)
-    tl.store(stats_ptr + out_base + 3, row_s_sum)
+    tl.store(stats_ptr + out_base + 2, row_raw_sec)
+    tl.store(stats_ptr + out_base + 3, sec_id.to(tl.float32))
+    tl.store(stats_ptr + out_base + 4, row_s_max)
+    tl.store(stats_ptr + out_base + 5, row_s_sum)
 
 
 @triton.jit
@@ -164,6 +171,14 @@ def _vp_greedy_combine_kernel(
     sampled_ptr,
     shard_maxes_ptr,
     shard_sums_ptr,
+    primary_probs_ptr,
+    runner_up_ids_ptr,
+    runner_up_probs_ptr,
+    runner_up_stride,
+    max_runner_steps,
+    draft_step_ptr,
+    idx_mapping_ptr,
+    temp_ptr,
     gathered_ptr,
     rows,
     TP_SIZE: tl.constexpr,
@@ -172,20 +187,55 @@ def _vp_greedy_combine_kernel(
     row = tl.program_id(0).to(tl.int64)
     ranks = tl.arange(0, PADDED_TP)
     mask = ranks < TP_SIZE
-    # gathered layout: [TP_SIZE, rows, 4]
-    base = (ranks * rows + row) * 4
+    # gathered layout: [TP_SIZE, rows, 6]
+    base = (ranks * rows + row) * 6
 
-    r_max = tl.load(gathered_ptr + base + 0, mask=mask, other=float("-inf"))
-    r_id = tl.load(gathered_ptr + base + 1, mask=mask, other=0.0)
-    s_max = tl.load(gathered_ptr + base + 2, mask=mask, other=float("-inf"))
-    s_sum = tl.load(gathered_ptr + base + 3, mask=mask, other=0.0)
+    r_max1 = tl.load(gathered_ptr + base + 0, mask=mask, other=float("-inf"))
+    r_id1 = tl.load(gathered_ptr + base + 1, mask=mask, other=0.0)
+    r_max2 = tl.load(gathered_ptr + base + 2, mask=mask, other=float("-inf"))
+    r_id2 = tl.load(gathered_ptr + base + 3, mask=mask, other=0.0)
+    s_max = tl.load(gathered_ptr + base + 4, mask=mask, other=float("-inf"))
+    s_sum = tl.load(gathered_ptr + base + 5, mask=mask, other=0.0)
 
-    win_rank = tl.argmax(r_max, axis=0, tie_break_left=True)
-    win_id = tl.sum(tl.where(ranks == win_rank, r_id, 0.0), axis=0).to(tl.int64)
+    win_rank = tl.argmax(r_max1, axis=0, tie_break_left=True)
+    win_val = tl.max(r_max1, axis=0)
+    win_id = tl.sum(tl.where(ranks == win_rank, r_id1, 0.0), axis=0).to(tl.int64)
     tl.store(sampled_ptr + row, win_id)
+
+    cand2_val = tl.where(ranks == win_rank, r_max2, r_max1)
+    cand2_id = tl.where(ranks == win_rank, r_id2, r_id1)
+    sec_rank = tl.argmax(cand2_val, axis=0, tie_break_left=True)
+    sec_val = tl.max(cand2_val, axis=0)
+    sec_id = tl.sum(tl.where(ranks == sec_rank, cand2_id, 0.0), axis=0).to(tl.int64)
 
     tl.store(shard_maxes_ptr + row * TP_SIZE + ranks, s_max, mask=mask)
     tl.store(shard_sums_ptr + row * TP_SIZE + ranks, s_sum, mask=mask)
+
+    step_idx = tl.load(draft_step_ptr).to(tl.int64)
+    if (step_idx >= 0) & (step_idx < max_runner_steps):
+        req = tl.load(idx_mapping_ptr + row).to(tl.int64)
+        temp = tl.load(temp_ptr + req, mask=req >= 0, other=0.0).to(tl.float32)
+        temp = tl.where(temp > 0.0, temp, 1.0)
+        glob_s_max = tl.max(s_max, axis=0)
+        glob_s_sum = tl.where(
+            glob_s_max > float("-inf"),
+            tl.sum(tl.where(mask, s_sum * tl.exp(s_max - glob_s_max), 0.0), axis=0),
+            0.0,
+        )
+        prim_prob = tl.where(
+            (glob_s_sum > 0.0) & (win_val > float("-inf")),
+            tl.exp(win_val / temp - glob_s_max) / glob_s_sum,
+            0.0,
+        )
+        sec_prob = tl.where(
+            (glob_s_sum > 0.0) & (sec_val > float("-inf")),
+            tl.exp(sec_val / temp - glob_s_max) / glob_s_sum,
+            0.0,
+        )
+        r_off = row * runner_up_stride + step_idx
+        tl.store(primary_probs_ptr + r_off, prim_prob)
+        tl.store(runner_up_ids_ptr + r_off, sec_id)
+        tl.store(runner_up_probs_ptr + r_off, sec_prob)
 
 
 @triton.jit
@@ -568,9 +618,20 @@ class MTPSpeculator(AutoRegressiveSpeculator):
         self._vp_blk_best_id = torch.empty((cap, nblk), dtype=torch.int32, device=dev)
         self._vp_blk_s_max = torch.empty((cap, nblk), dtype=torch.float32, device=dev)
         self._vp_blk_s_sum = torch.empty((cap, nblk), dtype=torch.float32, device=dev)
-        self._vp_stats = torch.empty((1, cap, 4), dtype=torch.float32, device=dev)
+        max_steps = max(int(self.num_speculative_steps), 8)
+        self._vp_max_runner_steps = max_steps
+        self._vp_stats = torch.empty((1, cap, 6), dtype=torch.float32, device=dev)
         self._vp_shard_maxes = torch.empty((cap, tp), dtype=torch.float32, device=dev)
         self._vp_shard_sums = torch.empty((cap, tp), dtype=torch.float32, device=dev)
+        self._vp_primary_probs = torch.zeros(
+            (cap, max_steps), dtype=torch.float32, device=dev
+        )
+        self._vp_runner_up_tokens = torch.full(
+            (cap, max_steps), -1, dtype=torch.int64, device=dev
+        )
+        self._vp_runner_up_probs = torch.zeros(
+            (cap, max_steps), dtype=torch.float32, device=dev
+        )
         self._vp_sampled = torch.empty((cap,), dtype=torch.int64, device=dev)
         self._vp_cap_rows = cap
 
@@ -671,6 +732,14 @@ class MTPSpeculator(AutoRegressiveSpeculator):
             sampled,
             shard_maxes,
             shard_sums,
+            self._vp_primary_probs,
+            self._vp_runner_up_tokens,
+            self._vp_runner_up_probs,
+            self._vp_runner_up_tokens.stride(0),
+            self._vp_max_runner_steps,
+            draft_step,
+            idx_mapping,
+            temperature,
             gathered,
             rows,
             TP_SIZE=self._vp_tp_size,
