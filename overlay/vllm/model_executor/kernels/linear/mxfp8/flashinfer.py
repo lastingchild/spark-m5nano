@@ -19,7 +19,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp8Dynamic,
 )
-from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import ensure_sm121_ops_loaded
 from vllm.platforms import current_platform
 from vllm.utils import flashinfer as vllm_flashinfer
 from vllm.utils.flashinfer import has_flashinfer, has_flashinfer_cutedsl
@@ -42,7 +41,16 @@ def _sm121_small_m_gemv_max_tokens() -> int:
     if not (
         current_platform.is_cuda()
         and current_platform.is_device_capability_family(120)
-        and ensure_sm121_ops_loaded()
+    ):
+        return 0
+    # Deferred import: mistral_large5's package __init__ transitively imports
+    # this module (sp_residual), so a top-level import would be circular.
+    from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
+        ensure_sm121_ops_loaded,
+    )
+
+    if not (
+        ensure_sm121_ops_loaded()
         and hasattr(torch.ops.m5nano_sm121, "mxfp8_small_m_gemv")
     ):
         return 0
