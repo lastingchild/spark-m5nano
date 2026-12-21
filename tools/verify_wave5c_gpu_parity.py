@@ -3,7 +3,7 @@
 """Wave 5C GPU parity & throughput verifier:
 1. SM121 zero-spill gate (`STACK=0, LOCAL=0`), zero static SMEM (`SHARED=0`) on
    `sm121_gdp_rmsnorm_gated_mxfp8_kernel` & `sm121_clamped_relu2_mxfp8_kernel`,
-   and reduced `<= 37,888 B` SMEM (`+8.5 KiB/SM` L1) on `sm121_sparse_mqa_fp8_tc_prefill_kernel`.
+   and 2-CTA/SM (`<= 49,152 B`) SMEM-staged `Q` + `cp.async.ca` L1/L2-LRU on `sm121_sparse_mqa_fp8_tc_prefill_kernel`.
 2. `32x` GDP zero-SMEM fused strided `gdp_rmsnorm_gated_mxfp8` parity (Track A BF16
    `quantize=False` & Track B `F8_128x4` swizzled MXFP8 `quantize=True` + `mm_mxfp8` GEMM)
    and `M = 16,896` latency speedup vs Triton `RMSNormGated` (+ `mxfp8_e4m3_quantize`).
@@ -14,7 +14,7 @@
    Zero-Copy 4-Slot FFN (`_run_own_first_4slot_ffn` + `try_apply_row_parallel_into`) over
    2-rank simulated `896 MiB` `DirectMesh` (`448 MiB` cyclic P2P arena, `7` ops = `273.86 MiB`,
    `0` D2D copy launches, `0-ULP` bitwise parity across `M in {512..16896}`).
-5. `8x` Sparse-MQA Wave 5C register-resident `Q` + `cp.async.cg` L2 streaming parity &
+5. `8x` Sparse-MQA SMEM-staged `Q` + `cp.async.ca` L1/L2-LRU parity &
    opt-in native `m16n8k32` `e4m3 x e4m3` FP8-QK (`SPARK_M5_SPARSE_MQA_FP8_QK=1`) speedup.
 
 Run inside the container on DGX Spark GB10 (`sm_121a`):
@@ -430,8 +430,8 @@ def _check_1_zero_spills_smem_and_symbols(so_path: Path) -> None:
                 )
                 relu_checked += 1
             elif "sm121_sparse_mqa_fp8_tc_prefill_kernel" in cur_fn:
-                assert sh <= 38912, (
-                    f"Expected SMQA prefill SHARED <= 38912 B (37568 + 1024 driver), got {sh}"
+                assert sh <= 49152, (
+                    f"Expected SMQA prefill SHARED <= 49152 B (2 CTAs/SM: 41888 + 1024 driver), got {sh}"
                 )
                 smqa_smem = max(smqa_smem, sh)
                 smqa_checked += 1
@@ -444,7 +444,7 @@ def _check_1_zero_spills_smem_and_symbols(so_path: Path) -> None:
     print(
         f"  [PASS] Check 1: {len(kernels)} SM121 kernels verified STACK=0, LOCAL=0 "
         f"(max_reg={max_reg}), gdp_rmsnorm_gated_mxfp8 ({gdp_checked}x) & clamped_relu2_mxfp8 "
-        f"0-user-SMEM (<=1024 B), and sparse_mqa_fp8_tc_prefill ({smqa_checked}x) SHARED={smqa_smem} B (<= 38,912 B)."
+        f"0-user-SMEM (<=1024 B), and sparse_mqa_fp8_tc_prefill ({smqa_checked}x) SHARED={smqa_smem} B (<= 49,152 B, 2 CTAs/SM)."
     )
 
 
@@ -970,7 +970,7 @@ def _check_5_sparse_mqa_register_q_and_fp8_qk(dev: torch.device) -> None:
         ms_bf16_qk = _bench_smqa("0")
         ms_fp8_qk = _bench_smqa("1")
         print(
-            f"  [PASS] Check 5: Sparse-MQA register-Q + cp.async.cg verified "
+            f"  [PASS] Check 5: Sparse-MQA SMEM-Q + cp.async.ca L1/L2-LRU verified "
             f"(BF16-QK cos={cos_bf16:.7f}, max_abs={max_abs_bf16:.5f}; "
             f"FP8-QK cos={cos_fp8:.6f}); M=2048x2048: BF16-QK={ms_bf16_qk:.2f} ms -> "
             f"FP8-QK={ms_fp8_qk:.2f} ms ({ms_bf16_qk / max(ms_fp8_qk, 1e-6):.2f}x)."

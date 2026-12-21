@@ -7,30 +7,68 @@ You may obtain a copy of the License at
 
     http://www.apache.org/licenses/LICENSE-2.0
 
-This project builds on and incorporates patches, runtime recipes, and code from
-the following upstream open-source projects:
+This project builds on and incorporates patches, runtime recipes, code, and
+architectural ideas from the following upstream open-source projects:
 
-- spark-ernie55 (https://github.com/lastingchild/spark-ernie55), Apache-2.0 / MITNC-1.0
-  Base DGX Spark (GB10, SM121) vLLM runtime container, UMA memguard, and TP=2
-  serving & benchmarking methodology.
+- spark-ernie55 (https://github.com/lastingchild/spark-ernie55),
+  Apache-2.0 / LicenseRef-MITNC-1.0
+  Base DGX Spark (GB10, SM121) vLLM V1 runtime container, coexistence-safe UMA
+  memguard, CopyDrafter / speculative verification scaffolding, and TP=2
+  thermal-gated serving & benchmarking methodology.
+
+- dgx-spark-networking / sparknet
+  (https://github.com/christopherowen/dgx-spark-networking), Apache-2.0
+  By Christopher Owen (with contributions from @drvincentvenus). One-shot
+  RoCEv2 decode collectives (ABI v10, split-phase multi-CTA) and Zero-SM
+  DirectMesh prefill collectives (ABI v2, L2-cached mmap + cudaHostRegister UMA
+  slab and stream-memop RDMA worker) over dual ConnectX-7, extended in
+  patches/sparknet-v0.9.4-multicta.patch for rank-asymmetric TP=2 P2P
+  (ROCE_MESH_OP_P2P_TP2) and cyclic bump-arena zero-copy TX reservation.
 
 - spark-ds41f (https://github.com/christopherowen/spark-ds41f), Apache-2.0
-  CUDA 13.5 SBSA packaging, NCCL SM121 patches, and DGX Spark build recipes.
+  By Christopher Owen. CUDA 13.5 SBSA packaging, NCCL SM121 patches, DGX Spark
+  build recipes, and sequence-parallel / banded DirectMesh prefill overlap
+  concepts (spark-ds41f-1221).
 
-- dgx-spark-networking / sparknet (https://github.com/christopherowen/dgx-spark-networking),
-  Apache-2.0 -- One-shot RoCE collectives for DGX Spark.
+- ds41-fast (https://github.com/knapcio/ds41-fast), MIT
+  By Zbigniew Majewski (@knapcio) and contributors. Architectural inspiration
+  for native sm_121a zero-spill 2D TMA MXFP4 x MXFP8 MoE prefill tiling
+  (SWIZZLE_64B, LPT work-stealing CTA scheduling), L2-resident FP32
+  ordered-ticket deterministic W2 combine, decoupled banded W2 RDMA transmit,
+  and SPARKNET_ROCE_HOST_WAKE=0 switchless wakeup hardening (reimplemented
+  independently in csrc/m5nano_sm121_ops.cu and overlay/vllm/ for Mistral 5
+  Nano's non-gated clamped_relu2 Shortcut-Latent-MoE; no ds41-fast code copied).
+
+- Basalt, MIT
+  By Jesus Gulfo. Reference DGX Spark GB10 benchmark baseline for NemoChonk and
+  algorithmic inspiration for vocabulary-sharded SafePrefixTopP exact top-p
+  prefix screening (reimplemented independently in csrc/m5nano_sm121_ops.cu and
+  overlay/vllm/).
 
 - local-inference-lab/vllm (https://github.com/local-inference-lab/vllm) and
-  vllm-project/vllm (https://github.com/vllm-project/vllm), Apache-2.0.
+  vllm-project/vllm (https://github.com/vllm-project/vllm), Apache-2.0
+  Core vLLM V1 serving engine, Mistral Large 5 model overlay base, speculative
+  block verification, and sparse attention metadata infrastructure.
 
 - mistralai/NemoChonk-Nano-95B-A7B-Preview
   (https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) and
-  mistral-common, Apache-2.0.
+  mistralai/mistral-common (https://github.com/mistralai/mistral-common),
+  Apache-2.0
+  Model architecture reference, Tekken v15 tokenizer, Pixtral multimodal vision
+  preprocessing, and reasoning / tool-call parsers.
+
+- tile-ai/tilelang (https://github.com/tile-ai/tilelang), MIT
+  TileLang compiler runtime used by split-phase sparknet one-shot launchers and
+  base-image sampler / rejection kernels.
+
+- flashinfer-ai/flashinfer (https://github.com/flashinfer-ai/flashinfer),
+  Apache-2.0
+  SM120/SM121 mm_mxfp8 linear kernels and F8_128x4 swizzled MXFP8 quantization
+  conventions.
 
 - NVIDIA/nccl (https://github.com/NVIDIA/nccl) and NVIDIA/cutlass
-  (https://github.com/NVIDIA/cutlass), BSD-3-Clause.
-
-- flashinfer-ai/flashinfer (https://github.com/flashinfer-ai/flashinfer), Apache-2.0.
+  (https://github.com/NVIDIA/cutlass), BSD-3-Clause
+  Collective communication primitives and Tensor Core layout conventions.
 
 --------------------------------------------------------------------------------
 Licensing Scope
@@ -49,4 +87,5 @@ Licensing Scope
   * overlay/vllm/ upstream code and modifications (local-inference-lab/vllm,
     vllm-project/vllm): Apache-2.0
   * patches/sparknet-v0.9.4-multicta.patch: Apache-2.0
-  * flashinfer / CUTLASS / NCCL dependencies: Apache-2.0 / BSD-3-Clause
+  * flashinfer / TileLang / CUTLASS / NCCL dependencies: Apache-2.0 / MIT /
+    BSD-3-Clause
