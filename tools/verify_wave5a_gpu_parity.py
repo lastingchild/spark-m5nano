@@ -355,7 +355,7 @@ def _check_2_embed_and_rank_order_sum_ops(dev: torch.device) -> None:
         assert torch.equal(dst[:2053].view(torch.uint16), ref.view(torch.uint16)), (
             f"vocab_embed_masked_bf16 0-ULP mismatch for {dtype}"
         )
-        assert int(dst[2053:].view(torch.uint16).abs().max().item()) == 0
+        assert int(dst[2053:].view(torch.int16).abs().max().item()) == 0
 
     for rows in (1, 127, 4061, 8448):
         s0_full = torch.randn((rows, cols + 64), generator=gen, device=dev, dtype=torch.bfloat16)
@@ -441,7 +441,7 @@ def _check_3_directmesh_uneven_sp_and_embed_rs(dev: torch.device) -> None:
     w_ffn = torch.randn((cols, cols), generator=gen, device=dev, dtype=torch.bfloat16) * 0.02
 
     for num_tokens in (512, 897, 2049, 4061, 8161, 16896):
-        hub = _SimulatedDirectMeshHub(dev, slab_bytes=384 * 1024 * 1024)
+        hub = _SimulatedDirectMeshHub(dev, slab_bytes=896 * 1024 * 1024)
         ids = torch.randint(0, total_vocab, (num_tokens,), generator=gen, device=dev, dtype=torch.int32)
         ref_emb = F.embedding(ids.long(), full_embed_w)
         full_x = torch.randn((num_tokens, cols), generator=gen, device=dev, dtype=torch.bfloat16)
