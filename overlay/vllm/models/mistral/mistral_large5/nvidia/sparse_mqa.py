@@ -521,9 +521,13 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             and os.environ.get("SPARK_M5_NATIVE_SPARSE_MQA_PREFILL", "1") != "0"
             and hasattr(torch.ops.m5nano_sm121, "sparse_mqa_fp8_prefill")
         )
+        self._sm121_sparse_mqa_decode_max_m = max(
+            1,
+            min(128, int(os.environ.get("SPARK_M5_SPARSE_MQA_DECODE_MAX_M", "128"))),
+        )
         if self._use_sm121_sparse_mqa:
             torch.ops.m5nano_sm121.sparse_mqa_reserve_workspace(
-                64,
+                self._sm121_sparse_mqa_decode_max_m,
                 self.num_heads,
                 torch.device("cuda", torch.cuda.current_device()),
             )
@@ -553,12 +557,13 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         valid_counts: torch.Tensor | None,
         out: torch.Tensor,
     ) -> None:
-        if self._use_sm121_sparse_mqa and 0 < q.shape[0] <= 64:
+        dec_max_m = getattr(self, "_sm121_sparse_mqa_decode_max_m", 128)
+        if self._use_sm121_sparse_mqa and 0 < q.shape[0] <= dec_max_m:
             torch.ops.m5nano_sm121.sparse_mqa_fp8_decode(
                 q, kv, indices, valid_counts, out, self.scale
             )
             return
-        if self._use_sm121_sparse_mqa_prefill and q.shape[0] > 64:
+        if self._use_sm121_sparse_mqa_prefill and q.shape[0] > dec_max_m:
             torch.ops.m5nano_sm121.sparse_mqa_fp8_prefill(
                 q, kv, indices, valid_counts, out, self.scale
             )

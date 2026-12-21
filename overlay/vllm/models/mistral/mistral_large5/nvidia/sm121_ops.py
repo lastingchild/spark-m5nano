@@ -293,6 +293,180 @@ def ensure_sm121_ops_loaded() -> bool:
             return None
 
     logger.info("Loaded SM121 native CUDA ops from %s", so_path)
+    if hasattr(torch.ops.m5nano_sm121, "mtp_stoch_draft_reduce"):
+        @torch.library.register_fake("m5nano_sm121::mtp_stoch_draft_reduce")
+        def _mtp_stoch_draft_reduce_fake(
+            blk_raw_max: torch.Tensor,
+            blk_best_id: torch.Tensor,
+            blk_s_max: torch.Tensor,
+            blk_s_sum: torch.Tensor,
+            stats_out: torch.Tensor,
+        ) -> None:
+            return None
+
+    if hasattr(torch.ops.m5nano_sm121, "mtp_stoch_draft_combine"):
+        @torch.library.register_fake("m5nano_sm121::mtp_stoch_draft_combine")
+        def _mtp_stoch_draft_combine_fake(
+            sampled_out: torch.Tensor,
+            shard_maxes: torch.Tensor,
+            shard_sums: torch.Tensor,
+            primary_probs: torch.Tensor,
+            runner_up_ids: torch.Tensor,
+            runner_up_probs: torch.Tensor,
+            stoch_has_q: torch.Tensor,
+            stoch_draft_tok: torch.Tensor,
+            stoch_q_drawn: torch.Tensor,
+            stoch_q_ids: torch.Tensor,
+            stoch_q_probs: torch.Tensor,
+            gathered_stats: torch.Tensor,
+            sample_src_positions: torch.Tensor,
+            idx_mapping: torch.Tensor,
+            draft_step: torch.Tensor,
+            temperature: torch.Tensor,
+            top_p: torch.Tensor,
+            top_k: torch.Tensor,
+            min_p: torch.Tensor,
+            seeds: torch.Tensor,
+            stoch_eligible: torch.Tensor | None,
+            vocab_size: int,
+            enable_stoch: bool,
+            store_runner_up: bool,
+        ) -> None:
+            return None
+
+    if hasattr(torch.ops.m5nano_sm121, "mtp_stoch_clear_mask"):
+        @torch.library.register_fake("m5nano_sm121::mtp_stoch_clear_mask")
+        def _mtp_stoch_clear_mask_fake(
+            stoch_has_q: torch.Tensor,
+            idx_mapping: torch.Tensor,
+            copy_int_state: torch.Tensor | None,
+            copy_state_stride: int,
+            clear_from_step: int,
+            copy_only: bool,
+        ) -> None:
+            return None
+
+    if hasattr(torch.ops.m5nano_sm121, "safeprefix_topp_pack"):
+        @torch.library.register_fake("m5nano_sm121::safeprefix_topp_pack")
+        def _safeprefix_topp_pack_fake(
+            local_logits: torch.Tensor,
+            draft_sampled: torch.Tensor | None,
+            expanded_idx_mapping: torch.Tensor,
+            temperature: torch.Tensor,
+            vocab_start: int,
+            local_vocab: int,
+            packed_out: torch.Tensor,
+        ) -> None:
+            return None
+
+    if hasattr(torch.ops.m5nano_sm121, "safeprefix_topp_verify_merge"):
+        @torch.library.register_fake("m5nano_sm121::safeprefix_topp_verify_merge")
+        def _safeprefix_topp_verify_merge_fake(
+            sampled_out: torch.Tensor,
+            num_sampled_out: torch.Tensor,
+            gathered_packed: torch.Tensor,
+            draft_sampled: torch.Tensor | None,
+            cu_num_logits: torch.Tensor,
+            pos: torch.Tensor,
+            idx_mapping: torch.Tensor,
+            dead_row_cut: torch.Tensor | None,
+            temperature: torch.Tensor,
+            top_p: torch.Tensor,
+            top_k: torch.Tensor,
+            min_p: torch.Tensor,
+            seeds: torch.Tensor,
+            stoch_has_q: torch.Tensor | None,
+            stoch_draft_tok: torch.Tensor | None,
+            stoch_q_drawn: torch.Tensor | None,
+            stoch_q_ids: torch.Tensor | None,
+            stoch_q_probs: torch.Tensor | None,
+            vocab_size: int,
+        ) -> None:
+            return None
+
+    if hasattr(torch.ops.m5nano_sm121, "safeprefix_tail_radix_hist"):
+        @torch.library.register_fake("m5nano_sm121::safeprefix_tail_radix_hist")
+        def _safeprefix_tail_radix_hist_fake(
+            local_logits: torch.Tensor,
+            draft_sampled: torch.Tensor | None,
+            expanded_idx_mapping: torch.Tensor,
+            temperature: torch.Tensor,
+            top_k: torch.Tensor,
+            vocab_start: int,
+            local_vocab: int,
+            vocab_size: int,
+            pass_kind: int,
+            round_idx: int,
+            hist_out: torch.Tensor,
+        ) -> None:
+            return None
+
+    if hasattr(torch.ops.m5nano_sm121, "safeprefix_tail_radix_update"):
+        @torch.library.register_fake("m5nano_sm121::safeprefix_tail_radix_update")
+        def _safeprefix_tail_radix_update_fake(
+            gathered_hist: torch.Tensor,
+            expanded_idx_mapping: torch.Tensor,
+            top_p: torch.Tensor,
+            top_k: torch.Tensor,
+            min_p: torch.Tensor,
+            vocab_size: int,
+            my_tp_rank: int,
+            pass_kind: int,
+            round_idx: int,
+        ) -> None:
+            return None
+
+    if hasattr(torch.ops.m5nano_sm121, "safeprefix_tail_draft_prob"):
+        @torch.library.register_fake("m5nano_sm121::safeprefix_tail_draft_prob")
+        def _safeprefix_tail_draft_prob_fake(
+            local_logits: torch.Tensor,
+            draft_sampled: torch.Tensor | None,
+            expanded_idx_mapping: torch.Tensor,
+            temperature: torch.Tensor,
+            top_k: torch.Tensor,
+            vocab_start: int,
+            local_vocab: int,
+            vocab_size: int,
+            draft_p_local: torch.Tensor,
+        ) -> None:
+            return None
+
+    if hasattr(torch.ops.m5nano_sm121, "safeprefix_tail_verify_gumbel"):
+        @torch.library.register_fake("m5nano_sm121::safeprefix_tail_verify_gumbel")
+        def _safeprefix_tail_verify_gumbel_fake(
+            sampled_out: torch.Tensor,
+            num_sampled_out: torch.Tensor,
+            gumbel_pair_out: torch.Tensor,
+            gathered_draft_p: torch.Tensor,
+            local_logits: torch.Tensor,
+            draft_sampled: torch.Tensor | None,
+            cu_num_logits: torch.Tensor,
+            pos: torch.Tensor,
+            idx_mapping: torch.Tensor,
+            dead_row_cut: torch.Tensor | None,
+            temperature: torch.Tensor,
+            top_k: torch.Tensor,
+            seeds: torch.Tensor,
+            stoch_has_q: torch.Tensor | None,
+            stoch_draft_tok: torch.Tensor | None,
+            stoch_q_drawn: torch.Tensor | None,
+            stoch_q_ids: torch.Tensor | None,
+            stoch_q_probs: torch.Tensor | None,
+            vocab_start: int,
+            local_vocab: int,
+            vocab_size: int,
+        ) -> None:
+            return None
+
+    if hasattr(torch.ops.m5nano_sm121, "safeprefix_tail_commit"):
+        @torch.library.register_fake("m5nano_sm121::safeprefix_tail_commit")
+        def _safeprefix_tail_commit_fake(
+            sampled_out: torch.Tensor,
+            num_sampled_out: torch.Tensor,
+            gathered_gumbel: torch.Tensor,
+        ) -> None:
+            return None
+
     _LOADED = True
     return True
 
@@ -744,3 +918,23 @@ direct_register_custom_op(
     mutates_args=["residual"],
     fake_impl=_sm121_strided_add_rmsnorm_from_packed_fake,
 )
+
+
+def spark_stoch_mtp_draft_enabled() -> bool:
+    return os.environ.get("SPARK_M5_STOCH_MTP_DRAFT", "1") not in (
+        "0",
+        "false",
+        "False",
+        "off",
+        "OFF",
+    )
+
+
+def spark_safeprefix_topp_enabled() -> bool:
+    return os.environ.get("SPARK_M5_SAFE_PREFIX_TOPP", "1") not in (
+        "0",
+        "false",
+        "False",
+        "off",
+        "OFF",
+    )

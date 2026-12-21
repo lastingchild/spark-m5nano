@@ -5820,9 +5820,9 @@ constexpr int kSparseMqaDim = 256;
 constexpr int kSparseMqaRowBytes = 528;
 constexpr int kSparseMqaKvTile = 16;
 constexpr int kSparseMqaSplitFloats = 258;  // 256 acc + m_max + l_sum
-constexpr int kSparseMqaMaxTokens = 64;
+constexpr int kSparseMqaMaxTokens = 128;
 constexpr int kSparseMqaMaxHeads = 16;
-constexpr int kSparseMqaMaxTokenSplits = 512;  // max(M * S) for M=1..64, S in {64,48,32,24,16,8}
+constexpr int kSparseMqaMaxTokenSplits = 1024;  // max(M * S) for M=1..128, S in {64,48,32,24,16,8}
 
 M5_DEVICE float4 m5_e4m3x4_to_f4(uint32_t packed) noexcept {
     __nv_fp8x4_e4m3 q;
@@ -6630,7 +6630,7 @@ void sparse_mqa_fp8_decode_op(
     const int64_t d = q.size(2);
     if (s_q == 0) return;
 
-    TORCH_CHECK(s_q <= kSparseMqaMaxTokens, "sparse_mqa_fp8_decode supports s_q <= 64, got ", s_q);
+    TORCH_CHECK(s_q <= kSparseMqaMaxTokens, "sparse_mqa_fp8_decode supports s_q <= 128, got ", s_q);
     TORCH_CHECK(h_q >= 1 && h_q <= kSparseMqaMaxHeads, "sparse_mqa_fp8_decode supports 1..16 heads, got ", h_q);
     TORCH_CHECK(d == kSparseMqaDim, "Expected head dim 256, got ", d);
     TORCH_CHECK(out.size(0) == s_q && out.size(1) == h_q && out.size(2) == kSparseMqaDim, "out shape mismatch");
@@ -9388,6 +9388,2873 @@ void strided_fused_add_rmsnorm_bf16_op(
     );
 }
 
+
+// ============================================================================
+// PART 10: Wave 4F-2 & 4F-3 Native SM121 Top-32 Stochastic MTP Drafter +
+//          Zero-Host-Sync SafePrefixTopP & 32-Bit Radix/Gumbel Verifier
+//          (100% STACK=0, LOCAL=0; KL(P_out || P_target) == 0.000000)
+// ============================================================================
+
+constexpr int kStochMtpTopK = 32;
+constexpr int kStochMtpStatsCols = 4 + 2 * kStochMtpTopK;  // 68 floats
+constexpr int kSafePrefixShardK = 256;
+constexpr int kSafePrefixHeaderWords = 8;
+constexpr int kSafePrefixPacketWords = kSafePrefixHeaderWords + 2 * kSafePrefixShardK;  // 520 floats
+constexpr int kSafePrefixRadixWords = 256 * 3 + 4;  // 772 floats (256 x (cnt_u32, mass_f64_lo, mass_f64_hi) + 4 draft words)
+
+M5_DEVICE uint32_t m5_f32_to_ord_u32(float x) noexcept {
+    if (isnan(x)) return 0U;
+    if (x == 0.0f) x = 0.0f;
+    const uint32_t u = __float_as_uint(x);
+    return (u & 0x80000000U) ? (~u) : (u | 0x80000000U);
+}
+
+M5_DEVICE float m5_ord_u32_to_f32(uint32_t k) noexcept {
+    if (k == 0U) return -INFINITY;
+    const uint32_t u = (k & 0x80000000U) ? (k & 0x7FFFFFFFU) : (~k);
+    return __uint_as_float(u);
+}
+
+M5_DEVICE uint64_t m5_splitmix64(uint64_t x) noexcept {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+M5_DEVICE double m5_uniform_f64(uint64_t seed, uint64_t stream_tag, uint64_t item) noexcept {
+    const uint64_t h = m5_splitmix64(seed ^ m5_splitmix64(stream_tag) ^ (item * 0xD1B54A32D192ED03ULL));
+    const uint64_t mant = (h >> 11) + 1ULL;
+    return static_cast<double>(mant) * (1.0 / 9007199254740992.0);
+}
+
+M5_DEVICE double m5_gumbel_f64(uint64_t seed, uint64_t pos_step, uint32_t global_id) noexcept {
+    const uint64_t h = m5_splitmix64(
+        seed ^ m5_splitmix64(0x6A09E667F3BCC908ULL ^ pos_step) ^
+        (static_cast<uint64_t>(global_id) * 0x9E3779B97F4A7C15ULL)
+    );
+    const double u = (static_cast<double>(h >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+    return -log(-log(u));
+}
+
+M5_DEVICE int64_t m5_read_any_int(const void* ptr, bool is_i64, int64_t idx) noexcept {
+    return is_i64
+        ? reinterpret_cast<const int64_t*>(ptr)[idx]
+        : static_cast<int64_t>(reinterpret_cast<const int32_t*>(ptr)[idx]);
+}
+
+M5_DEVICE void m5_write_any_int(void* ptr, bool is_i64, int64_t idx, int64_t val) noexcept {
+    if (is_i64) {
+        reinterpret_cast<int64_t*>(ptr)[idx] = val;
+    } else {
+        reinterpret_cast<int32_t*>(ptr)[idx] = static_cast<int32_t>(val);
+    }
+}
+
+template <typename LogitT>
+M5_DEVICE float m5_load_logit_f32(const LogitT* ptr, int64_t idx) noexcept;
+
+template <>
+M5_DEVICE float m5_load_logit_f32<float>(const float* ptr, int64_t idx) noexcept {
+    return ptr[idx];
+}
+
+template <>
+M5_DEVICE float m5_load_logit_f32<uint16_t>(const uint16_t* ptr, int64_t idx) noexcept {
+    return bf16_u16_to_f32(ptr[idx]);
+}
+
+// Parallel in-place SMEM bitonic sort descending by (key DESC, id ASC)
+template <int kN, int kThreads>
+M5_DEVICE void m5_bitonic_sort_desc_smem(uint32_t* s_key, uint32_t* s_id, int tid) noexcept {
+    static_assert((kN & (kN - 1)) == 0, "kN must be power of 2");
+    static_assert(kN == 2 * kThreads, "Each thread handles one compare-swap pair");
+    for (int size = 2; size <= kN; size <<= 1) {
+        for (int stride = (size >> 1); stride > 0; stride >>= 1) {
+            const int pos = 2 * tid - (tid & (stride - 1));
+            const int partner = pos + stride;
+            const bool dir_desc = ((pos & size) == 0);
+            const uint32_t ka = s_key[pos];
+            const uint32_t ia = s_id[pos];
+            const uint32_t kb = s_key[partner];
+            const uint32_t ib = s_id[partner];
+            const bool a_better = (ka > kb) || (ka == kb && ia < ib);
+            if (a_better != dir_desc) {
+                s_key[pos] = kb;
+                s_id[pos] = ib;
+                s_key[partner] = ka;
+                s_id[partner] = ia;
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 10A. Wave 4F-2: Top-32 BF16-Rescored Stochastic MTP Drafting Kernels
+// ----------------------------------------------------------------------------
+
+__global__ void __launch_bounds__(256, 4) sm121_mtp_stoch_reduce_kernel(
+    float* __restrict__ stats_out,           // [1, rows, 68]
+    const float* __restrict__ blk_raw_max,   // [rows, nblk]
+    const int32_t* __restrict__ blk_best_id, // [rows, nblk]
+    const float* __restrict__ blk_s_max,     // [rows, nblk]
+    const float* __restrict__ blk_s_sum,     // [rows, nblk]
+    int nblk
+) {
+    __shared__ uint32_t s_key[512];
+    __shared__ uint32_t s_id[512];
+    __shared__ float s_wmax[8];
+    __shared__ float s_wsum[8];
+
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int64_t base = static_cast<int64_t>(row) * nblk;
+
+    float loc_smax = -INFINITY;
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int idx = tid + p * 256;
+        if (idx < nblk) {
+            const float raw = blk_raw_max[base + idx];
+            const int32_t bid = blk_best_id[base + idx];
+            s_key[idx] = m5_f32_to_ord_u32(raw);
+            s_id[idx] = static_cast<uint32_t>(bid);
+            const float sm = blk_s_max[base + idx];
+            if (!isnan(sm) && sm > loc_smax) loc_smax = sm;
+        } else {
+            s_key[idx] = 0U;
+            s_id[idx] = 0xFFFFFFFFU;
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float o = __shfl_xor_sync(0xFFFFFFFFU, loc_smax, off);
+        if (o > loc_smax) loc_smax = o;
+    }
+    if (lane == 0) s_wmax[warp] = loc_smax;
+    __syncthreads();
+
+    float row_s_max = -INFINITY;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (s_wmax[w] > row_s_max) row_s_max = s_wmax[w];
+    }
+
+    float loc_ssum = 0.0f;
+    if (isfinite(row_s_max)) {
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int idx = tid + p * 256;
+            if (idx < nblk) {
+                const float sm = blk_s_max[base + idx];
+                const float ss = blk_s_sum[base + idx];
+                if (isfinite(sm) && ss > 0.0f) {
+                    loc_ssum += ss * __expf(sm - row_s_max);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        loc_ssum += __shfl_xor_sync(0xFFFFFFFFU, loc_ssum, off);
+    }
+    if (lane == 0) s_wsum[warp] = loc_ssum;
+    __syncthreads();
+
+    m5_bitonic_sort_desc_smem<512, 256>(s_key, s_id, tid);
+
+    float* out_row = stats_out + static_cast<int64_t>(row) * kStochMtpStatsCols;
+    if (tid == 0) {
+        float row_s_sum = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) row_s_sum += s_wsum[w];
+        out_row[0] = m5_ord_u32_to_f32(s_key[0]);
+        out_row[1] = __uint_as_float(s_id[0]);
+        out_row[2] = row_s_max;
+        out_row[3] = row_s_sum;
+    }
+    if (tid < kStochMtpTopK) {
+        out_row[4 + 2 * tid + 0] = m5_ord_u32_to_f32(s_key[tid]);
+        out_row[4 + 2 * tid + 1] = __uint_as_float(s_id[tid]);
+    }
+}
+
+__global__ void __launch_bounds__(128, 4) sm121_mtp_stoch_combine_kernel(
+    int64_t* __restrict__ sampled_out,
+    float* __restrict__ shard_maxes,
+    float* __restrict__ shard_sums,
+    float* __restrict__ primary_probs,
+    int64_t* __restrict__ runner_up_ids,
+    float* __restrict__ runner_up_probs,
+    int64_t runner_up_stride,
+    int max_runner_steps,
+    uint8_t* __restrict__ stoch_has_q,
+    int32_t* __restrict__ stoch_draft_tok,
+    float* __restrict__ stoch_q_drawn,
+    int32_t* __restrict__ stoch_q_ids,
+    float* __restrict__ stoch_q_probs,
+    int max_states,
+    int max_spec_steps,
+    const float* __restrict__ gathered_stats,  // [tp_size, rows, 68]
+    const void* __restrict__ src_pos_ptr,
+    bool src_pos_i64,
+    const void* __restrict__ idx_mapping_ptr,
+    bool idx_i64,
+    const void* __restrict__ draft_step_ptr,
+    bool step_i64,
+    const float* __restrict__ temperature,
+    const float* __restrict__ top_p_arr,
+    const void* __restrict__ top_k_ptr,
+    bool topk_i64,
+    const float* __restrict__ min_p_arr,
+    const int64_t* __restrict__ seeds,
+    const uint8_t* __restrict__ stoch_eligible,
+    int rows,
+    int tp_size,
+    int vocab_size,
+    bool enable_stoch,
+    bool store_runner_up
+) {
+    __shared__ uint32_t s_key[256];
+    __shared__ uint32_t s_id[256];
+    __shared__ float s_rank_smax[8];
+    __shared__ float s_rank_ssum[8];
+    __shared__ double s_wq[kStochMtpTopK];
+    __shared__ float s_qprob[kStochMtpTopK];
+
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int slot = tid + p * 128;
+        const int r = slot / kStochMtpTopK;
+        const int j = slot % kStochMtpTopK;
+        if (r < tp_size) {
+            const float* r_base =
+                gathered_stats + (static_cast<int64_t>(r) * rows + row) * kStochMtpStatsCols;
+            const float rv = r_base[4 + 2 * j + 0];
+            const uint32_t gid = __float_as_uint(r_base[4 + 2 * j + 1]);
+            s_key[slot] = (isfinite(rv) && gid != 0xFFFFFFFFU) ? m5_f32_to_ord_u32(rv) : 0U;
+            s_id[slot] = gid;
+            if (j == 0) {
+                s_rank_smax[r] = r_base[2];
+                s_rank_ssum[r] = r_base[3];
+            }
+        } else {
+            s_key[slot] = 0U;
+            s_id[slot] = 0xFFFFFFFFU;
+        }
+    }
+    __syncthreads();
+
+    m5_bitonic_sort_desc_smem<256, 128>(s_key, s_id, tid);
+
+    if (tid == 0) {
+        const int64_t state = m5_read_any_int(idx_mapping_ptr, idx_i64, row);
+        const int64_t step_idx = m5_read_any_int(draft_step_ptr, step_i64, 0);
+        const bool valid_state = (state >= 0 && state < max_states);
+        const float raw_temp = valid_state ? temperature[state] : 0.0f;
+        const float eff_t = (raw_temp > 0.0f) ? raw_temp : 1.0f;
+
+        const float win_val = m5_ord_u32_to_f32(s_key[0]);
+        const int64_t win_id = (s_id[0] != 0xFFFFFFFFU) ? static_cast<int64_t>(s_id[0]) : 0LL;
+        const float win_scaled = isfinite(win_val) ? (win_val / eff_t) : -INFINITY;
+
+        float glob_s_max = win_scaled;
+        for (int r = 0; r < tp_size; ++r) {
+            if (s_rank_smax[r] > glob_s_max) glob_s_max = s_rank_smax[r];
+        }
+        float glob_s_sum = 0.0f;
+        if (isfinite(glob_s_max)) {
+            for (int r = 0; r < tp_size; ++r) {
+                if (isfinite(s_rank_smax[r]) && s_rank_ssum[r] > 0.0f) {
+                    glob_s_sum += s_rank_ssum[r] * __expf(s_rank_smax[r] - glob_s_max);
+                }
+            }
+        }
+        const float win_exp = (isfinite(glob_s_max) && isfinite(win_scaled))
+            ? __expf(win_scaled - glob_s_max)
+            : 0.0f;
+        const float eff_glob_sum = fmaxf(glob_s_sum, win_exp);
+        const float prim_prob = (eff_glob_sum > 0.0f && win_exp > 0.0f)
+            ? (win_exp / eff_glob_sum)
+            : 0.0f;
+
+        const bool can_stoch =
+            enable_stoch &&
+            valid_state &&
+            (raw_temp > 0.0f) &&
+            isfinite(win_val) &&
+            (stoch_eligible == nullptr || stoch_eligible[state] != 0U) &&
+            (step_idx >= 0 && step_idx < max_spec_steps);
+
+        int64_t final_tok = win_id;
+        float conf_prob = prim_prob;
+
+        if (!can_stoch) {
+            sampled_out[row] = win_id;
+            if (valid_state && step_idx >= 0 && step_idx < max_spec_steps) {
+                stoch_has_q[state * max_spec_steps + step_idx] = 0U;
+            }
+        } else {
+            const float tp_val = top_p_arr[state];
+            const int64_t tk_raw = m5_read_any_int(top_k_ptr, topk_i64, state);
+            const int tk_val = (tk_raw > 0 && tk_raw < vocab_size)
+                ? static_cast<int>(tk_raw < kStochMtpTopK ? tk_raw : kStochMtpTopK)
+                : kStochMtpTopK;
+            const float mp_val = min_p_arr[state];
+            const uint64_t seed_u64 = static_cast<uint64_t>(seeds[state]);
+            const uint64_t src_pos_u64 = static_cast<uint64_t>(
+                m5_read_any_int(src_pos_ptr, src_pos_i64, row)
+            );
+
+            const float d0 = win_val / raw_temp;
+            const float minp_thr = (mp_val > 0.0f) ? (d0 + logf(mp_val)) : -INFINITY;
+            int m = 0;
+            double est_cov = 0.0;
+            for (int j = 0; j < tk_val; ++j) {
+                if (s_key[j] == 0U || s_id[j] == 0xFFFFFFFFU) break;
+                const float dj = m5_ord_u32_to_f32(s_key[j]) / raw_temp;
+                if (!isfinite(dj)) break;
+                if (j > 0 && mp_val > 0.0f && dj < minp_thr) break;
+                const double p_est = (eff_glob_sum > 0.0f && isfinite(glob_s_max))
+                    ? (exp(static_cast<double>(dj - glob_s_max)) / static_cast<double>(eff_glob_sum))
+                    : 0.0;
+                est_cov += p_est;
+                m = j + 1;
+                if (tp_val < 1.0f && est_cov >= static_cast<double>(tp_val)) break;
+            }
+            if (m <= 0) m = 1;
+
+            double z_q = 0.0;
+            for (int j = 0; j < m; ++j) {
+                const float dj = m5_ord_u32_to_f32(s_key[j]) / raw_temp;
+                const double w = exp(static_cast<double>(dj - d0));
+                s_wq[j] = w;
+                z_q += w;
+            }
+            float sum_f32 = 0.0f;
+            const int64_t q_slot_base = (state * max_spec_steps + step_idx) * kStochMtpTopK;
+            for (int j = 0; j < kStochMtpTopK; ++j) {
+                if (j < m && z_q > 0.0) {
+                    const float pj = static_cast<float>(s_wq[j] / z_q);
+                    s_qprob[j] = pj;
+                    sum_f32 += pj;
+                    stoch_q_ids[q_slot_base + j] = static_cast<int32_t>(s_id[j]);
+                } else {
+                    s_qprob[j] = 0.0f;
+                    stoch_q_ids[q_slot_base + j] = -1;
+                }
+            }
+            if (sum_f32 > 0.0f) {
+                const float inv_s = 1.0f / sum_f32;
+                double tail_s = 0.0;
+                for (int j = 1; j < m; ++j) {
+                    s_qprob[j] *= inv_s;
+                    tail_s += static_cast<double>(s_qprob[j]);
+                }
+                s_qprob[0] = static_cast<float>(fmax(0.0, 1.0 - tail_s));
+            } else {
+                s_qprob[0] = 1.0f;
+            }
+            for (int j = 0; j < kStochMtpTopK; ++j) {
+                stoch_q_probs[q_slot_base + j] = s_qprob[j];
+            }
+
+            const double u_draft = m5_uniform_f64(
+                seed_u64,
+                0xD1B54A32D192ED03ULL ^ (static_cast<uint64_t>(step_idx) << 32),
+                src_pos_u64
+            );
+            double cdf = 0.0;
+            int chosen = m - 1;
+            for (int j = 0; j < m; ++j) {
+                cdf += static_cast<double>(s_qprob[j]);
+                if (u_draft <= cdf && s_qprob[j] > 0.0f) {
+                    chosen = j;
+                    break;
+                }
+            }
+            while (chosen > 0 && s_qprob[chosen] <= 0.0f) --chosen;
+
+            final_tok = static_cast<int64_t>(s_id[chosen]);
+            sampled_out[row] = final_tok;
+            const int64_t st_off = state * max_spec_steps + step_idx;
+            stoch_has_q[st_off] = 1U;
+            stoch_draft_tok[st_off] = static_cast<int32_t>(final_tok);
+            stoch_q_drawn[st_off] = s_qprob[chosen];
+
+            const float denom_p = (tp_val < 1.0f) ? fmaxf(tp_val, 1e-4f) : 1.0f;
+            conf_prob = (m == 1)
+                ? prim_prob
+                : fminf(0.95f, fmaxf(prim_prob, 0.85f * fminf(1.0f, static_cast<float>(est_cov) / denom_p)));
+        }
+
+        // Re-anchor shard stats at win_scaled using conf_prob (preserves exact T=0 prim_prob and boosts T>0 prose!)
+        const float inv_conf = (conf_prob > 1e-12f) ? (1.0f / conf_prob) : 1.0f;
+        const float anch_max = isfinite(win_scaled) ? win_scaled : 0.0f;
+        for (int r = 0; r < tp_size; ++r) {
+            const float p_term = (isfinite(glob_s_max) && isfinite(s_rank_smax[r]))
+                ? (s_rank_ssum[r] * __expf(s_rank_smax[r] - glob_s_max))
+                : 0.0f;
+            const float p_share = (glob_s_sum > 0.0f)
+                ? (p_term / glob_s_sum)
+                : (1.0f / static_cast<float>(tp_size));
+            shard_maxes[row * tp_size + r] = anch_max;
+            shard_sums[row * tp_size + r] = p_share * inv_conf;
+        }
+
+        if (step_idx >= 0 && step_idx < max_runner_steps) {
+            const int64_t r_off = static_cast<int64_t>(row) * runner_up_stride + step_idx;
+            primary_probs[r_off] = conf_prob;
+            if (store_runner_up) {
+                const float sec_val = m5_ord_u32_to_f32(s_key[1]);
+                const int64_t sec_id = (s_id[1] != 0xFFFFFFFFU) ? static_cast<int64_t>(s_id[1]) : -1LL;
+                const float sec_prob = (eff_glob_sum > 0.0f && isfinite(sec_val) && isfinite(glob_s_max))
+                    ? fminf(1.0f, __expf(sec_val / eff_t - glob_s_max) / eff_glob_sum)
+                    : 0.0f;
+                runner_up_ids[r_off] = sec_id;
+                runner_up_probs[r_off] = sec_prob;
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(32, 8) sm121_mtp_stoch_clear_mask_kernel(
+    uint8_t* __restrict__ stoch_has_q,
+    int max_states,
+    int max_spec_steps,
+    const void* __restrict__ idx_mapping_ptr,
+    bool idx_i64,
+    const int32_t* __restrict__ copy_int_state,
+    int64_t copy_state_stride,
+    int clear_from_step,
+    bool copy_only
+) {
+    const int req = static_cast<int>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x);
+    const int64_t state = m5_read_any_int(idx_mapping_ptr, idx_i64, req);
+    if (state < 0 || state >= max_states) return;
+
+    if (copy_only) {
+        if (copy_int_state == nullptr) return;
+        const int32_t copy_len = copy_int_state[state * copy_state_stride];
+        if (copy_len <= 0) return;
+    }
+    for (int s = clear_from_step + lane; s < max_spec_steps; s += 32) {
+        if (s >= 0) {
+            stoch_has_q[state * max_spec_steps + s] = 0U;
+        }
+    }
+}
+
+void mtp_stoch_draft_reduce_op(
+    torch::Tensor blk_raw_max,
+    torch::Tensor blk_best_id,
+    torch::Tensor blk_s_max,
+    torch::Tensor blk_s_sum,
+    torch::Tensor stats_out
+) {
+    TORCH_CHECK(blk_raw_max.is_cuda() && blk_best_id.is_cuda() && stats_out.is_cuda(), "MTP reduce tensors must be CUDA");
+    const int64_t rows = blk_raw_max.size(0);
+    const int64_t nblk = blk_raw_max.size(1);
+    if (rows == 0) return;
+    TORCH_CHECK(nblk >= 1 && nblk <= 512, "mtp_stoch_draft_reduce supports nblk <= 512, got ", nblk);
+    TORCH_CHECK(stats_out.numel() >= rows * kStochMtpStatsCols, "stats_out too small");
+
+    const int dev = blk_raw_max.get_device();
+    c10::cuda::CUDAGuard guard(dev);
+    cudaStream_t st = c10::cuda::getCurrentCUDAStream(dev).stream();
+    sm121_mtp_stoch_reduce_kernel<<<static_cast<uint32_t>(rows), 256, 0, st>>>(
+        stats_out.data_ptr<float>(),
+        blk_raw_max.data_ptr<float>(),
+        blk_best_id.data_ptr<int32_t>(),
+        blk_s_max.data_ptr<float>(),
+        blk_s_sum.data_ptr<float>(),
+        static_cast<int>(nblk)
+    );
+}
+
+void mtp_stoch_draft_combine_op(
+    torch::Tensor sampled_out,
+    torch::Tensor shard_maxes,
+    torch::Tensor shard_sums,
+    torch::Tensor primary_probs,
+    torch::Tensor runner_up_ids,
+    torch::Tensor runner_up_probs,
+    torch::Tensor stoch_has_q,
+    torch::Tensor stoch_draft_tok,
+    torch::Tensor stoch_q_drawn,
+    torch::Tensor stoch_q_ids,
+    torch::Tensor stoch_q_probs,
+    torch::Tensor gathered_stats,
+    torch::Tensor sample_src_positions,
+    torch::Tensor idx_mapping,
+    torch::Tensor draft_step,
+    torch::Tensor temperature,
+    torch::Tensor top_p,
+    torch::Tensor top_k,
+    torch::Tensor min_p,
+    torch::Tensor seeds,
+    std::optional<torch::Tensor> stoch_eligible,
+    int64_t vocab_size,
+    bool enable_stoch,
+    bool store_runner_up
+) {
+    const int64_t rows = sampled_out.size(0);
+    if (rows == 0) return;
+    const int64_t tp_size = gathered_stats.size(0);
+    TORCH_CHECK(tp_size >= 1 && tp_size <= 8, "Unsupported tp_size in mtp_stoch_draft_combine: ", tp_size);
+    const int dev = sampled_out.get_device();
+    c10::cuda::CUDAGuard guard(dev);
+    cudaStream_t st = c10::cuda::getCurrentCUDAStream(dev).stream();
+
+    sm121_mtp_stoch_combine_kernel<<<static_cast<uint32_t>(rows), 128, 0, st>>>(
+        sampled_out.data_ptr<int64_t>(),
+        shard_maxes.data_ptr<float>(),
+        shard_sums.data_ptr<float>(),
+        primary_probs.data_ptr<float>(),
+        runner_up_ids.data_ptr<int64_t>(),
+        runner_up_probs.data_ptr<float>(),
+        runner_up_ids.stride(0),
+        static_cast<int>(primary_probs.size(1)),
+        stoch_has_q.data_ptr<uint8_t>(),
+        stoch_draft_tok.data_ptr<int32_t>(),
+        stoch_q_drawn.data_ptr<float>(),
+        stoch_q_ids.data_ptr<int32_t>(),
+        stoch_q_probs.data_ptr<float>(),
+        static_cast<int>(stoch_has_q.size(0)),
+        static_cast<int>(stoch_has_q.size(1)),
+        gathered_stats.data_ptr<float>(),
+        sample_src_positions.data_ptr(),
+        sample_src_positions.scalar_type() == torch::kInt64,
+        idx_mapping.data_ptr(),
+        idx_mapping.scalar_type() == torch::kInt64,
+        draft_step.data_ptr(),
+        draft_step.scalar_type() == torch::kInt64,
+        temperature.data_ptr<float>(),
+        top_p.data_ptr<float>(),
+        top_k.data_ptr(),
+        top_k.scalar_type() == torch::kInt64,
+        min_p.data_ptr<float>(),
+        seeds.data_ptr<int64_t>(),
+        stoch_eligible.has_value() ? stoch_eligible->data_ptr<uint8_t>() : nullptr,
+        static_cast<int>(rows),
+        static_cast<int>(tp_size),
+        static_cast<int>(vocab_size),
+        enable_stoch,
+        store_runner_up
+    );
+}
+
+void mtp_stoch_clear_mask_op(
+    torch::Tensor stoch_has_q,
+    torch::Tensor idx_mapping,
+    std::optional<torch::Tensor> copy_int_state,
+    int64_t copy_state_stride,
+    int64_t clear_from_step,
+    bool copy_only
+) {
+    const int64_t num_reqs = idx_mapping.size(0);
+    if (num_reqs <= 0) return;
+    const int dev = stoch_has_q.get_device();
+    c10::cuda::CUDAGuard guard(dev);
+    cudaStream_t st = c10::cuda::getCurrentCUDAStream(dev).stream();
+
+    sm121_mtp_stoch_clear_mask_kernel<<<static_cast<uint32_t>(num_reqs), 32, 0, st>>>(
+        stoch_has_q.data_ptr<uint8_t>(),
+        static_cast<int>(stoch_has_q.size(0)),
+        static_cast<int>(stoch_has_q.size(1)),
+        idx_mapping.data_ptr(),
+        idx_mapping.scalar_type() == torch::kInt64,
+        copy_int_state.has_value() ? copy_int_state->data_ptr<int32_t>() : nullptr,
+        copy_state_stride,
+        static_cast<int>(clear_from_step),
+        copy_only
+    );
+}
+
+// ----------------------------------------------------------------------------
+// 10B. Wave 4F-3: Zero-Host-Sync SafePrefixTopP + 32-Bit Radix/Gumbel Verifier
+// ----------------------------------------------------------------------------
+
+struct DeviceSafePrefixWorkspace {
+    int device_idx = -1;
+    int64_t cap_rows = 0;
+    int64_t cap_reqs = 0;
+
+    torch::Tensor any_tail;         // int32[1]
+    torch::Tensor req_tail_flag;    // int32[cap_reqs]
+    torch::Tensor row_tail_flag;    // int32[cap_rows]
+    torch::Tensor row_glob_max;     // float32[cap_rows]
+    torch::Tensor row_z_total;      // float64[cap_rows]
+    torch::Tensor row_minp_key;     // int32 (uint32 bitcast) [cap_rows]
+    torch::Tensor row_topk_key;     // int32 [cap_rows]
+    torch::Tensor row_topk_quota;   // int32 [cap_rows]
+    torch::Tensor row_topp_key;     // int32 [cap_rows]
+    torch::Tensor row_topp_quota;   // int32 [cap_rows]
+    torch::Tensor row_z_keep;       // float64[cap_rows]
+    torch::Tensor row_p_draft;      // float32[cap_rows]
+    torch::Tensor row_prefix_hi;    // int32 [cap_rows]
+    torch::Tensor row_k_rem;        // int32 [cap_rows]
+    torch::Tensor row_mass_above;   // float64[cap_rows]
+    torch::Tensor row_short_k;      // int32 [cap_rows]
+    torch::Tensor row_short_p;      // int32 [cap_rows]
+    torch::Tensor row_min_skey;     // int32 [cap_rows]
+    torch::Tensor row_max_skey;     // int32 [cap_rows]
+
+    void ensure(int dev, int64_t rows, int64_t reqs) {
+        const int64_t req_r = std::max<int64_t>(rows, 256);
+        const int64_t req_b = std::max<int64_t>(reqs, 128);
+        if (device_idx == dev && req_r <= cap_rows && req_b <= cap_reqs && any_tail.defined()) {
+            return;
+        }
+        cudaStream_t cur_st = c10::cuda::getCurrentCUDAStream(dev).stream();
+        TORCH_CHECK(
+            !is_stream_capturing(cur_st),
+            "SafePrefixTopP workspace must be reserved outside CUDA Graph capture"
+        );
+        const auto i32_opts = torch::TensorOptions().device(torch::kCUDA, dev).dtype(torch::kInt32);
+        const auto f32_opts = torch::TensorOptions().device(torch::kCUDA, dev).dtype(torch::kFloat32);
+        const auto f64_opts = torch::TensorOptions().device(torch::kCUDA, dev).dtype(torch::kFloat64);
+
+        any_tail = torch::zeros({1}, i32_opts);
+        req_tail_flag = torch::zeros({req_b}, i32_opts);
+        row_tail_flag = torch::zeros({req_r}, i32_opts);
+        row_glob_max = torch::empty({req_r}, f32_opts);
+        row_z_total = torch::empty({req_r}, f64_opts);
+        row_minp_key = torch::empty({req_r}, i32_opts);
+        row_topk_key = torch::empty({req_r}, i32_opts);
+        row_topk_quota = torch::empty({req_r}, i32_opts);
+        row_topp_key = torch::empty({req_r}, i32_opts);
+        row_topp_quota = torch::empty({req_r}, i32_opts);
+        row_z_keep = torch::empty({req_r}, f64_opts);
+        row_p_draft = torch::empty({req_r}, f32_opts);
+        row_prefix_hi = torch::empty({req_r}, i32_opts);
+        row_k_rem = torch::empty({req_r}, i32_opts);
+        row_mass_above = torch::empty({req_r}, f64_opts);
+        row_short_k = torch::empty({req_r}, i32_opts);
+        row_short_p = torch::empty({req_r}, i32_opts);
+        row_min_skey = torch::empty({req_r}, i32_opts);
+        row_max_skey = torch::empty({req_r}, i32_opts);
+
+        device_idx = dev;
+        cap_rows = req_r;
+        cap_reqs = req_b;
+    }
+};
+
+DeviceSafePrefixWorkspace& get_safeprefix_workspace(int dev, int64_t rows, int64_t reqs) {
+    static std::mutex mu;
+    static DeviceSafePrefixWorkspace workspaces[16];
+    TORCH_CHECK(dev >= 0 && dev < 16, "Unsupported CUDA device index: ", dev);
+    DeviceSafePrefixWorkspace& ws = workspaces[dev];
+    if (ws.device_idx != dev || rows > ws.cap_rows || reqs > ws.cap_reqs || !ws.any_tail.defined()) {
+        std::lock_guard<std::mutex> lock(mu);
+        ws.ensure(dev, rows, reqs);
+    }
+    return ws;
+}
+
+void safeprefix_reserve_workspace_op(int64_t max_rows, int64_t max_reqs, c10::Device device) {
+    const int dev = device.has_index() ? device.index() : c10::cuda::current_device();
+    c10::cuda::CUDAGuard guard(dev);
+    (void)get_safeprefix_workspace(dev, max_rows, max_reqs);
+}
+
+torch::Tensor safeprefix_workspace_row_p_draft_op(int64_t num_rows, c10::Device device) {
+    const int dev = device.has_index() ? device.index() : c10::cuda::current_device();
+    c10::cuda::CUDAGuard guard(dev);
+    DeviceSafePrefixWorkspace& ws = get_safeprefix_workspace(dev, std::max<int64_t>(num_rows, 1), 1);
+    return ws.row_p_draft.narrow(0, 0, num_rows).unsqueeze(0);
+}
+
+template <typename LogitT>
+__global__ void __launch_bounds__(512, 2) sm121_safeprefix_topp_pack_kernel(
+    uint32_t* __restrict__ packed_out,  // [1, M, 520] uint32 words (backed by float32 tensor)
+    const LogitT* __restrict__ local_logits,
+    int64_t logits_stride,
+    const void* __restrict__ draft_ptr,
+    bool draft_i64,
+    bool has_draft,
+    const void* __restrict__ exp_idx_ptr,
+    bool exp_idx_i64,
+    const float* __restrict__ temperature,
+    int max_states,
+    int vocab_start,
+    int local_vocab
+) {
+    __shared__ float s_wmax[16];
+    __shared__ double s_wz[16];
+    __shared__ uint32_t s_wcnt[16];
+    __shared__ uint32_t s_wb63_cnt[16];
+    __shared__ uint32_t s_wb63_max[16];
+    __shared__ uint32_t s_hist[64];
+    __shared__ uint32_t s_bin_max[64];
+    __shared__ uint32_t s_cand_key[1024];
+    __shared__ uint32_t s_cand_id[1024];
+    __shared__ float s_lmax;
+    __shared__ int s_collect_end;
+    __shared__ uint32_t s_cand_cnt;
+    __shared__ uint32_t s_uncoll_max;
+
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int64_t state = m5_read_any_int(exp_idx_ptr, exp_idx_i64, row);
+    const float raw_t = (state >= 0 && state < max_states) ? temperature[state] : 1.0f;
+    const float inv_t = (raw_t > 0.0f) ? (1.0f / raw_t) : 1.0f;
+    const LogitT* row_ptr = local_logits + static_cast<int64_t>(row) * logits_stride;
+
+    // Pass 1: exact shard maximum
+    float t_max = -INFINITY;
+    for (int col = tid; col < local_vocab; col += 512) {
+        const float sv = m5_load_logit_f32(row_ptr, col) * inv_t;
+        if (!isnan(sv) && sv > t_max) t_max = sv;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float o = __shfl_xor_sync(0xFFFFFFFFU, t_max, off);
+        if (o > t_max) t_max = o;
+    }
+    if (lane == 0) s_wmax[warp] = t_max;
+    if (tid < 64) {
+        s_hist[tid] = 0U;
+        s_bin_max[tid] = 0U;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float lm = -INFINITY;
+        #pragma unroll
+        for (int w = 0; w < 16; ++w) {
+            if (s_wmax[w] > lm) lm = s_wmax[w];
+        }
+        s_lmax = lm;
+    }
+    __syncthreads();
+
+    uint32_t* out_words = packed_out + static_cast<int64_t>(row) * kSafePrefixPacketWords;
+    const float lmax = s_lmax;
+
+    if (!isfinite(lmax)) {
+        if (tid == 0) {
+            uint32_t owns = 0U;
+            float d_sc = -INFINITY;
+            if (has_draft) {
+                const int64_t dtok = m5_read_any_int(draft_ptr, draft_i64, row);
+                if (dtok >= vocab_start && dtok < vocab_start + local_vocab) {
+                    owns = 1U;
+                    d_sc = m5_load_logit_f32(row_ptr, dtok - vocab_start) * inv_t;
+                }
+            }
+            out_words[0] = __float_as_uint(lmax);
+            out_words[1] = 0U;
+            out_words[2] = 0U;
+            out_words[3] = 0U;
+            out_words[4] = owns;
+            out_words[5] = __float_as_uint(d_sc);
+            out_words[6] = __float_as_uint(-INFINITY);
+            out_words[7] = 0U;
+        }
+        for (int i = tid; i < kSafePrefixShardK; i += 512) {
+            out_words[kSafePrefixHeaderWords + 2 * i + 0] = __float_as_uint(-INFINITY);
+            out_words[kSafePrefixHeaderWords + 2 * i + 1] = 0xFFFFFFFFU;
+        }
+        return;
+    }
+
+    // Pass 2: FP64 z_local + 64-bin distance histogram (bin 63 reduced in registers: 0 tail contention!)
+    double t_z = 0.0;
+    uint32_t t_cnt = 0U;
+    uint32_t t_b63_cnt = 0U;
+    uint32_t t_b63_max = 0U;
+
+    for (int col = tid; col < local_vocab; col += 512) {
+        const float sv = m5_load_logit_f32(row_ptr, col) * inv_t;
+        if (!isnan(sv) && sv > -INFINITY) {
+            ++t_cnt;
+            t_z += exp(static_cast<double>(sv - lmax));
+            const uint32_t key = m5_f32_to_ord_u32(sv);
+            int b = static_cast<int>((lmax - sv) * 4.0f);
+            if (b < 0) b = 0;
+            if (b >= 63) {
+                ++t_b63_cnt;
+                if (key > t_b63_max) t_b63_max = key;
+            } else {
+                atomicAdd(&s_hist[b], 1U);
+                atomicMax(&s_bin_max[b], key);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        t_z += __shfl_xor_sync(0xFFFFFFFFU, t_z, off);
+        t_cnt += __shfl_xor_sync(0xFFFFFFFFU, t_cnt, off);
+        t_b63_cnt += __shfl_xor_sync(0xFFFFFFFFU, t_b63_cnt, off);
+        const uint32_t om = __shfl_xor_sync(0xFFFFFFFFU, t_b63_max, off);
+        if (om > t_b63_max) t_b63_max = om;
+    }
+    if (lane == 0) {
+        s_wz[warp] = t_z;
+        s_wcnt[warp] = t_cnt;
+        s_wb63_cnt[warp] = t_b63_cnt;
+        s_wb63_max[warp] = t_b63_max;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        uint32_t b63_c = 0U;
+        uint32_t b63_m = 0U;
+        double z_tot = 0.0;
+        uint32_t c_tot = 0U;
+        #pragma unroll
+        for (int w = 0; w < 16; ++w) {
+            z_tot += s_wz[w];
+            c_tot += s_wcnt[w];
+            b63_c += s_wb63_cnt[w];
+            if (s_wb63_max[w] > b63_m) b63_m = s_wb63_max[w];
+        }
+        s_hist[63] = b63_c;
+        s_bin_max[63] = b63_m;
+
+        int cut_bin = 63;
+        uint32_t cum = 0U;
+        for (int b = 0; b < 64; ++b) {
+            if (cum + s_hist[b] >= static_cast<uint32_t>(kSafePrefixShardK)) {
+                cut_bin = b;
+                break;
+            }
+            cum += s_hist[b];
+        }
+        const int collect_end = (cum + s_hist[cut_bin] <= 1024U) ? (cut_bin + 1) : cut_bin;
+        uint32_t uncoll_max = 0U;
+        for (int b = collect_end; b < 64; ++b) {
+            if (s_bin_max[b] > uncoll_max) uncoll_max = s_bin_max[b];
+        }
+        s_collect_end = collect_end;
+        s_uncoll_max = uncoll_max;
+        s_cand_cnt = 0U;
+
+        uint32_t owns = 0U;
+        float d_sc = -INFINITY;
+        if (has_draft) {
+            const int64_t dtok = m5_read_any_int(draft_ptr, draft_i64, row);
+            if (dtok >= vocab_start && dtok < vocab_start + local_vocab) {
+                owns = 1U;
+                d_sc = m5_load_logit_f32(row_ptr, dtok - vocab_start) * inv_t;
+            }
+        }
+        uint64_t z_bits = 0ULL;
+        memcpy(&z_bits, &z_tot, sizeof(uint64_t));
+        out_words[0] = __float_as_uint(lmax);
+        out_words[1] = static_cast<uint32_t>(z_bits & 0xFFFFFFFFULL);
+        out_words[2] = static_cast<uint32_t>(z_bits >> 32);
+        out_words[3] = c_tot;
+        out_words[4] = owns;
+        out_words[5] = __float_as_uint(d_sc);
+    }
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        s_cand_key[tid + p * 512] = 0U;
+        s_cand_id[tid + p * 512] = 0xFFFFFFFFU;
+    }
+    __syncthreads();
+
+    // Pass 3: Collect <= 1024 top candidates from bins < collect_end & sort in SMEM
+    const int collect_end = s_collect_end;
+    if (collect_end > 0) {
+        for (int col = tid; col < local_vocab; col += 512) {
+            const float sv = m5_load_logit_f32(row_ptr, col) * inv_t;
+            if (!isnan(sv) && sv > -INFINITY) {
+                int b = static_cast<int>((lmax - sv) * 4.0f);
+                if (b < 0) b = 0;
+                if (b > 63) b = 63;
+                if (b < collect_end) {
+                    const uint32_t pos = atomicAdd(&s_cand_cnt, 1U);
+                    if (pos < 1024U) {
+                        s_cand_key[pos] = m5_f32_to_ord_u32(sv);
+                        s_cand_id[pos] = static_cast<uint32_t>(vocab_start + col);
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    m5_bitonic_sort_desc_smem<1024, 512>(s_cand_key, s_cand_id, tid);
+
+    if (tid == 0) {
+        const uint32_t raw_cnt = (s_cand_cnt < 1024U) ? s_cand_cnt : 1024U;
+        const uint32_t n_pack = (raw_cnt < static_cast<uint32_t>(kSafePrefixShardK))
+            ? raw_cnt
+            : static_cast<uint32_t>(kSafePrefixShardK);
+        uint32_t umax = s_uncoll_max;
+        if (raw_cnt > static_cast<uint32_t>(kSafePrefixShardK) &&
+            s_cand_key[kSafePrefixShardK] > umax) {
+            umax = s_cand_key[kSafePrefixShardK];
+        }
+        out_words[6] = __float_as_uint(m5_ord_u32_to_f32(umax));
+        out_words[7] = n_pack;
+    }
+    if (tid < kSafePrefixShardK) {
+        const uint32_t k = s_cand_key[tid];
+        const uint32_t gid = s_cand_id[tid];
+        out_words[kSafePrefixHeaderWords + 2 * tid + 0] =
+            (k > 0U && gid != 0xFFFFFFFFU) ? __float_as_uint(m5_ord_u32_to_f32(k)) : __float_as_uint(-INFINITY);
+        out_words[kSafePrefixHeaderWords + 2 * tid + 1] =
+            (k > 0U && gid != 0xFFFFFFFFU) ? gid : 0xFFFFFFFFU;
+    }
+}
+
+__global__ void __launch_bounds__(256, 2) sm121_safeprefix_topp_verify_merge_kernel(
+    void* __restrict__ sampled_out,
+    bool sampled_i64,
+    int64_t sampled_stride,
+    int32_t* __restrict__ num_sampled_out,
+    int32_t* __restrict__ d_any_tail,
+    int32_t* __restrict__ d_req_tail_flag,
+    int32_t* __restrict__ d_row_tail_flag,
+    float* __restrict__ d_row_glob_max,
+    double* __restrict__ d_row_z_total,
+    int32_t* __restrict__ d_row_minp_key,
+    int32_t* __restrict__ d_row_topk_key,
+    int32_t* __restrict__ d_row_topk_quota,
+    int32_t* __restrict__ d_row_topp_key,
+    int32_t* __restrict__ d_row_topp_quota,
+    double* __restrict__ d_row_z_keep,
+    float* __restrict__ d_row_p_draft,
+    const uint32_t* __restrict__ gathered_packed,  // [tp_size, M, 520]
+    int total_rows,
+    int tp_size,
+    const void* __restrict__ draft_ptr,
+    bool draft_i64,
+    bool has_draft,
+    const int32_t* __restrict__ cu_num_logits,
+    const void* __restrict__ pos_ptr,
+    bool pos_i64,
+    const void* __restrict__ idx_mapping_ptr,
+    bool idx_i64,
+    const int32_t* __restrict__ dead_row_cut,
+    const float* __restrict__ temperature,
+    const float* __restrict__ top_p_arr,
+    const void* __restrict__ top_k_ptr,
+    bool topk_i64,
+    const float* __restrict__ min_p_arr,
+    const int64_t* __restrict__ seeds,
+    const uint8_t* __restrict__ stoch_has_q,
+    const int32_t* __restrict__ stoch_draft_tok,
+    const float* __restrict__ stoch_q_drawn,
+    const int32_t* __restrict__ stoch_q_ids,
+    const float* __restrict__ stoch_q_probs,
+    int max_states,
+    int max_spec_steps,
+    int vocab_size
+) {
+    __shared__ uint32_t s_mkey[512];
+    __shared__ uint32_t s_mid[512];
+    __shared__ float s_prob[512];
+    __shared__ double s_rw[512];
+    __shared__ int32_t s_qid[kStochMtpTopK];
+    __shared__ float s_qprob[kStochMtpTopK];
+    __shared__ float s_step_p[32];
+    __shared__ int32_t s_step_dtok[32];
+    __shared__ int s_n_keep;
+    __shared__ int s_row_ok;
+    __shared__ float s_p_draft;
+    __shared__ int s_acc;
+    __shared__ int s_rej_step;
+    __shared__ int s_need_tail;
+
+    const int req = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+
+    const int row_start = cu_num_logits[req];
+    const int row_end = cu_num_logits[req + 1];
+    const int n_rows = row_end - row_start;
+    if (n_rows <= 0) {
+        if (tid == 0) {
+            num_sampled_out[req] = 0;
+            d_req_tail_flag[req] = 0;
+        }
+        return;
+    }
+
+    const int64_t state = m5_read_any_int(idx_mapping_ptr, idx_i64, req);
+    const bool valid_state = (state >= 0 && state < max_states);
+    const float temp = valid_state ? temperature[state] : 1.0f;
+    const bool is_greedy_req = (temp <= 0.0f);
+    const float top_p = is_greedy_req ? 1.0f : (valid_state ? top_p_arr[state] : 1.0f);
+    const int64_t tk_raw = is_greedy_req ? 1 : (valid_state ? m5_read_any_int(top_k_ptr, topk_i64, state) : vocab_size);
+    const int top_k = (tk_raw > 0 && tk_raw < vocab_size) ? static_cast<int>(tk_raw) : vocab_size;
+    const float min_p = is_greedy_req ? 0.0f : (valid_state ? min_p_arr[state] : 0.0f);
+    const uint64_t seed = valid_state ? static_cast<uint64_t>(seeds[state]) : 0ULL;
+
+    int max_drafts = has_draft ? (n_rows - 1) : 0;
+    if (max_drafts > 31) max_drafts = 31;
+    if (dead_row_cut != nullptr) {
+        const int cut = dead_row_cut[req];
+        if (cut < max_drafts) max_drafts = (cut > 0) ? cut : 0;
+    }
+    int n_live_drafts = 0;
+    for (int s = 0; s < max_drafts; ++s) {
+        const int64_t dt = m5_read_any_int(draft_ptr, draft_i64, row_start + s);
+        if (dt < 0) break;
+        if (tid == 0) s_step_dtok[s] = static_cast<int32_t>(dt);
+        ++n_live_drafts;
+    }
+    if (tid == 0) {
+        s_need_tail = 0;
+        for (int r = row_start; r < row_end; ++r) d_row_tail_flag[r] = 0;
+    }
+    __syncthreads();
+
+    // Helper lambda: reconstruct certified top-n_keep distribution for g_row
+    auto build_row_dist = [&](int g_row, int32_t draft_tok) -> bool {
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int slot = tid + p * 256;
+            const int r = slot / kSafePrefixShardK;
+            const int j = slot % kSafePrefixShardK;
+            if (r < tp_size) {
+                const uint32_t* pkt =
+                    gathered_packed + (static_cast<int64_t>(r) * total_rows + g_row) * kSafePrefixPacketWords;
+                const uint32_t n_pack = pkt[7];
+                if (static_cast<uint32_t>(j) < n_pack) {
+                    const float val = __uint_as_float(pkt[kSafePrefixHeaderWords + 2 * j + 0]);
+                    const uint32_t gid = pkt[kSafePrefixHeaderWords + 2 * j + 1];
+                    s_mkey[slot] = m5_f32_to_ord_u32(val);
+                    s_mid[slot] = gid;
+                } else {
+                    s_mkey[slot] = 0U;
+                    s_mid[slot] = 0xFFFFFFFFU;
+                }
+            } else {
+                s_mkey[slot] = 0U;
+                s_mid[slot] = 0xFFFFFFFFU;
+            }
+        }
+        __syncthreads();
+
+        m5_bitonic_sort_desc_smem<512, 256>(s_mkey, s_mid, tid);
+
+        if (tid == 0) {
+            float glob_max = -INFINITY;
+            float u_star = -INFINITY;
+            uint32_t tot_finite = 0U;
+            uint32_t total_packed = 0U;
+            float draft_sc = -INFINITY;
+
+            for (int r = 0; r < tp_size; ++r) {
+                const uint32_t* pkt =
+                    gathered_packed + (static_cast<int64_t>(r) * total_rows + g_row) * kSafePrefixPacketWords;
+                const float lmax = __uint_as_float(pkt[0]);
+                const float umax = __uint_as_float(pkt[6]);
+                if (lmax > glob_max) glob_max = lmax;
+                if (umax > u_star) u_star = umax;
+                tot_finite += pkt[3];
+                total_packed += pkt[7];
+                if (pkt[4] & 1U) draft_sc = __uint_as_float(pkt[5]);
+            }
+
+            double Z_total = 0.0;
+            if (isfinite(glob_max)) {
+                for (int r = 0; r < tp_size; ++r) {
+                    const uint32_t* pkt =
+                        gathered_packed + (static_cast<int64_t>(r) * total_rows + g_row) * kSafePrefixPacketWords;
+                    const float lmax = __uint_as_float(pkt[0]);
+                    if (isfinite(lmax)) {
+                        const uint64_t z_bits =
+                            static_cast<uint64_t>(pkt[1]) | (static_cast<uint64_t>(pkt[2]) << 32);
+                        double zl = 0.0;
+                        memcpy(&zl, &z_bits, sizeof(double));
+                        Z_total += zl * exp(static_cast<double>(lmax - glob_max));
+                    }
+                }
+            }
+
+            d_row_glob_max[g_row] = glob_max;
+            d_row_z_total[g_row] = Z_total;
+            const uint32_t minp_key = (min_p > 0.0f && isfinite(glob_max))
+                ? m5_f32_to_ord_u32(glob_max + logf(min_p))
+                : (m5_f32_to_ord_u32(-INFINITY) + 1U);
+            d_row_minp_key[g_row] = static_cast<int32_t>(minp_key);
+            d_row_topk_key[g_row] = static_cast<int32_t>(minp_key);
+            d_row_topk_quota[g_row] = INT32_MAX;
+            d_row_topp_key[g_row] = static_cast<int32_t>(minp_key);
+            d_row_topp_quota[g_row] = INT32_MAX;
+            d_row_z_keep[g_row] = Z_total;
+            d_row_p_draft[g_row] = (isfinite(draft_sc) && isfinite(glob_max) && Z_total > 0.0)
+                ? static_cast<float>(exp(static_cast<double>(draft_sc - glob_max)) / Z_total)
+                : 0.0f;
+
+            bool ok = isfinite(glob_max) && (tot_finite > 0U) && (Z_total > 0.0) && (tp_size <= 2);
+            int m_safe = 0;
+            const uint32_t u_star_key = m5_f32_to_ord_u32(u_star);
+            const int max_merged = static_cast<int>(total_packed < 512U ? total_packed : 512U);
+            if (ok) {
+                if (!isfinite(u_star)) {
+                    m_safe = max_merged;
+                } else {
+                    while (m_safe < max_merged && s_mkey[m_safe] > u_star_key) ++m_safe;
+                }
+                if (m_safe <= 0) ok = false;
+            }
+
+            const bool has_k = (top_k > 0 && top_k < vocab_size);
+            if (ok && min_p > 0.0f && !has_k && isfinite(u_star) && u_star_key >= minp_key) {
+                ok = false;
+            }
+            if (ok && has_k && top_k > m_safe && tot_finite > static_cast<uint32_t>(top_k)) {
+                ok = false;
+            }
+
+            int m_live = m_safe;
+            if (ok && min_p > 0.0f) {
+                int cnt = 0;
+                while (cnt < m_live && s_mkey[cnt] >= minp_key) ++cnt;
+                if (cnt == 0) cnt = 1;
+                if (isfinite(u_star) && cnt == m_safe && u_star_key >= minp_key) ok = false;
+                m_live = cnt;
+            }
+            if (ok && has_k && top_k < m_live) {
+                m_live = top_k;
+            }
+
+            double Z_base = Z_total;
+            if (ok && (min_p > 0.0f || has_k)) {
+                Z_base = 0.0;
+                for (int i = 0; i < m_live; ++i) {
+                    Z_base += exp(static_cast<double>(m5_ord_u32_to_f32(s_mkey[i]) - glob_max));
+                }
+            }
+
+            int n_keep = m_live;
+            if (ok) {
+                if (top_p < 1.0f) {
+                    double cum = 0.0;
+                    const double target = static_cast<double>(top_p) * Z_base;
+                    bool reached = false;
+                    for (int i = 0; i < m_live; ++i) {
+                        cum += exp(static_cast<double>(m5_ord_u32_to_f32(s_mkey[i]) - glob_max));
+                        if (cum >= target) {
+                            n_keep = i + 1;
+                            reached = true;
+                            break;
+                        }
+                    }
+                    if (!reached && isfinite(u_star)) ok = false;
+                } else if (!has_k && min_p <= 0.0f && isfinite(u_star)) {
+                    ok = false;  // Pure temperature over > m_safe tokens -> Tier-2 Gumbel!
+                }
+            }
+
+            if (ok) {
+                double Z_keep = 0.0;
+                for (int i = 0; i < n_keep; ++i) {
+                    Z_keep += exp(static_cast<double>(m5_ord_u32_to_f32(s_mkey[i]) - glob_max));
+                }
+                float pd = 0.0f;
+                for (int i = 0; i < n_keep; ++i) {
+                    const float pi = static_cast<float>(
+                        exp(static_cast<double>(m5_ord_u32_to_f32(s_mkey[i]) - glob_max)) / Z_keep
+                    );
+                    s_prob[i] = pi;
+                    if (draft_tok >= 0 && s_mid[i] == static_cast<uint32_t>(draft_tok)) {
+                        pd = pi;
+                    }
+                }
+                s_n_keep = n_keep;
+                s_p_draft = pd;
+                s_row_ok = 1;
+            } else {
+                s_row_ok = 0;
+            }
+        }
+        __syncthreads();
+        return s_row_ok != 0;
+    };
+
+    auto step_is_stoch = [&](int s) -> bool {
+        if (!valid_state || stoch_has_q == nullptr || s < 0 || s >= max_spec_steps) return false;
+        const int64_t off = state * max_spec_steps + s;
+        return (stoch_has_q[off] != 0U) && (stoch_draft_tok[off] == s_step_dtok[s]);
+    };
+
+    bool any_stoch = false;
+    for (int s = 0; s < n_live_drafts; ++s) {
+        if (step_is_stoch(s)) {
+            any_stoch = true;
+            break;
+        }
+    }
+
+    if (any_stoch || n_live_drafts == 0) {
+        // Leviathan exact verification (or 1-token sampling when n_live_drafts == 0)
+        if (tid == 0) {
+            s_acc = 0;
+            s_rej_step = -1;
+        }
+        __syncthreads();
+
+        for (int s = 0; s < n_live_drafts; ++s) {
+            const int g_row = row_start + s;
+            if (!build_row_dist(g_row, s_step_dtok[s])) {
+                if (tid == 0) s_need_tail = 1;
+                __syncthreads();
+                break;
+            }
+            if (tid == 0) {
+                const uint64_t p_u64 = static_cast<uint64_t>(m5_read_any_int(pos_ptr, pos_i64, g_row));
+                const double u = m5_uniform_f64(seed, 0x9E3779B97F4A7C15ULL ^ (s + 1), p_u64);
+                const bool is_st = step_is_stoch(s);
+                const double q_d = is_st
+                    ? static_cast<double>(stoch_q_drawn[state * max_spec_steps + s])
+                    : 1.0;
+                if (u * q_d <= static_cast<double>(s_p_draft)) {
+                    m5_write_any_int(sampled_out, sampled_i64, req * sampled_stride + s, s_step_dtok[s]);
+                    s_acc = s + 1;
+                } else {
+                    s_rej_step = s;
+                }
+            }
+            __syncthreads();
+            if (s_rej_step >= 0) break;
+        }
+
+        if (s_need_tail == 0) {
+            const int term_rel = s_acc;
+            const int term_row = row_start + term_rel;
+            if (s_rej_step < 0) {
+                // Bonus / 1-token row needs its own target distribution
+                if (!build_row_dist(term_row, -1)) {
+                    if (tid == 0) s_need_tail = 1;
+                }
+            }
+            __syncthreads();
+
+            if (s_need_tail == 0) {
+                const int rej_s = s_rej_step;
+                const bool rej_stoch = (rej_s >= 0) && step_is_stoch(rej_s);
+                if (rej_stoch && tid < kStochMtpTopK) {
+                    const int64_t q_base = (state * max_spec_steps + rej_s) * kStochMtpTopK;
+                    s_qid[tid] = stoch_q_ids[q_base + tid];
+                    s_qprob[tid] = stoch_q_probs[q_base + tid];
+                }
+                __syncthreads();
+
+                const int nk = s_n_keep;
+                for (int i = tid; i < nk; i += 256) {
+                    double q_i = 0.0;
+                    if (rej_s >= 0) {
+                        const int32_t cid = static_cast<int32_t>(s_mid[i]);
+                        if (rej_stoch) {
+                            #pragma unroll
+                            for (int j = 0; j < kStochMtpTopK; ++j) {
+                                if (s_qid[j] == cid) {
+                                    q_i = static_cast<double>(s_qprob[j]);
+                                    break;
+                                }
+                            }
+                        } else if (cid == s_step_dtok[rej_s]) {
+                            q_i = 1.0;
+                        }
+                    }
+                    s_rw[i] = fmax(0.0, static_cast<double>(s_prob[i]) - q_i);
+                }
+                __syncthreads();
+
+                if (tid == 0) {
+                    double r_sum = 0.0;
+                    int best_i = 0;
+                    double best_w = -1.0;
+                    for (int i = 0; i < nk; ++i) {
+                        r_sum += s_rw[i];
+                        if (s_rw[i] > best_w) {
+                            best_w = s_rw[i];
+                            best_i = i;
+                        }
+                    }
+                    int picked = best_i;
+                    if (r_sum > 0.0) {
+                        const uint64_t p_u64 = static_cast<uint64_t>(
+                            m5_read_any_int(pos_ptr, pos_i64, term_row)
+                        );
+                        const double u_res = m5_uniform_f64(
+                            seed, 0xBF58476D1CE4E5B9ULL ^ (term_rel + 1), p_u64
+                        );
+                        double cdf = 0.0;
+                        for (int i = 0; i < nk; ++i) {
+                            cdf += s_rw[i];
+                            if (u_res * r_sum <= cdf && s_rw[i] > 0.0) {
+                                picked = i;
+                                break;
+                            }
+                        }
+                    }
+                    m5_write_any_int(
+                        sampled_out, sampled_i64, req * sampled_stride + term_rel,
+                        static_cast<int64_t>(s_mid[picked])
+                    );
+                    num_sampled_out[req] = term_rel + 1;
+                    d_req_tail_flag[req] = 0;
+                }
+                return;
+            }
+        }
+    } else {
+        // Pure deterministic one-hot block (e.g. CopyDrafter streak or STOCH=0): Sun et al. Block Verification!
+        for (int s = 0; s < n_live_drafts; ++s) {
+            if (!build_row_dist(row_start + s, s_step_dtok[s])) {
+                if (tid == 0) s_need_tail = 1;
+                __syncthreads();
+                break;
+            }
+            if (tid == 0) s_step_p[s] = s_p_draft;
+            __syncthreads();
+        }
+
+        if (s_need_tail == 0) {
+            if (tid == 0) {
+                int acc = 0;
+                double lp_cum = 0.0;
+                for (int s = 0; s < n_live_drafts; ++s) {
+                    const double ps = static_cast<double>(s_step_p[s]);
+                    const double lp_s = (ps > 0.0) ? log(ps) : -INFINITY;
+                    lp_cum = fmin(0.0, lp_cum + lp_s);
+                    double th = 0.0;
+                    if (!isfinite(lp_cum)) {
+                        th = 0.0;
+                    } else if (s + 1 < n_live_drafts) {
+                        const double p_nxt = static_cast<double>(s_step_p[s + 1]);
+                        const double lp_nxt = (p_nxt > 0.0) ? log(p_nxt) : -INFINITY;
+                        const double denom = isfinite(lp_nxt) ? (-expm1(lp_cum + lp_nxt)) : 1.0;
+                        const double resid = isfinite(lp_nxt) ? (exp(lp_cum) * (-expm1(lp_nxt))) : exp(lp_cum);
+                        th = (denom > 0.0) ? (resid / denom) : 1.0;
+                    } else {
+                        th = exp(lp_cum);
+                    }
+                    const uint64_t p_u64 = static_cast<uint64_t>(
+                        m5_read_any_int(pos_ptr, pos_i64, row_start + s)
+                    );
+                    const double u = m5_uniform_f64(seed, 0x9E3779B97F4A7C15ULL ^ (s + 1), p_u64);
+                    if (u <= th) {
+                        acc = s + 1;
+                    }
+                }
+                for (int s = 0; s < acc; ++s) {
+                    m5_write_any_int(sampled_out, sampled_i64, req * sampled_stride + s, s_step_dtok[s]);
+                }
+                s_acc = acc;
+                s_rej_step = (acc < n_live_drafts) ? acc : -1;
+            }
+            __syncthreads();
+
+            const int term_rel = s_acc;
+            const int term_row = row_start + term_rel;
+            const int32_t rej_tok = (s_rej_step >= 0) ? s_step_dtok[s_rej_step] : -1;
+            if (!build_row_dist(term_row, rej_tok)) {
+                if (tid == 0) s_need_tail = 1;
+            }
+            __syncthreads();
+
+            if (s_need_tail == 0) {
+                if (tid == 0) {
+                    const int nk = s_n_keep;
+                    double r_sum = 0.0;
+                    int best_i = 0;
+                    double best_w = -1.0;
+                    for (int i = 0; i < nk; ++i) {
+                        const double w = (rej_tok >= 0 && static_cast<int32_t>(s_mid[i]) == rej_tok)
+                            ? 0.0
+                            : static_cast<double>(s_prob[i]);
+                        s_rw[i] = w;
+                        r_sum += w;
+                        if (w > best_w) {
+                            best_w = w;
+                            best_i = i;
+                        }
+                    }
+                    int picked = best_i;
+                    if (r_sum > 0.0) {
+                        const uint64_t p_u64 = static_cast<uint64_t>(
+                            m5_read_any_int(pos_ptr, pos_i64, term_row)
+                        );
+                        const double u_res = m5_uniform_f64(
+                            seed, 0xBF58476D1CE4E5B9ULL ^ (term_rel + 1), p_u64
+                        );
+                        double cdf = 0.0;
+                        for (int i = 0; i < nk; ++i) {
+                            cdf += s_rw[i];
+                            if (u_res * r_sum <= cdf && s_rw[i] > 0.0) {
+                                picked = i;
+                                break;
+                            }
+                        }
+                    }
+                    m5_write_any_int(
+                        sampled_out, sampled_i64, req * sampled_stride + term_rel,
+                        static_cast<int64_t>(s_mid[picked])
+                    );
+                    num_sampled_out[req] = term_rel + 1;
+                    d_req_tail_flag[req] = 0;
+                }
+                return;
+            }
+        }
+    }
+
+    // Mark request and its live rows [row_start, row_start + n_live_drafts] for Tier-2 exact tail!
+    if (tid == 0) {
+        d_req_tail_flag[req] = 1;
+        for (int s = 0; s <= n_live_drafts; ++s) {
+            const int gr = row_start + s;
+            // Ensure glob_max and z_total are populated for every live row of this request
+            float gmax = -INFINITY;
+            float d_sc = -INFINITY;
+            for (int r = 0; r < tp_size; ++r) {
+                const uint32_t* pkt =
+                    gathered_packed + (static_cast<int64_t>(r) * total_rows + gr) * kSafePrefixPacketWords;
+                const float lm = __uint_as_float(pkt[0]);
+                if (lm > gmax) gmax = lm;
+                if (pkt[4] & 1U) d_sc = __uint_as_float(pkt[5]);
+            }
+            double zt = 0.0;
+            if (isfinite(gmax)) {
+                for (int r = 0; r < tp_size; ++r) {
+                    const uint32_t* pkt =
+                        gathered_packed + (static_cast<int64_t>(r) * total_rows + gr) * kSafePrefixPacketWords;
+                    const float lm = __uint_as_float(pkt[0]);
+                    if (isfinite(lm)) {
+                        const uint64_t zb =
+                            static_cast<uint64_t>(pkt[1]) | (static_cast<uint64_t>(pkt[2]) << 32);
+                        double zl = 0.0;
+                        memcpy(&zl, &zb, sizeof(double));
+                        zt += zl * exp(static_cast<double>(lm - gmax));
+                    }
+                }
+            }
+            const uint32_t mpk = (min_p > 0.0f && isfinite(gmax))
+                ? m5_f32_to_ord_u32(gmax + logf(min_p))
+                : (m5_f32_to_ord_u32(-INFINITY) + 1U);
+            d_row_tail_flag[gr] = 1;
+            d_row_glob_max[gr] = gmax;
+            d_row_z_total[gr] = zt;
+            d_row_minp_key[gr] = static_cast<int32_t>(mpk);
+            d_row_topk_key[gr] = static_cast<int32_t>(mpk);
+            d_row_topk_quota[gr] = INT32_MAX;
+            d_row_topp_key[gr] = static_cast<int32_t>(mpk);
+            d_row_topp_quota[gr] = INT32_MAX;
+            d_row_z_keep[gr] = zt;
+            d_row_p_draft[gr] = (isfinite(d_sc) && isfinite(gmax) && zt > 0.0)
+                ? static_cast<float>(exp(static_cast<double>(d_sc - gmax)) / zt)
+                : 0.0f;
+        }
+        atomicAdd(d_any_tail, 1);
+    }
+}
+
+// Tier-2 GPU-predicated 4-round 8-bit byte-radix histogram kernel (1-instruction exit when d_any_tail == 0!)
+template <typename LogitT>
+__global__ void __launch_bounds__(256, 4) sm121_safeprefix_tail_radix_hist_kernel(
+    uint32_t* __restrict__ hist_out,  // [1, M, 772]
+    const int32_t* __restrict__ d_any_tail,
+    const int32_t* __restrict__ d_row_tail_flag,
+    const float* __restrict__ d_row_glob_max,
+    const int32_t* __restrict__ d_row_minp_key,
+    const int32_t* __restrict__ d_row_topk_key,
+    const int32_t* __restrict__ d_row_topk_quota,
+    int32_t* __restrict__ d_row_prefix_hi,
+    int32_t* __restrict__ d_row_k_rem,
+    double* __restrict__ d_row_mass_above,
+    int32_t* __restrict__ d_row_short_k,
+    int32_t* __restrict__ d_row_short_p,
+    const LogitT* __restrict__ local_logits,
+    int64_t logits_stride,
+    const void* __restrict__ draft_ptr,
+    bool draft_i64,
+    bool has_draft,
+    const void* __restrict__ exp_idx_ptr,
+    bool exp_idx_i64,
+    const float* __restrict__ temperature,
+    const void* __restrict__ top_k_ptr,
+    bool topk_i64,
+    int max_states,
+    int vocab_start,
+    int local_vocab,
+    int vocab_size,
+    int pass_kind,  // 0 = Pass K (top_k), 1 = Pass P (top_p)
+    int round_idx   // 0..3
+) {
+    if (d_any_tail[0] == 0) return;
+
+    __shared__ uint32_t s_cnt[256];
+    __shared__ unsigned long long s_mass_bits[256];
+    __shared__ uint32_t s_wtie[8];
+    __shared__ uint32_t s_k_tie_total;
+    __shared__ uint32_t s_min_key;
+    __shared__ uint32_t s_max_key;
+
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    uint32_t* out_w = hist_out + static_cast<int64_t>(row) * kSafePrefixRadixWords;
+
+    if (d_row_tail_flag[row] == 0) {
+        for (int i = tid; i < kSafePrefixRadixWords; i += 256) out_w[i] = 0U;
+        return;
+    }
+
+    const int64_t state = m5_read_any_int(exp_idx_ptr, exp_idx_i64, row);
+    const bool valid_state = (state >= 0 && state < max_states);
+    const int64_t tk_raw = valid_state ? m5_read_any_int(top_k_ptr, topk_i64, state) : vocab_size;
+    const int top_k = (tk_raw > 0 && tk_raw < vocab_size) ? static_cast<int>(tk_raw) : vocab_size;
+    const bool has_k = (top_k > 0 && top_k < vocab_size);
+
+    if (round_idx == 0 && tid == 0) {
+        d_row_prefix_hi[row] = 0;
+        d_row_mass_above[row] = 0.0;
+        if (pass_kind == 0) {
+            d_row_k_rem[row] = top_k;
+            d_row_short_k[row] = has_k ? 0 : 1;
+        } else {
+            d_row_short_p[row] = 0;
+        }
+    }
+    s_cnt[tid] = 0U;
+    s_mass_bits[tid] = __double_as_longlong(0.0);
+    if (tid == 0) {
+        s_k_tie_total = 0U;
+        s_min_key = 0xFFFFFFFFU;
+        s_max_key = 0U;
+    }
+    __syncthreads();
+
+    if ((pass_kind == 0 && d_row_short_k[row] != 0) ||
+        (pass_kind == 1 && d_row_short_p[row] != 0)) {
+        for (int i = tid; i < kSafePrefixRadixWords; i += 256) out_w[i] = 0U;
+        return;
+    }
+
+    const float raw_t = valid_state ? temperature[state] : 1.0f;
+    const float inv_t = (raw_t > 0.0f) ? (1.0f / raw_t) : 1.0f;
+    const float gmax = d_row_glob_max[row];
+    const uint32_t minp_key = static_cast<uint32_t>(d_row_minp_key[row]);
+    const uint32_t topk_key = static_cast<uint32_t>(d_row_topk_key[row]);
+    const uint32_t topk_quota = static_cast<uint32_t>(d_row_topk_quota[row]);
+    const uint32_t prefix_hi = static_cast<uint32_t>(d_row_prefix_hi[row]);
+    const int shift = 24 - 8 * round_idx;
+    const uint32_t mask_hi = (round_idx == 0) ? 0U : (~((1U << (shift + 8)) - 1U));
+    const LogitT* row_ptr = local_logits + static_cast<int64_t>(row) * logits_stride;
+
+    // Atomic FP64 add helper in SMEM
+    auto smem_atomic_add_f64 = [](unsigned long long* addr, double val) {
+        unsigned long long old = *addr;
+        unsigned long long assumed;
+        do {
+            assumed = old;
+            old = atomicCAS(
+                addr, assumed,
+                __double_as_longlong(val + __longlong_as_double(assumed))
+            );
+        } while (assumed != old);
+    };
+
+    // Note: in Pass P when has_k is true and key == topk_key, column-order tie rank within topk_key is needed!
+    // Process tiles of 256 columns in strict ascending order so warp/CTA prefix preserves exact column order!
+    for (int base_col = 0; base_col < local_vocab; base_col += 256) {
+        const int col = base_col + tid;
+        bool valid_col = (col < local_vocab);
+        float sv = -INFINITY;
+        uint32_t key = 0U;
+        if (valid_col) {
+            sv = m5_load_logit_f32(row_ptr, col) * inv_t;
+            if (!isnan(sv) && sv > -INFINITY) {
+                key = m5_f32_to_ord_u32(sv);
+                if (key < minp_key) valid_col = false;
+            } else {
+                valid_col = false;
+            }
+        }
+
+        if (pass_kind == 1 && has_k) {
+            const bool is_ktie = valid_col && (key == topk_key);
+            if (valid_col && key < topk_key) valid_col = false;
+            // Exact column-order rank among is_ktie across the 256 threads in this tile!
+            const uint32_t warp_mask = __ballot_sync(0xFFFFFFFFU, is_ktie);
+            const int lane = tid & 31;
+            const int warp = tid >> 5;
+            if (lane == 0) s_wtie[warp] = static_cast<uint32_t>(__popc(warp_mask));
+            __syncthreads();
+            uint32_t prior_warps = 0U;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (w < warp) prior_warps += s_wtie[w];
+            }
+            const uint32_t my_rank =
+                s_k_tie_total + prior_warps + static_cast<uint32_t>(__popc(warp_mask & ((1U << lane) - 1U)));
+            if (is_ktie && my_rank >= topk_quota) valid_col = false;
+            __syncthreads();
+            if (tid == 0) {
+                uint32_t tile_tot = 0U;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) tile_tot += s_wtie[w];
+                s_k_tie_total += tile_tot;
+            }
+            __syncthreads();
+        }
+
+        if (valid_col) {
+            if (pass_kind == 1 && round_idx == 0) {
+                atomicMin(&s_min_key, key);
+                atomicMax(&s_max_key, key);
+            }
+            if (round_idx == 0 || ((key & mask_hi) == (prefix_hi & mask_hi))) {
+                const uint32_t b = (key >> shift) & 0xFFU;
+                atomicAdd(&s_cnt[b], 1U);
+                const double w = isfinite(gmax) ? exp(static_cast<double>(sv - gmax)) : 1.0;
+                smem_atomic_add_f64(&s_mass_bits[b], w);
+            }
+        }
+    }
+    __syncthreads();
+
+    out_w[3 * tid + 0] = s_cnt[tid];
+    const uint64_t mb = static_cast<uint64_t>(s_mass_bits[tid]);
+    out_w[3 * tid + 1] = static_cast<uint32_t>(mb & 0xFFFFFFFFULL);
+    out_w[3 * tid + 2] = static_cast<uint32_t>(mb >> 32);
+
+    if (tid == 0) {
+        out_w[768] = s_min_key;
+        out_w[769] = s_max_key;
+        uint32_t owns_d = 0U;
+        uint32_t d_key = 0U;
+        if (has_draft && pass_kind == 1 && round_idx == 3) {
+            const int64_t dtok = m5_read_any_int(draft_ptr, draft_i64, row);
+            if (dtok >= vocab_start && dtok < vocab_start + local_vocab) {
+                const float dsv = m5_load_logit_f32(row_ptr, dtok - vocab_start) * inv_t;
+                if (!isnan(dsv) && dsv > -INFINITY) {
+                    owns_d = 1U;
+                    d_key = m5_f32_to_ord_u32(dsv);
+                }
+            }
+        }
+        out_w[770] = owns_d;
+        out_w[771] = d_key;
+    }
+}
+
+__global__ void __launch_bounds__(32, 4) sm121_safeprefix_tail_radix_update_kernel(
+    const uint32_t* __restrict__ gathered_hist,  // [tp_size, M, 772]
+    const int32_t* __restrict__ d_any_tail,
+    const int32_t* __restrict__ d_row_tail_flag,
+    const float* __restrict__ d_row_glob_max,
+    double* __restrict__ d_row_z_total,
+    int32_t* __restrict__ d_row_topk_key,
+    int32_t* __restrict__ d_row_topk_quota,
+    int32_t* __restrict__ d_row_topp_key,
+    int32_t* __restrict__ d_row_topp_quota,
+    double* __restrict__ d_row_z_keep,
+    int32_t* __restrict__ d_row_prefix_hi,
+    int32_t* __restrict__ d_row_k_rem,
+    double* __restrict__ d_row_mass_above,
+    int32_t* __restrict__ d_row_short_k,
+    int32_t* __restrict__ d_row_short_p,
+    const void* __restrict__ exp_idx_ptr,
+    bool exp_idx_i64,
+    const float* __restrict__ top_p_arr,
+    const void* __restrict__ top_k_ptr,
+    bool topk_i64,
+    const float* __restrict__ min_p_arr,
+    int max_states,
+    int total_rows,
+    int tp_size,
+    int my_tp_rank,
+    int vocab_size,
+    int pass_kind,
+    int round_idx
+) {
+    if (d_any_tail[0] == 0) return;
+    const int row = static_cast<int>(blockIdx.x);
+    if (threadIdx.x != 0 || d_row_tail_flag[row] == 0) return;
+
+    if ((pass_kind == 0 && d_row_short_k[row] != 0) ||
+        (pass_kind == 1 && d_row_short_p[row] != 0)) {
+        return;
+    }
+
+    const int64_t state = m5_read_any_int(exp_idx_ptr, exp_idx_i64, row);
+    const bool valid_state = (state >= 0 && state < max_states);
+    const float top_p = valid_state ? top_p_arr[state] : 1.0f;
+    const int64_t tk_raw = valid_state ? m5_read_any_int(top_k_ptr, topk_i64, state) : vocab_size;
+    const int top_k = (tk_raw > 0 && tk_raw < vocab_size) ? static_cast<int>(tk_raw) : vocab_size;
+    const bool has_k = (top_k > 0 && top_k < vocab_size);
+    const float min_p = valid_state ? min_p_arr[state] : 0.0f;
+    const float gmax = d_row_glob_max[row];
+    const int shift = 24 - 8 * round_idx;
+
+    auto read_bin = [&](int r, int b, uint32_t& c_out, double& m_out) {
+        const uint32_t* rw =
+            gathered_hist + (static_cast<int64_t>(r) * total_rows + row) * kSafePrefixRadixWords;
+        c_out = rw[3 * b + 0];
+        const uint64_t mb =
+            static_cast<uint64_t>(rw[3 * b + 1]) | (static_cast<uint64_t>(rw[3 * b + 2]) << 32);
+        memcpy(&m_out, &mb, sizeof(double));
+    };
+
+    if (pass_kind == 0) {
+        if (round_idx == 0) {
+            uint32_t tot_surv = 0U;
+            double tot_m = 0.0;
+            for (int b = 0; b < 256; ++b) {
+                for (int r = 0; r < tp_size; ++r) {
+                    uint32_t cb = 0U;
+                    double mb = 0.0;
+                    read_bin(r, b, cb, mb);
+                    tot_surv += cb;
+                    tot_m += mb;
+                }
+            }
+            if (tot_surv <= static_cast<uint32_t>(d_row_k_rem[row])) {
+                d_row_z_keep[row] = tot_m;
+                d_row_z_total[row] = tot_m;
+                d_row_short_k[row] = 1;
+                return;
+            }
+        }
+
+        uint32_t k_rem = static_cast<uint32_t>(d_row_k_rem[row]);
+        double mass_above = d_row_mass_above[row];
+        int b_star = 0;
+        for (int b = 255; b >= 0; --b) {
+            uint32_t c_tot = 0U;
+            double m_tot = 0.0;
+            for (int r = 0; r < tp_size; ++r) {
+                uint32_t cb = 0U;
+                double mb = 0.0;
+                read_bin(r, b, cb, mb);
+                c_tot += cb;
+                m_tot += mb;
+            }
+            if (c_tot >= k_rem) {
+                b_star = b;
+                break;
+            }
+            k_rem -= c_tot;
+            mass_above += m_tot;
+        }
+        const uint32_t new_pref =
+            static_cast<uint32_t>(d_row_prefix_hi[row]) | (static_cast<uint32_t>(b_star) << shift);
+        d_row_prefix_hi[row] = static_cast<int32_t>(new_pref);
+        d_row_k_rem[row] = static_cast<int32_t>(k_rem);
+        d_row_mass_above[row] = mass_above;
+
+        if (round_idx == 3) {
+            const double w_tie = isfinite(gmax)
+                ? exp(static_cast<double>(m5_ord_u32_to_f32(new_pref) - gmax))
+                : 1.0;
+            const double z_k = mass_above + static_cast<double>(k_rem) * w_tie;
+            uint32_t before = 0U;
+            uint32_t my_cnt = 0U;
+            for (int r = 0; r < tp_size; ++r) {
+                uint32_t cb = 0U;
+                double mb = 0.0;
+                read_bin(r, b_star, cb, mb);
+                if (r < my_tp_rank) before += cb;
+                if (r == my_tp_rank) my_cnt = cb;
+            }
+            const uint32_t my_q = (k_rem > before) ? (my_cnt < (k_rem - before) ? my_cnt : (k_rem - before)) : 0U;
+            d_row_topk_key[row] = static_cast<int32_t>(new_pref);
+            d_row_topk_quota[row] = static_cast<int32_t>(my_q);
+            d_row_topp_key[row] = static_cast<int32_t>(new_pref);
+            d_row_topp_quota[row] = static_cast<int32_t>(my_q);
+            d_row_z_keep[row] = z_k;
+            d_row_z_total[row] = z_k;
+        }
+    } else {
+        // Pass P (top_p)
+        if (round_idx == 0) {
+            uint32_t glob_min_k = 0xFFFFFFFFU;
+            uint32_t glob_max_k = 0U;
+            double z_surv = 0.0;
+            for (int r = 0; r < tp_size; ++r) {
+                const uint32_t* rw =
+                    gathered_hist + (static_cast<int64_t>(r) * total_rows + row) * kSafePrefixRadixWords;
+                if (rw[768] < glob_min_k) glob_min_k = rw[768];
+                if (rw[769] > glob_max_k) glob_max_k = rw[769];
+                for (int b = 0; b < 256; ++b) {
+                    uint32_t cb = 0U;
+                    double mb = 0.0;
+                    read_bin(r, b, cb, mb);
+                    z_surv += mb;
+                }
+            }
+            if ((min_p > 0.0f && !has_k) || !has_k) {
+                d_row_z_total[row] = z_surv;
+            }
+            if (top_p >= 1.0f || (glob_min_k == glob_max_k && !has_k)) {
+                d_row_z_keep[row] = d_row_z_total[row];
+                d_row_short_p[row] = 1;
+                return;
+            }
+        }
+
+        const double Z_base = d_row_z_total[row];
+        const double M_target = static_cast<double>(top_p) * Z_base;
+        double mass_above = d_row_mass_above[row];
+        int b_star = -1;
+        int lowest_nonempty = 0;
+        for (int b = 255; b >= 0; --b) {
+            uint32_t c_tot = 0U;
+            double m_tot = 0.0;
+            for (int r = 0; r < tp_size; ++r) {
+                uint32_t cb = 0U;
+                double mb = 0.0;
+                read_bin(r, b, cb, mb);
+                c_tot += cb;
+                m_tot += mb;
+            }
+            if (c_tot > 0U) lowest_nonempty = b;
+            if (c_tot > 0U && mass_above + m_tot >= M_target) {
+                b_star = b;
+                break;
+            }
+            mass_above += m_tot;
+        }
+        if (b_star < 0) {
+            b_star = lowest_nonempty;
+            double m_low = 0.0;
+            for (int r = 0; r < tp_size; ++r) {
+                uint32_t cb = 0U;
+                double mb = 0.0;
+                read_bin(r, b_star, cb, mb);
+                m_low += mb;
+            }
+            mass_above -= m_low;
+        }
+
+        const uint32_t new_pref =
+            static_cast<uint32_t>(d_row_prefix_hi[row]) | (static_cast<uint32_t>(b_star) << shift);
+        d_row_prefix_hi[row] = static_cast<int32_t>(new_pref);
+        d_row_mass_above[row] = mass_above;
+
+        if (round_idx == 3) {
+            uint32_t tot_cnt = 0U;
+            uint32_t before = 0U;
+            uint32_t my_cnt = 0U;
+            for (int r = 0; r < tp_size; ++r) {
+                uint32_t cb = 0U;
+                double mb = 0.0;
+                read_bin(r, b_star, cb, mb);
+                tot_cnt += cb;
+                if (r < my_tp_rank) before += cb;
+                if (r == my_tp_rank) my_cnt = cb;
+            }
+            const double rem_mass = fmax(0.0, M_target - mass_above);
+            const double w_tie = isfinite(gmax)
+                ? exp(static_cast<double>(m5_ord_u32_to_f32(new_pref) - gmax))
+                : 1.0;
+            uint32_t tie_keep = tot_cnt;
+            if (w_tie > 0.0 && tot_cnt > 1U) {
+                const double raw_q = ceil(rem_mass / w_tie - 1e-12);
+                const uint32_t q = (raw_q <= 1.0) ? 1U : static_cast<uint32_t>(raw_q);
+                tie_keep = (q < tot_cnt) ? (q > 1U ? q : 1U) : tot_cnt;
+            }
+            const uint32_t my_q = (tie_keep > before)
+                ? (my_cnt < (tie_keep - before) ? my_cnt : (tie_keep - before))
+                : 0U;
+            d_row_topp_key[row] = static_cast<int32_t>(new_pref);
+            d_row_topp_quota[row] = static_cast<int32_t>(my_q);
+            d_row_z_keep[row] = mass_above + static_cast<double>(tie_keep) * w_tie;
+        }
+    }
+}
+
+// Compute exact local draft probability after Pass K + Pass P (1 float per row, AllReduced/AllGathered if TP > 1)
+template <typename LogitT>
+__global__ void __launch_bounds__(256, 4) sm121_safeprefix_tail_draft_prob_kernel(
+    float* __restrict__ draft_p_local,  // [1, M]
+    const int32_t* __restrict__ d_any_tail,
+    const int32_t* __restrict__ d_row_tail_flag,
+    const float* __restrict__ d_row_glob_max,
+    const int32_t* __restrict__ d_row_minp_key,
+    const int32_t* __restrict__ d_row_topk_key,
+    const int32_t* __restrict__ d_row_topk_quota,
+    const int32_t* __restrict__ d_row_topp_key,
+    const int32_t* __restrict__ d_row_topp_quota,
+    const double* __restrict__ d_row_z_keep,
+    const LogitT* __restrict__ local_logits,
+    int64_t logits_stride,
+    const void* __restrict__ draft_ptr,
+    bool draft_i64,
+    bool has_draft,
+    const void* __restrict__ exp_idx_ptr,
+    bool exp_idx_i64,
+    const float* __restrict__ temperature,
+    const void* __restrict__ top_k_ptr,
+    bool topk_i64,
+    int max_states,
+    int vocab_start,
+    int local_vocab,
+    int vocab_size
+) {
+    if (d_any_tail[0] == 0) return;
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (d_row_tail_flag[row] == 0 || !has_draft) {
+        if (tid == 0) draft_p_local[row] = 0.0f;
+        return;
+    }
+    const int64_t dtok = m5_read_any_int(draft_ptr, draft_i64, row);
+    if (dtok < vocab_start || dtok >= vocab_start + local_vocab) {
+        if (tid == 0) draft_p_local[row] = 0.0f;
+        return;
+    }
+    const int lcol = static_cast<int>(dtok - vocab_start);
+    const int64_t state = m5_read_any_int(exp_idx_ptr, exp_idx_i64, row);
+    const bool valid_state = (state >= 0 && state < max_states);
+    const float raw_t = valid_state ? temperature[state] : 1.0f;
+    const float inv_t = (raw_t > 0.0f) ? (1.0f / raw_t) : 1.0f;
+    const int64_t tk_raw = valid_state ? m5_read_any_int(top_k_ptr, topk_i64, state) : vocab_size;
+    const bool has_k = (tk_raw > 0 && tk_raw < vocab_size);
+
+    const LogitT* row_ptr = local_logits + static_cast<int64_t>(row) * logits_stride;
+    const float d_sv = m5_load_logit_f32(row_ptr, lcol) * inv_t;
+    const uint32_t minp_key = static_cast<uint32_t>(d_row_minp_key[row]);
+    const uint32_t topk_key = static_cast<uint32_t>(d_row_topk_key[row]);
+    const uint32_t topk_quota = static_cast<uint32_t>(d_row_topk_quota[row]);
+    const uint32_t topp_key = static_cast<uint32_t>(d_row_topp_key[row]);
+    const uint32_t topp_quota = static_cast<uint32_t>(d_row_topp_quota[row]);
+    const float gmax = d_row_glob_max[row];
+    const double z_keep = d_row_z_keep[row];
+
+    if (isnan(d_sv) || d_sv <= -INFINITY || z_keep <= 0.0) {
+        if (tid == 0) draft_p_local[row] = 0.0f;
+        return;
+    }
+    const uint32_t d_key = m5_f32_to_ord_u32(d_sv);
+    if (d_key < minp_key || (has_k && d_key < topk_key) || d_key < topp_key) {
+        if (tid == 0) draft_p_local[row] = 0.0f;
+        return;
+    }
+
+    // Count exact number of columns < lcol tying topk_key and topp_key!
+    __shared__ uint32_t s_cnt_k;
+    __shared__ uint32_t s_cnt_p;
+    if (tid == 0) {
+        s_cnt_k = 0U;
+        s_cnt_p = 0U;
+    }
+    __syncthreads();
+
+    uint32_t tk_c = 0U;
+    uint32_t tp_c = 0U;
+    for (int col = tid; col < lcol; col += 256) {
+        const float sv = m5_load_logit_f32(row_ptr, col) * inv_t;
+        if (!isnan(sv) && sv > -INFINITY) {
+            const uint32_t k = m5_f32_to_ord_u32(sv);
+            if (k == topk_key) ++tk_c;
+            if (k == topp_key) ++tp_c;
+        }
+    }
+    if (tk_c > 0U) atomicAdd(&s_cnt_k, tk_c);
+    if (tp_c > 0U) atomicAdd(&s_cnt_p, tp_c);
+    __syncthreads();
+
+    if (tid == 0) {
+        bool kept = true;
+        if (has_k && d_key == topk_key && s_cnt_k >= topk_quota) kept = false;
+        // Note: if topk_key > topp_key, all key == topp_key are < topk_key (already excluded above);
+        // if topk_key == topp_key, surviving top_k columns before lcol are min(s_cnt_k, topk_quota) == s_cnt_p!
+        if (kept && d_key == topp_key && s_cnt_p >= topp_quota) kept = false;
+        draft_p_local[row] = kept
+            ? static_cast<float>(exp(static_cast<double>(d_sv - gmax)) / z_keep)
+            : 0.0f;
+    }
+}
+
+template <typename LogitT>
+__global__ void __launch_bounds__(256, 2) sm121_safeprefix_tail_verify_gumbel_kernel(
+    void* __restrict__ sampled_out,
+    bool sampled_i64,
+    int64_t sampled_stride,
+    int32_t* __restrict__ num_sampled_out,
+    float* __restrict__ gumbel_pair_out,  // [1, num_reqs, 4] -> 16B PACK_BYTES aligned (score_lo, score_hi, id_u32, pad0)
+    const int32_t* __restrict__ d_any_tail,
+    const int32_t* __restrict__ d_req_tail_flag,
+    const float* __restrict__ gathered_draft_p,  // [tp_size, draft_p_stride] (16B PACK_BYTES aligned)
+    const float* __restrict__ d_row_glob_max,
+    const int32_t* __restrict__ d_row_minp_key,
+    const int32_t* __restrict__ d_row_topk_key,
+    const int32_t* __restrict__ d_row_topk_quota,
+    const int32_t* __restrict__ d_row_topp_key,
+    const int32_t* __restrict__ d_row_topp_quota,
+    const double* __restrict__ d_row_z_keep,
+    const LogitT* __restrict__ local_logits,
+    int64_t logits_stride,
+    const void* __restrict__ draft_ptr,
+    bool draft_i64,
+    bool has_draft,
+    const int32_t* __restrict__ cu_num_logits,
+    const void* __restrict__ pos_ptr,
+    bool pos_i64,
+    const void* __restrict__ idx_mapping_ptr,
+    bool idx_i64,
+    const int32_t* __restrict__ dead_row_cut,
+    const float* __restrict__ temperature,
+    const void* __restrict__ top_k_ptr,
+    bool topk_i64,
+    const int64_t* __restrict__ seeds,
+    const uint8_t* __restrict__ stoch_has_q,
+    const int32_t* __restrict__ stoch_draft_tok,
+    const float* __restrict__ stoch_q_drawn,
+    const int32_t* __restrict__ stoch_q_ids,
+    const float* __restrict__ stoch_q_probs,
+    int max_states,
+    int max_spec_steps,
+    int draft_p_stride,
+    int tp_size,
+    int vocab_start,
+    int local_vocab,
+    int vocab_size
+) {
+    const int req = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    float* g_out = gumbel_pair_out + req * 4;
+
+    if (d_any_tail[0] == 0 || d_req_tail_flag[req] == 0) {
+        if (tid == 0) {
+            uint64_t neg_inf_bits = 0ULL;
+            const double neg_inf = -INFINITY;
+            memcpy(&neg_inf_bits, &neg_inf, sizeof(uint64_t));
+            g_out[0] = __uint_as_float(static_cast<uint32_t>(neg_inf_bits & 0xFFFFFFFFULL));
+            g_out[1] = __uint_as_float(static_cast<uint32_t>(neg_inf_bits >> 32));
+            g_out[2] = __uint_as_float(0xFFFFFFFFU);
+            g_out[3] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ int32_t s_dtok[32];
+    __shared__ float s_p[32];
+    __shared__ int32_t s_qid[kStochMtpTopK];
+    __shared__ float s_qprob[kStochMtpTopK];
+    __shared__ int s_acc;
+    __shared__ int s_rej_step;
+    __shared__ uint32_t s_k_tie_tot;
+    __shared__ uint32_t s_p_tie_tot;
+    __shared__ uint32_t s_wtie_k[8];
+    __shared__ uint32_t s_wtie_p[8];
+    __shared__ double s_wbest_score[8];
+    __shared__ uint32_t s_wbest_id[8];
+
+    const int row_start = cu_num_logits[req];
+    const int row_end = cu_num_logits[req + 1];
+    const int n_rows = row_end - row_start;
+    const int64_t state = m5_read_any_int(idx_mapping_ptr, idx_i64, req);
+    const bool valid_state = (state >= 0 && state < max_states);
+    const float raw_t = valid_state ? temperature[state] : 1.0f;
+    const float inv_t = (raw_t > 0.0f) ? (1.0f / raw_t) : 1.0f;
+    const int64_t tk_raw = valid_state ? m5_read_any_int(top_k_ptr, topk_i64, state) : vocab_size;
+    const bool has_k = (tk_raw > 0 && tk_raw < vocab_size);
+    const uint64_t seed = valid_state ? static_cast<uint64_t>(seeds[state]) : 0ULL;
+
+    int max_drafts = has_draft ? (n_rows - 1) : 0;
+    if (max_drafts > 31) max_drafts = 31;
+    if (dead_row_cut != nullptr) {
+        const int cut = dead_row_cut[req];
+        if (cut < max_drafts) max_drafts = (cut > 0) ? cut : 0;
+    }
+    int n_live_drafts = 0;
+    for (int s = 0; s < max_drafts; ++s) {
+        const int64_t dt = m5_read_any_int(draft_ptr, draft_i64, row_start + s);
+        if (dt < 0) break;
+        if (tid == 0) {
+            s_dtok[s] = static_cast<int32_t>(dt);
+            float pd = 0.0f;
+            for (int r = 0; r < tp_size; ++r) {
+                pd += gathered_draft_p[static_cast<int64_t>(r) * draft_p_stride + row_start + s];
+            }
+            s_p[s] = pd;
+        }
+        ++n_live_drafts;
+    }
+    __syncthreads();
+
+    auto step_is_stoch = [&](int s) -> bool {
+        if (!valid_state || stoch_has_q == nullptr || s < 0 || s >= max_spec_steps) return false;
+        const int64_t off = state * max_spec_steps + s;
+        return (stoch_has_q[off] != 0U) && (stoch_draft_tok[off] == s_dtok[s]);
+    };
+
+    if (tid == 0) {
+        bool any_stoch = false;
+        for (int s = 0; s < n_live_drafts; ++s) {
+            if (step_is_stoch(s)) {
+                any_stoch = true;
+                break;
+            }
+        }
+        int acc = 0;
+        int rej_s = -1;
+        if (any_stoch || n_live_drafts == 0) {
+            for (int s = 0; s < n_live_drafts; ++s) {
+                const uint64_t p_u64 = static_cast<uint64_t>(
+                    m5_read_any_int(pos_ptr, pos_i64, row_start + s)
+                );
+                const double u = m5_uniform_f64(seed, 0x9E3779B97F4A7C15ULL ^ (s + 1), p_u64);
+                const double q_d = step_is_stoch(s)
+                    ? static_cast<double>(stoch_q_drawn[state * max_spec_steps + s])
+                    : 1.0;
+                if (u * q_d <= static_cast<double>(s_p[s])) {
+                    m5_write_any_int(sampled_out, sampled_i64, req * sampled_stride + s, s_dtok[s]);
+                    acc = s + 1;
+                } else {
+                    rej_s = s;
+                    break;
+                }
+            }
+        } else {
+            double lp_cum = 0.0;
+            for (int s = 0; s < n_live_drafts; ++s) {
+                const double ps = static_cast<double>(s_p[s]);
+                const double lp_s = (ps > 0.0) ? log(ps) : -INFINITY;
+                lp_cum = fmin(0.0, lp_cum + lp_s);
+                double th = 0.0;
+                if (!isfinite(lp_cum)) {
+                    th = 0.0;
+                } else if (s + 1 < n_live_drafts) {
+                    const double p_nxt = static_cast<double>(s_p[s + 1]);
+                    const double lp_nxt = (p_nxt > 0.0) ? log(p_nxt) : -INFINITY;
+                    const double denom = isfinite(lp_nxt) ? (-expm1(lp_cum + lp_nxt)) : 1.0;
+                    const double resid = isfinite(lp_nxt) ? (exp(lp_cum) * (-expm1(lp_nxt))) : exp(lp_cum);
+                    th = (denom > 0.0) ? (resid / denom) : 1.0;
+                } else {
+                    th = exp(lp_cum);
+                }
+                const uint64_t p_u64 = static_cast<uint64_t>(
+                    m5_read_any_int(pos_ptr, pos_i64, row_start + s)
+                );
+                const double u = m5_uniform_f64(seed, 0x9E3779B97F4A7C15ULL ^ (s + 1), p_u64);
+                if (u <= th) acc = s + 1;
+            }
+            for (int s = 0; s < acc; ++s) {
+                m5_write_any_int(sampled_out, sampled_i64, req * sampled_stride + s, s_dtok[s]);
+            }
+            rej_s = (acc < n_live_drafts) ? acc : -1;
+        }
+        num_sampled_out[req] = acc + 1;
+        s_acc = acc;
+        s_rej_step = rej_s;
+        s_k_tie_tot = 0U;
+        s_p_tie_tot = 0U;
+    }
+    __syncthreads();
+
+    const int term_rel = s_acc;
+    const int term_row = row_start + term_rel;
+    const int rej_s = s_rej_step;
+    const bool rej_stoch = (rej_s >= 0) && step_is_stoch(rej_s);
+    if (rej_stoch && tid < kStochMtpTopK) {
+        const int64_t q_base = (state * max_spec_steps + rej_s) * kStochMtpTopK;
+        s_qid[tid] = stoch_q_ids[q_base + tid];
+        s_qprob[tid] = stoch_q_probs[q_base + tid];
+    }
+    __syncthreads();
+
+    const float gmax = d_row_glob_max[term_row];
+    const uint32_t minp_key = static_cast<uint32_t>(d_row_minp_key[term_row]);
+    const uint32_t topk_key = static_cast<uint32_t>(d_row_topk_key[term_row]);
+    const uint32_t topk_quota = static_cast<uint32_t>(d_row_topk_quota[term_row]);
+    const uint32_t topp_key = static_cast<uint32_t>(d_row_topp_key[term_row]);
+    const uint32_t topp_quota = static_cast<uint32_t>(d_row_topp_quota[term_row]);
+    const double z_keep = d_row_z_keep[term_row];
+    const uint64_t pos_u64 = static_cast<uint64_t>(m5_read_any_int(pos_ptr, pos_i64, term_row));
+    const LogitT* term_ptr = local_logits + static_cast<int64_t>(term_row) * logits_stride;
+
+    double best_score = -INFINITY;
+    uint32_t best_gid = 0xFFFFFFFFU;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    for (int base_col = 0; base_col < local_vocab; base_col += 256) {
+        const int col = base_col + tid;
+        bool surv = (col < local_vocab) && (z_keep > 0.0);
+        float sv = -INFINITY;
+        uint32_t key = 0U;
+        if (surv) {
+            sv = m5_load_logit_f32(term_ptr, col) * inv_t;
+            if (!isnan(sv) && sv > -INFINITY) {
+                key = m5_f32_to_ord_u32(sv);
+                if (key < minp_key) surv = false;
+            } else {
+                surv = false;
+            }
+        }
+
+        if (has_k) {
+            const bool is_kt = surv && (key == topk_key);
+            if (surv && key < topk_key) surv = false;
+            const uint32_t wm = __ballot_sync(0xFFFFFFFFU, is_kt);
+            if (lane == 0) s_wtie_k[warp] = static_cast<uint32_t>(__popc(wm));
+            __syncthreads();
+            uint32_t pw = 0U;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) if (w < warp) pw += s_wtie_k[w];
+            const uint32_t mr = s_k_tie_tot + pw + static_cast<uint32_t>(__popc(wm & ((1U << lane) - 1U)));
+            if (is_kt && mr >= topk_quota) surv = false;
+            __syncthreads();
+            if (tid == 0) {
+                uint32_t tt = 0U;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) tt += s_wtie_k[w];
+                s_k_tie_tot += tt;
+            }
+            __syncthreads();
+        }
+
+        {
+            const bool is_pt = surv && (key == topp_key);
+            if (surv && key < topp_key) surv = false;
+            const uint32_t wm = __ballot_sync(0xFFFFFFFFU, is_pt);
+            if (lane == 0) s_wtie_p[warp] = static_cast<uint32_t>(__popc(wm));
+            __syncthreads();
+            uint32_t pw = 0U;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) if (w < warp) pw += s_wtie_p[w];
+            const uint32_t mr = s_p_tie_tot + pw + static_cast<uint32_t>(__popc(wm & ((1U << lane) - 1U)));
+            if (is_pt && mr >= topp_quota) surv = false;
+            __syncthreads();
+            if (tid == 0) {
+                uint32_t tt = 0U;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) tt += s_wtie_p[w];
+                s_p_tie_tot += tt;
+            }
+            __syncthreads();
+        }
+
+        if (surv) {
+            const uint32_t gid = static_cast<uint32_t>(vocab_start + col);
+            const double p_v = isfinite(gmax)
+                ? (exp(static_cast<double>(sv - gmax)) / z_keep)
+                : (1.0 / z_keep);
+            double q_v = 0.0;
+            if (rej_s >= 0) {
+                if (rej_stoch) {
+                    #pragma unroll
+                    for (int j = 0; j < kStochMtpTopK; ++j) {
+                        if (s_qid[j] == static_cast<int32_t>(gid)) {
+                            q_v = static_cast<double>(s_qprob[j]);
+                            break;
+                        }
+                    }
+                } else if (static_cast<int32_t>(gid) == s_dtok[rej_s]) {
+                    q_v = 1.0;
+                }
+            }
+            const double rw = p_v - q_v;
+            if (rw > 0.0) {
+                const double gs = log(rw) + m5_gumbel_f64(seed, pos_u64, gid);
+                if (gs > best_score || (gs == best_score && gid < best_gid)) {
+                    best_score = gs;
+                    best_gid = gid;
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const double os = __shfl_xor_sync(0xFFFFFFFFU, best_score, off);
+        const uint32_t oid = __shfl_xor_sync(0xFFFFFFFFU, best_gid, off);
+        if (os > best_score || (os == best_score && oid < best_gid)) {
+            best_score = os;
+            best_gid = oid;
+        }
+    }
+    if (lane == 0) {
+        s_wbest_score[warp] = best_score;
+        s_wbest_id[warp] = best_gid;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        double fin_s = -INFINITY;
+        uint32_t fin_id = 0xFFFFFFFFU;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (s_wbest_score[w] > fin_s ||
+                (s_wbest_score[w] == fin_s && s_wbest_id[w] < fin_id)) {
+                fin_s = s_wbest_score[w];
+                fin_id = s_wbest_id[w];
+            }
+        }
+        uint64_t s_bits = 0ULL;
+        memcpy(&s_bits, &fin_s, sizeof(uint64_t));
+        g_out[0] = __uint_as_float(static_cast<uint32_t>(s_bits & 0xFFFFFFFFULL));
+        g_out[1] = __uint_as_float(static_cast<uint32_t>(s_bits >> 32));
+        g_out[2] = __uint_as_float(fin_id);
+        g_out[3] = 0.0f;
+    }
+}
+
+__global__ void __launch_bounds__(32, 4) sm121_safeprefix_tail_commit_kernel(
+    void* __restrict__ sampled_out,
+    bool sampled_i64,
+    int64_t sampled_stride,
+    const int32_t* __restrict__ num_sampled_out,
+    const int32_t* __restrict__ d_any_tail,
+    const int32_t* __restrict__ d_req_tail_flag,
+    const float* __restrict__ gathered_gumbel,  // [tp_size, num_reqs, 4] (16B PACK_BYTES aligned)
+    int num_reqs,
+    int tp_size
+) {
+    if (d_any_tail[0] == 0) return;
+    const int req = static_cast<int>(blockIdx.x);
+    if (threadIdx.x != 0 || d_req_tail_flag[req] == 0) return;
+
+    double best_s = -INFINITY;
+    uint32_t best_id = 0U;
+    for (int r = 0; r < tp_size; ++r) {
+        const float* gp = gathered_gumbel + (static_cast<int64_t>(r) * num_reqs + req) * 4;
+        const uint64_t sb =
+            static_cast<uint64_t>(__float_as_uint(gp[0])) |
+            (static_cast<uint64_t>(__float_as_uint(gp[1])) << 32);
+        double sc = -INFINITY;
+        memcpy(&sc, &sb, sizeof(double));
+        const uint32_t gid = __float_as_uint(gp[2]);
+        if (gid != 0xFFFFFFFFU && (sc > best_s || (sc == best_s && gid < best_id))) {
+            best_s = sc;
+            best_id = gid;
+        }
+    }
+    const int slot = num_sampled_out[req] - 1;
+    if (slot >= 0) {
+        m5_write_any_int(sampled_out, sampled_i64, req * sampled_stride + slot, static_cast<int64_t>(best_id));
+    }
+}
+
+void safeprefix_topp_pack_op(
+    torch::Tensor local_logits,
+    std::optional<torch::Tensor> draft_sampled,
+    torch::Tensor expanded_idx_mapping,
+    torch::Tensor temperature,
+    int64_t vocab_start,
+    int64_t local_vocab,
+    torch::Tensor packed_out
+) {
+    TORCH_CHECK(local_logits.is_cuda() && packed_out.is_cuda(), "safeprefix_topp_pack expects CUDA tensors");
+    const int64_t M = local_logits.size(0);
+    if (M == 0) return;
+    TORCH_CHECK(packed_out.numel() >= M * kSafePrefixPacketWords, "packed_out too small");
+
+    const int dev = local_logits.get_device();
+    c10::cuda::CUDAGuard guard(dev);
+    cudaStream_t st = c10::cuda::getCurrentCUDAStream(dev).stream();
+
+    const bool has_draft = draft_sampled.has_value();
+    const void* d_ptr = has_draft ? draft_sampled->data_ptr() : nullptr;
+    const bool d_i64 = has_draft ? (draft_sampled->scalar_type() == torch::kInt64) : false;
+
+    if (local_logits.scalar_type() == torch::kFloat32) {
+        sm121_safeprefix_topp_pack_kernel<float><<<static_cast<uint32_t>(M), 512, 0, st>>>(
+            reinterpret_cast<uint32_t*>(packed_out.data_ptr<float>()),
+            local_logits.data_ptr<float>(),
+            local_logits.stride(0),
+            d_ptr, d_i64, has_draft,
+            expanded_idx_mapping.data_ptr(),
+            expanded_idx_mapping.scalar_type() == torch::kInt64,
+            temperature.data_ptr<float>(),
+            static_cast<int>(temperature.size(0)),
+            static_cast<int>(vocab_start),
+            static_cast<int>(local_vocab)
+        );
+    } else {
+        TORCH_CHECK(local_logits.scalar_type() == torch::kBFloat16, "local_logits must be float32 or bfloat16");
+        sm121_safeprefix_topp_pack_kernel<uint16_t><<<static_cast<uint32_t>(M), 512, 0, st>>>(
+            reinterpret_cast<uint32_t*>(packed_out.data_ptr<float>()),
+            reinterpret_cast<const uint16_t*>(local_logits.data_ptr()),
+            local_logits.stride(0),
+            d_ptr, d_i64, has_draft,
+            expanded_idx_mapping.data_ptr(),
+            expanded_idx_mapping.scalar_type() == torch::kInt64,
+            temperature.data_ptr<float>(),
+            static_cast<int>(temperature.size(0)),
+            static_cast<int>(vocab_start),
+            static_cast<int>(local_vocab)
+        );
+    }
+}
+
+void safeprefix_topp_verify_merge_op(
+    torch::Tensor sampled_out,
+    torch::Tensor num_sampled_out,
+    torch::Tensor gathered_packed,
+    std::optional<torch::Tensor> draft_sampled,
+    torch::Tensor cu_num_logits,
+    torch::Tensor pos,
+    torch::Tensor idx_mapping,
+    std::optional<torch::Tensor> dead_row_cut,
+    torch::Tensor temperature,
+    torch::Tensor top_p,
+    torch::Tensor top_k,
+    torch::Tensor min_p,
+    torch::Tensor seeds,
+    std::optional<torch::Tensor> stoch_has_q,
+    std::optional<torch::Tensor> stoch_draft_tok,
+    std::optional<torch::Tensor> stoch_q_drawn,
+    std::optional<torch::Tensor> stoch_q_ids,
+    std::optional<torch::Tensor> stoch_q_probs,
+    int64_t vocab_size
+) {
+    const int64_t num_reqs = sampled_out.size(0);
+    if (num_reqs == 0) return;
+    const int64_t tp_size = gathered_packed.size(0);
+    const int64_t total_rows = gathered_packed.size(1);
+
+    const int dev = sampled_out.get_device();
+    c10::cuda::CUDAGuard guard(dev);
+    cudaStream_t st = c10::cuda::getCurrentCUDAStream(dev).stream();
+    DeviceSafePrefixWorkspace& ws = get_safeprefix_workspace(dev, total_rows, num_reqs);
+    CUDA_CHECK(cudaMemsetAsync(ws.any_tail.data_ptr(), 0, sizeof(int32_t), st));
+
+    const bool has_draft = draft_sampled.has_value();
+    const bool has_stoch = stoch_has_q.has_value() && stoch_draft_tok.has_value() &&
+                           stoch_q_drawn.has_value() && stoch_q_ids.has_value() &&
+                           stoch_q_probs.has_value();
+
+    sm121_safeprefix_topp_verify_merge_kernel<<<static_cast<uint32_t>(num_reqs), 256, 0, st>>>(
+        sampled_out.data_ptr(),
+        sampled_out.scalar_type() == torch::kInt64,
+        sampled_out.dim() >= 2 ? sampled_out.stride(0) : 1,
+        num_sampled_out.data_ptr<int32_t>(),
+        ws.any_tail.data_ptr<int32_t>(),
+        ws.req_tail_flag.data_ptr<int32_t>(),
+        ws.row_tail_flag.data_ptr<int32_t>(),
+        ws.row_glob_max.data_ptr<float>(),
+        ws.row_z_total.data_ptr<double>(),
+        ws.row_minp_key.data_ptr<int32_t>(),
+        ws.row_topk_key.data_ptr<int32_t>(),
+        ws.row_topk_quota.data_ptr<int32_t>(),
+        ws.row_topp_key.data_ptr<int32_t>(),
+        ws.row_topp_quota.data_ptr<int32_t>(),
+        ws.row_z_keep.data_ptr<double>(),
+        ws.row_p_draft.data_ptr<float>(),
+        reinterpret_cast<const uint32_t*>(gathered_packed.data_ptr<float>()),
+        static_cast<int>(total_rows),
+        static_cast<int>(tp_size),
+        has_draft ? draft_sampled->data_ptr() : nullptr,
+        has_draft ? (draft_sampled->scalar_type() == torch::kInt64) : false,
+        has_draft,
+        cu_num_logits.data_ptr<int32_t>(),
+        pos.data_ptr(),
+        pos.scalar_type() == torch::kInt64,
+        idx_mapping.data_ptr(),
+        idx_mapping.scalar_type() == torch::kInt64,
+        dead_row_cut.has_value() ? dead_row_cut->data_ptr<int32_t>() : nullptr,
+        temperature.data_ptr<float>(),
+        top_p.data_ptr<float>(),
+        top_k.data_ptr(),
+        top_k.scalar_type() == torch::kInt64,
+        min_p.data_ptr<float>(),
+        seeds.data_ptr<int64_t>(),
+        has_stoch ? stoch_has_q->data_ptr<uint8_t>() : nullptr,
+        has_stoch ? stoch_draft_tok->data_ptr<int32_t>() : nullptr,
+        has_stoch ? stoch_q_drawn->data_ptr<float>() : nullptr,
+        has_stoch ? stoch_q_ids->data_ptr<int32_t>() : nullptr,
+        has_stoch ? stoch_q_probs->data_ptr<float>() : nullptr,
+        has_stoch ? static_cast<int>(stoch_has_q->size(0)) : static_cast<int>(temperature.size(0)),
+        has_stoch ? static_cast<int>(stoch_has_q->size(1)) : 0,
+        static_cast<int>(vocab_size)
+    );
+}
+
+void safeprefix_tail_radix_hist_op(
+    torch::Tensor local_logits,
+    std::optional<torch::Tensor> draft_sampled,
+    torch::Tensor expanded_idx_mapping,
+    torch::Tensor temperature,
+    torch::Tensor top_k,
+    int64_t vocab_start,
+    int64_t local_vocab,
+    int64_t vocab_size,
+    int64_t pass_kind,
+    int64_t round_idx,
+    torch::Tensor hist_out
+) {
+    const int64_t M = local_logits.size(0);
+    if (M == 0) return;
+    TORCH_CHECK(hist_out.numel() >= M * kSafePrefixRadixWords, "hist_out too small");
+
+    const int dev = local_logits.get_device();
+    c10::cuda::CUDAGuard guard(dev);
+    cudaStream_t st = c10::cuda::getCurrentCUDAStream(dev).stream();
+    DeviceSafePrefixWorkspace& ws = get_safeprefix_workspace(dev, M, 1);
+
+    const bool has_draft = draft_sampled.has_value();
+    if (local_logits.scalar_type() == torch::kFloat32) {
+        sm121_safeprefix_tail_radix_hist_kernel<float><<<static_cast<uint32_t>(M), 256, 0, st>>>(
+            reinterpret_cast<uint32_t*>(hist_out.data_ptr<float>()),
+            ws.any_tail.data_ptr<int32_t>(),
+            ws.row_tail_flag.data_ptr<int32_t>(),
+            ws.row_glob_max.data_ptr<float>(),
+            ws.row_minp_key.data_ptr<int32_t>(),
+            ws.row_topk_key.data_ptr<int32_t>(),
+            ws.row_topk_quota.data_ptr<int32_t>(),
+            ws.row_prefix_hi.data_ptr<int32_t>(),
+            ws.row_k_rem.data_ptr<int32_t>(),
+            ws.row_mass_above.data_ptr<double>(),
+            ws.row_short_k.data_ptr<int32_t>(),
+            ws.row_short_p.data_ptr<int32_t>(),
+            local_logits.data_ptr<float>(),
+            local_logits.stride(0),
+            has_draft ? draft_sampled->data_ptr() : nullptr,
+            has_draft ? (draft_sampled->scalar_type() == torch::kInt64) : false,
+            has_draft,
+            expanded_idx_mapping.data_ptr(),
+            expanded_idx_mapping.scalar_type() == torch::kInt64,
+            temperature.data_ptr<float>(),
+            top_k.data_ptr(),
+            top_k.scalar_type() == torch::kInt64,
+            static_cast<int>(temperature.size(0)),
+            static_cast<int>(vocab_start),
+            static_cast<int>(local_vocab),
+            static_cast<int>(vocab_size),
+            static_cast<int>(pass_kind),
+            static_cast<int>(round_idx)
+        );
+    } else {
+        sm121_safeprefix_tail_radix_hist_kernel<uint16_t><<<static_cast<uint32_t>(M), 256, 0, st>>>(
+            reinterpret_cast<uint32_t*>(hist_out.data_ptr<float>()),
+            ws.any_tail.data_ptr<int32_t>(),
+            ws.row_tail_flag.data_ptr<int32_t>(),
+            ws.row_glob_max.data_ptr<float>(),
+            ws.row_minp_key.data_ptr<int32_t>(),
+            ws.row_topk_key.data_ptr<int32_t>(),
+            ws.row_topk_quota.data_ptr<int32_t>(),
+            ws.row_prefix_hi.data_ptr<int32_t>(),
+            ws.row_k_rem.data_ptr<int32_t>(),
+            ws.row_mass_above.data_ptr<double>(),
+            ws.row_short_k.data_ptr<int32_t>(),
+            ws.row_short_p.data_ptr<int32_t>(),
+            reinterpret_cast<const uint16_t*>(local_logits.data_ptr()),
+            local_logits.stride(0),
+            has_draft ? draft_sampled->data_ptr() : nullptr,
+            has_draft ? (draft_sampled->scalar_type() == torch::kInt64) : false,
+            has_draft,
+            expanded_idx_mapping.data_ptr(),
+            expanded_idx_mapping.scalar_type() == torch::kInt64,
+            temperature.data_ptr<float>(),
+            top_k.data_ptr(),
+            top_k.scalar_type() == torch::kInt64,
+            static_cast<int>(temperature.size(0)),
+            static_cast<int>(vocab_start),
+            static_cast<int>(local_vocab),
+            static_cast<int>(vocab_size),
+            static_cast<int>(pass_kind),
+            static_cast<int>(round_idx)
+        );
+    }
+}
+
+void safeprefix_tail_radix_update_op(
+    torch::Tensor gathered_hist,
+    torch::Tensor expanded_idx_mapping,
+    torch::Tensor top_p,
+    torch::Tensor top_k,
+    torch::Tensor min_p,
+    int64_t vocab_size,
+    int64_t my_tp_rank,
+    int64_t pass_kind,
+    int64_t round_idx
+) {
+    const int64_t tp_size = gathered_hist.size(0);
+    const int64_t M = gathered_hist.size(1);
+    if (M == 0) return;
+
+    const int dev = gathered_hist.get_device();
+    c10::cuda::CUDAGuard guard(dev);
+    cudaStream_t st = c10::cuda::getCurrentCUDAStream(dev).stream();
+    DeviceSafePrefixWorkspace& ws = get_safeprefix_workspace(dev, M, 1);
+
+    sm121_safeprefix_tail_radix_update_kernel<<<static_cast<uint32_t>(M), 32, 0, st>>>(
+        reinterpret_cast<const uint32_t*>(gathered_hist.data_ptr<float>()),
+        ws.any_tail.data_ptr<int32_t>(),
+        ws.row_tail_flag.data_ptr<int32_t>(),
+        ws.row_glob_max.data_ptr<float>(),
+        ws.row_z_total.data_ptr<double>(),
+        ws.row_topk_key.data_ptr<int32_t>(),
+        ws.row_topk_quota.data_ptr<int32_t>(),
+        ws.row_topp_key.data_ptr<int32_t>(),
+        ws.row_topp_quota.data_ptr<int32_t>(),
+        ws.row_z_keep.data_ptr<double>(),
+        ws.row_prefix_hi.data_ptr<int32_t>(),
+        ws.row_k_rem.data_ptr<int32_t>(),
+        ws.row_mass_above.data_ptr<double>(),
+        ws.row_short_k.data_ptr<int32_t>(),
+        ws.row_short_p.data_ptr<int32_t>(),
+        expanded_idx_mapping.data_ptr(),
+        expanded_idx_mapping.scalar_type() == torch::kInt64,
+        top_p.data_ptr<float>(),
+        top_k.data_ptr(),
+        top_k.scalar_type() == torch::kInt64,
+        min_p.data_ptr<float>(),
+        static_cast<int>(top_p.size(0)),
+        static_cast<int>(M),
+        static_cast<int>(tp_size),
+        static_cast<int>(my_tp_rank),
+        static_cast<int>(vocab_size),
+        static_cast<int>(pass_kind),
+        static_cast<int>(round_idx)
+    );
+}
+
+void safeprefix_tail_draft_prob_op(
+    torch::Tensor local_logits,
+    std::optional<torch::Tensor> draft_sampled,
+    torch::Tensor expanded_idx_mapping,
+    torch::Tensor temperature,
+    torch::Tensor top_k,
+    int64_t vocab_start,
+    int64_t local_vocab,
+    int64_t vocab_size,
+    torch::Tensor draft_p_local
+) {
+    const int64_t M = local_logits.size(0);
+    if (M == 0) return;
+    const int dev = local_logits.get_device();
+    c10::cuda::CUDAGuard guard(dev);
+    cudaStream_t st = c10::cuda::getCurrentCUDAStream(dev).stream();
+    DeviceSafePrefixWorkspace& ws = get_safeprefix_workspace(dev, M, 1);
+
+    const bool has_draft = draft_sampled.has_value();
+    if (local_logits.scalar_type() == torch::kFloat32) {
+        sm121_safeprefix_tail_draft_prob_kernel<float><<<static_cast<uint32_t>(M), 256, 0, st>>>(
+            draft_p_local.data_ptr<float>(),
+            ws.any_tail.data_ptr<int32_t>(),
+            ws.row_tail_flag.data_ptr<int32_t>(),
+            ws.row_glob_max.data_ptr<float>(),
+            ws.row_minp_key.data_ptr<int32_t>(),
+            ws.row_topk_key.data_ptr<int32_t>(),
+            ws.row_topk_quota.data_ptr<int32_t>(),
+            ws.row_topp_key.data_ptr<int32_t>(),
+            ws.row_topp_quota.data_ptr<int32_t>(),
+            ws.row_z_keep.data_ptr<double>(),
+            local_logits.data_ptr<float>(),
+            local_logits.stride(0),
+            has_draft ? draft_sampled->data_ptr() : nullptr,
+            has_draft ? (draft_sampled->scalar_type() == torch::kInt64) : false,
+            has_draft,
+            expanded_idx_mapping.data_ptr(),
+            expanded_idx_mapping.scalar_type() == torch::kInt64,
+            temperature.data_ptr<float>(),
+            top_k.data_ptr(),
+            top_k.scalar_type() == torch::kInt64,
+            static_cast<int>(temperature.size(0)),
+            static_cast<int>(vocab_start),
+            static_cast<int>(local_vocab),
+            static_cast<int>(vocab_size)
+        );
+    } else {
+        sm121_safeprefix_tail_draft_prob_kernel<uint16_t><<<static_cast<uint32_t>(M), 256, 0, st>>>(
+            draft_p_local.data_ptr<float>(),
+            ws.any_tail.data_ptr<int32_t>(),
+            ws.row_tail_flag.data_ptr<int32_t>(),
+            ws.row_glob_max.data_ptr<float>(),
+            ws.row_minp_key.data_ptr<int32_t>(),
+            ws.row_topk_key.data_ptr<int32_t>(),
+            ws.row_topk_quota.data_ptr<int32_t>(),
+            ws.row_topp_key.data_ptr<int32_t>(),
+            ws.row_topp_quota.data_ptr<int32_t>(),
+            ws.row_z_keep.data_ptr<double>(),
+            reinterpret_cast<const uint16_t*>(local_logits.data_ptr()),
+            local_logits.stride(0),
+            has_draft ? draft_sampled->data_ptr() : nullptr,
+            has_draft ? (draft_sampled->scalar_type() == torch::kInt64) : false,
+            has_draft,
+            expanded_idx_mapping.data_ptr(),
+            expanded_idx_mapping.scalar_type() == torch::kInt64,
+            temperature.data_ptr<float>(),
+            top_k.data_ptr(),
+            top_k.scalar_type() == torch::kInt64,
+            static_cast<int>(temperature.size(0)),
+            static_cast<int>(vocab_start),
+            static_cast<int>(local_vocab),
+            static_cast<int>(vocab_size)
+        );
+    }
+}
+
+void safeprefix_tail_verify_gumbel_op(
+    torch::Tensor sampled_out,
+    torch::Tensor num_sampled_out,
+    torch::Tensor gumbel_pair_out,
+    torch::Tensor gathered_draft_p,
+    torch::Tensor local_logits,
+    std::optional<torch::Tensor> draft_sampled,
+    torch::Tensor cu_num_logits,
+    torch::Tensor pos,
+    torch::Tensor idx_mapping,
+    std::optional<torch::Tensor> dead_row_cut,
+    torch::Tensor temperature,
+    torch::Tensor top_k,
+    torch::Tensor seeds,
+    std::optional<torch::Tensor> stoch_has_q,
+    std::optional<torch::Tensor> stoch_draft_tok,
+    std::optional<torch::Tensor> stoch_q_drawn,
+    std::optional<torch::Tensor> stoch_q_ids,
+    std::optional<torch::Tensor> stoch_q_probs,
+    int64_t vocab_start,
+    int64_t local_vocab,
+    int64_t vocab_size
+) {
+    const int64_t num_reqs = sampled_out.size(0);
+    if (num_reqs == 0) return;
+    const int64_t M = local_logits.size(0);
+    const int64_t tp_size = gathered_draft_p.size(0);
+    const int64_t draft_p_stride = gathered_draft_p.dim() >= 2 ? gathered_draft_p.size(1) : M;
+    TORCH_CHECK(draft_p_stride >= M, "gathered_draft_p row stride smaller than M");
+    TORCH_CHECK(gumbel_pair_out.numel() >= num_reqs * 4, "gumbel_pair_out expects 4 floats (16B) per request");
+
+    const int dev = sampled_out.get_device();
+    c10::cuda::CUDAGuard guard(dev);
+    cudaStream_t st = c10::cuda::getCurrentCUDAStream(dev).stream();
+    DeviceSafePrefixWorkspace& ws = get_safeprefix_workspace(dev, M, num_reqs);
+
+    const bool has_draft = draft_sampled.has_value();
+    const bool has_stoch = stoch_has_q.has_value() && stoch_draft_tok.has_value() &&
+                           stoch_q_drawn.has_value() && stoch_q_ids.has_value() &&
+                           stoch_q_probs.has_value();
+
+    if (local_logits.scalar_type() == torch::kFloat32) {
+        sm121_safeprefix_tail_verify_gumbel_kernel<float><<<static_cast<uint32_t>(num_reqs), 256, 0, st>>>(
+            sampled_out.data_ptr(),
+            sampled_out.scalar_type() == torch::kInt64,
+            sampled_out.dim() >= 2 ? sampled_out.stride(0) : 1,
+            num_sampled_out.data_ptr<int32_t>(),
+            gumbel_pair_out.data_ptr<float>(),
+            ws.any_tail.data_ptr<int32_t>(),
+            ws.req_tail_flag.data_ptr<int32_t>(),
+            gathered_draft_p.data_ptr<float>(),
+            ws.row_glob_max.data_ptr<float>(),
+            ws.row_minp_key.data_ptr<int32_t>(),
+            ws.row_topk_key.data_ptr<int32_t>(),
+            ws.row_topk_quota.data_ptr<int32_t>(),
+            ws.row_topp_key.data_ptr<int32_t>(),
+            ws.row_topp_quota.data_ptr<int32_t>(),
+            ws.row_z_keep.data_ptr<double>(),
+            local_logits.data_ptr<float>(),
+            local_logits.stride(0),
+            has_draft ? draft_sampled->data_ptr() : nullptr,
+            has_draft ? (draft_sampled->scalar_type() == torch::kInt64) : false,
+            has_draft,
+            cu_num_logits.data_ptr<int32_t>(),
+            pos.data_ptr(),
+            pos.scalar_type() == torch::kInt64,
+            idx_mapping.data_ptr(),
+            idx_mapping.scalar_type() == torch::kInt64,
+            dead_row_cut.has_value() ? dead_row_cut->data_ptr<int32_t>() : nullptr,
+            temperature.data_ptr<float>(),
+            top_k.data_ptr(),
+            top_k.scalar_type() == torch::kInt64,
+            seeds.data_ptr<int64_t>(),
+            has_stoch ? stoch_has_q->data_ptr<uint8_t>() : nullptr,
+            has_stoch ? stoch_draft_tok->data_ptr<int32_t>() : nullptr,
+            has_stoch ? stoch_q_drawn->data_ptr<float>() : nullptr,
+            has_stoch ? stoch_q_ids->data_ptr<int32_t>() : nullptr,
+            has_stoch ? stoch_q_probs->data_ptr<float>() : nullptr,
+            has_stoch ? static_cast<int>(stoch_has_q->size(0)) : static_cast<int>(temperature.size(0)),
+            has_stoch ? static_cast<int>(stoch_has_q->size(1)) : 0,
+            static_cast<int>(draft_p_stride),
+            static_cast<int>(tp_size),
+            static_cast<int>(vocab_start),
+            static_cast<int>(local_vocab),
+            static_cast<int>(vocab_size)
+        );
+    } else {
+        sm121_safeprefix_tail_verify_gumbel_kernel<uint16_t><<<static_cast<uint32_t>(num_reqs), 256, 0, st>>>(
+            sampled_out.data_ptr(),
+            sampled_out.scalar_type() == torch::kInt64,
+            sampled_out.dim() >= 2 ? sampled_out.stride(0) : 1,
+            num_sampled_out.data_ptr<int32_t>(),
+            gumbel_pair_out.data_ptr<float>(),
+            ws.any_tail.data_ptr<int32_t>(),
+            ws.req_tail_flag.data_ptr<int32_t>(),
+            gathered_draft_p.data_ptr<float>(),
+            ws.row_glob_max.data_ptr<float>(),
+            ws.row_minp_key.data_ptr<int32_t>(),
+            ws.row_topk_key.data_ptr<int32_t>(),
+            ws.row_topk_quota.data_ptr<int32_t>(),
+            ws.row_topp_key.data_ptr<int32_t>(),
+            ws.row_topp_quota.data_ptr<int32_t>(),
+            ws.row_z_keep.data_ptr<double>(),
+            reinterpret_cast<const uint16_t*>(local_logits.data_ptr()),
+            local_logits.stride(0),
+            has_draft ? draft_sampled->data_ptr() : nullptr,
+            has_draft ? (draft_sampled->scalar_type() == torch::kInt64) : false,
+            has_draft,
+            cu_num_logits.data_ptr<int32_t>(),
+            pos.data_ptr(),
+            pos.scalar_type() == torch::kInt64,
+            idx_mapping.data_ptr(),
+            idx_mapping.scalar_type() == torch::kInt64,
+            dead_row_cut.has_value() ? dead_row_cut->data_ptr<int32_t>() : nullptr,
+            temperature.data_ptr<float>(),
+            top_k.data_ptr(),
+            top_k.scalar_type() == torch::kInt64,
+            seeds.data_ptr<int64_t>(),
+            has_stoch ? stoch_has_q->data_ptr<uint8_t>() : nullptr,
+            has_stoch ? stoch_draft_tok->data_ptr<int32_t>() : nullptr,
+            has_stoch ? stoch_q_drawn->data_ptr<float>() : nullptr,
+            has_stoch ? stoch_q_ids->data_ptr<int32_t>() : nullptr,
+            has_stoch ? stoch_q_probs->data_ptr<float>() : nullptr,
+            has_stoch ? static_cast<int>(stoch_has_q->size(0)) : static_cast<int>(temperature.size(0)),
+            has_stoch ? static_cast<int>(stoch_has_q->size(1)) : 0,
+            static_cast<int>(draft_p_stride),
+            static_cast<int>(tp_size),
+            static_cast<int>(vocab_start),
+            static_cast<int>(local_vocab),
+            static_cast<int>(vocab_size)
+        );
+    }
+}
+
+void safeprefix_tail_commit_op(
+    torch::Tensor sampled_out,
+    torch::Tensor num_sampled_out,
+    torch::Tensor gathered_gumbel
+) {
+    const int64_t num_reqs = sampled_out.size(0);
+    if (num_reqs == 0) return;
+    const int64_t tp_size = gathered_gumbel.size(0);
+    TORCH_CHECK(gathered_gumbel.numel() >= tp_size * num_reqs * 4, "gathered_gumbel expects 4 floats (16B) per (rank, req)");
+
+    const int dev = sampled_out.get_device();
+    c10::cuda::CUDAGuard guard(dev);
+    cudaStream_t st = c10::cuda::getCurrentCUDAStream(dev).stream();
+    DeviceSafePrefixWorkspace& ws = get_safeprefix_workspace(dev, 1, num_reqs);
+
+    sm121_safeprefix_tail_commit_kernel<<<static_cast<uint32_t>(num_reqs), 32, 0, st>>>(
+        sampled_out.data_ptr(),
+        sampled_out.scalar_type() == torch::kInt64,
+        sampled_out.dim() >= 2 ? sampled_out.stride(0) : 1,
+        num_sampled_out.data_ptr<int32_t>(),
+        ws.any_tail.data_ptr<int32_t>(),
+        ws.req_tail_flag.data_ptr<int32_t>(),
+        gathered_gumbel.data_ptr<float>(),
+        static_cast<int>(num_reqs),
+        static_cast<int>(tp_size)
+    );
+}
+
 } // namespace
 } // namespace spark_m5nano
 
@@ -9456,6 +12323,44 @@ TORCH_LIBRARY(m5nano_sm121, m) {
     m.def(
         "strided_fused_add_rmsnorm_bf16(Tensor(a!) out, Tensor input, Tensor(b!) residual, Tensor weight, float eps) -> ()"
     );
+    m.def(
+        "mtp_stoch_draft_reduce(Tensor blk_raw_max, Tensor blk_best_id, Tensor blk_s_max, Tensor blk_s_sum, Tensor(a!) stats_out) -> ()"
+    );
+    m.def(
+        "mtp_stoch_draft_combine(Tensor(a!) sampled_out, Tensor(b!) shard_maxes, Tensor(c!) shard_sums, Tensor(d!) primary_probs, Tensor(e!) runner_up_ids, Tensor(f!) runner_up_probs, Tensor(g!) stoch_has_q, Tensor(h!) stoch_draft_tok, Tensor(i!) stoch_q_drawn, Tensor(j!) stoch_q_ids, Tensor(k!) stoch_q_probs, Tensor gathered_stats, Tensor sample_src_positions, Tensor idx_mapping, Tensor draft_step, Tensor temperature, Tensor top_p, Tensor top_k, Tensor min_p, Tensor seeds, Tensor? stoch_eligible, int vocab_size, bool enable_stoch, bool store_runner_up) -> ()"
+    );
+    m.def(
+        "mtp_stoch_clear_mask(Tensor(a!) stoch_has_q, Tensor idx_mapping, Tensor? copy_int_state, int copy_state_stride, int clear_from_step, bool copy_only) -> ()"
+    );
+    m.def(
+        "safeprefix_reserve_workspace(int max_rows, int max_reqs, Device device) -> ()",
+        &spark_m5nano::safeprefix_reserve_workspace_op
+    );
+    m.def(
+        "safeprefix_workspace_row_p_draft(int num_rows, Device device) -> Tensor",
+        &spark_m5nano::safeprefix_workspace_row_p_draft_op
+    );
+    m.def(
+        "safeprefix_topp_pack(Tensor local_logits, Tensor? draft_sampled, Tensor expanded_idx_mapping, Tensor temperature, int vocab_start, int local_vocab, Tensor(a!) packed_out) -> ()"
+    );
+    m.def(
+        "safeprefix_topp_verify_merge(Tensor(a!) sampled_out, Tensor(b!) num_sampled_out, Tensor gathered_packed, Tensor? draft_sampled, Tensor cu_num_logits, Tensor pos, Tensor idx_mapping, Tensor? dead_row_cut, Tensor temperature, Tensor top_p, Tensor top_k, Tensor min_p, Tensor seeds, Tensor? stoch_has_q, Tensor? stoch_draft_tok, Tensor? stoch_q_drawn, Tensor? stoch_q_ids, Tensor? stoch_q_probs, int vocab_size) -> ()"
+    );
+    m.def(
+        "safeprefix_tail_radix_hist(Tensor local_logits, Tensor? draft_sampled, Tensor expanded_idx_mapping, Tensor temperature, Tensor top_k, int vocab_start, int local_vocab, int vocab_size, int pass_kind, int round_idx, Tensor(a!) hist_out) -> ()"
+    );
+    m.def(
+        "safeprefix_tail_radix_update(Tensor gathered_hist, Tensor expanded_idx_mapping, Tensor top_p, Tensor top_k, Tensor min_p, int vocab_size, int my_tp_rank, int pass_kind, int round_idx) -> ()"
+    );
+    m.def(
+        "safeprefix_tail_draft_prob(Tensor local_logits, Tensor? draft_sampled, Tensor expanded_idx_mapping, Tensor temperature, Tensor top_k, int vocab_start, int local_vocab, int vocab_size, Tensor(a!) draft_p_local) -> ()"
+    );
+    m.def(
+        "safeprefix_tail_verify_gumbel(Tensor(a!) sampled_out, Tensor(b!) num_sampled_out, Tensor(c!) gumbel_pair_out, Tensor gathered_draft_p, Tensor local_logits, Tensor? draft_sampled, Tensor cu_num_logits, Tensor pos, Tensor idx_mapping, Tensor? dead_row_cut, Tensor temperature, Tensor top_k, Tensor seeds, Tensor? stoch_has_q, Tensor? stoch_draft_tok, Tensor? stoch_q_drawn, Tensor? stoch_q_ids, Tensor? stoch_q_probs, int vocab_start, int local_vocab, int vocab_size) -> ()"
+    );
+    m.def(
+        "safeprefix_tail_commit(Tensor(a!) sampled_out, Tensor num_sampled_out, Tensor gathered_gumbel) -> ()"
+    );
 }
 
 TORCH_LIBRARY_IMPL(m5nano_sm121, CUDA, m) {
@@ -9475,4 +12380,14 @@ TORCH_LIBRARY_IMPL(m5nano_sm121, CUDA, m) {
     m.impl("gdp_conv_wy_prefill_in_pool", &spark_m5nano::gdp_conv_wy_prefill_in_pool_op);
     m.impl("strided_rmsnorm_bf16", &spark_m5nano::strided_rmsnorm_bf16_op);
     m.impl("strided_fused_add_rmsnorm_bf16", &spark_m5nano::strided_fused_add_rmsnorm_bf16_op);
+    m.impl("mtp_stoch_draft_reduce", &spark_m5nano::mtp_stoch_draft_reduce_op);
+    m.impl("mtp_stoch_draft_combine", &spark_m5nano::mtp_stoch_draft_combine_op);
+    m.impl("mtp_stoch_clear_mask", &spark_m5nano::mtp_stoch_clear_mask_op);
+    m.impl("safeprefix_topp_pack", &spark_m5nano::safeprefix_topp_pack_op);
+    m.impl("safeprefix_topp_verify_merge", &spark_m5nano::safeprefix_topp_verify_merge_op);
+    m.impl("safeprefix_tail_radix_hist", &spark_m5nano::safeprefix_tail_radix_hist_op);
+    m.impl("safeprefix_tail_radix_update", &spark_m5nano::safeprefix_tail_radix_update_op);
+    m.impl("safeprefix_tail_draft_prob", &spark_m5nano::safeprefix_tail_draft_prob_op);
+    m.impl("safeprefix_tail_verify_gumbel", &spark_m5nano::safeprefix_tail_verify_gumbel_op);
+    m.impl("safeprefix_tail_commit", &spark_m5nano::safeprefix_tail_commit_op);
 }

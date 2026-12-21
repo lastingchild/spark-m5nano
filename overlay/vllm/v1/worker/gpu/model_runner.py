@@ -935,8 +935,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             target_layer_names=target_attn_layer_names,
             additional_attn_cg_support=additional_attn_cg_support,
             planned_confidences=self.copy_drafter is not None,
-            tp_invariant_confidence=getattr(
-                self.speculator, "tp_invariant_confidence", False
+            tp_invariant_confidence=(
+                os.environ.get("SPARK_M5_TP_INVARIANT_CONFIDENCE", "0") == "1"
+                and getattr(self.speculator, "tp_invariant_confidence", False)
             ),
             temperatures_np=getattr(
                 getattr(
@@ -966,6 +967,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         if self.speculator is not None:
             self.speculator._av_ref = self.adaptive_verification
+            if self.sampler is not None and hasattr(self.speculator, "bind_sampling_states"):
+                self.speculator.bind_sampling_states(
+                    self.sampler.sampling_states,
+                    max_spec_steps=self.num_speculative_steps,
+                )
+        self._init_safeprefix_topp_buffers()
         if self.copy_drafter is not None and self.adaptive_verification is None:
             # The draft budget decides how many of a copy's drafts a step
             # verifies: a drafter whose checkpoint has no confidence head has
@@ -2485,6 +2492,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.sampler.add_request(
                     req_index, prompt_len, new_req_data.sampling_params
                 )
+                self._stage_req_stoch_mtp_eligibility(
+                    req_index, new_req_data.sampling_params
+                )
                 assert self.prompt_logprobs_worker is not None
                 self.prompt_logprobs_worker.add_request(
                     req_id, req_index, new_req_data.sampling_params
@@ -2501,6 +2511,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.ytree_manager.apply_staged_writes()
             if self.sampler is not None:
                 self.sampler.apply_staged_writes()
+                self._flush_stoch_mtp_eligibility()
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
         # Add new blocks and update num_computed_tokens for the existing requests.
@@ -2564,6 +2575,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.ytree_manager.apply_staged_writes()
             if self.sampler is not None:
                 newly_forced = self.sampler.set_forced_thinking_end(forced_indices)
+                if newly_forced:
+                    for idx in newly_forced:
+                        self._stage_req_stoch_mtp_eligibility(idx, None)
+                    self._flush_stoch_mtp_eligibility()
                 if newly_forced and self.copy_drafter is not None:
                     for idx in newly_forced:
                         self.copy_drafter.add_request(idx)
@@ -3123,6 +3138,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if (
                 not has_ytree
                 and no_empty_think_reqs is None
+                and not self._speculator_has_stoch_mtp()
                 and getattr(self, "_verifies_from_shards", lambda ib, go, sf: False)(
                     input_batch, grammar_output, sink_flags
                 )
@@ -3157,6 +3173,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if (
                 not has_ytree
                 and no_empty_think_reqs is None
+                and self._uses_safeprefix_topp(
+                    sample_hidden_states, input_batch, grammar_output, sink_flags
+                )
+            ):
+                output = self._verify_or_sample_safeprefix_topp(
+                    sample_hidden_states, input_batch
+                )
+                assert output.num_sampled is not None
+                assert output.num_rejected is not None
+                return output, output.num_sampled, output.num_rejected
+            if (
+                not has_ytree
+                and no_empty_think_reqs is None
+                and not self._speculator_has_stoch_mtp()
                 and getattr(
                     self, "_samples_split_from_shards", lambda ib, go, sf: False
                 )(input_batch, grammar_output, sink_flags)
@@ -3213,6 +3243,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and grammar_output is None
         ):
             sampler_output = self._verify_tree_full_logits(logits, input_batch)
+        elif (
+            self._speculator_has_stoch_mtp()
+            and input_batch._ytree_batch is None
+            and shard_metadata is None
+            and self.sink is None
+            and self.sampler is not None
+            and self.sampler.get_logprobs_dims(input_batch.idx_mapping_np) is None
+        ):
+            sampler_output = self._verify_full_logits_with_stoch_q(logits, input_batch)
         else:
             # Rejection sampling for spec decoding.
             assert self.rejection_sampler is not None
@@ -4528,6 +4567,575 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_nans=None,
             num_sampled=merged_num_sampled,
             num_rejected=merged_num_rejected,
+        )
+
+    _safeprefix_topp_ready: bool | None = None
+    _stoch_elig_np: np.ndarray | None = None
+    _stoch_elig_dirty: bool = False
+    _req_structured_out_np: np.ndarray | None = None
+
+    def _init_safeprefix_topp_buffers(self) -> None:
+        from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
+            ensure_sm121_ops_loaded,
+            spark_safeprefix_topp_enabled,
+        )
+
+        max_states = max(int(self.max_num_reqs), 128)
+        self._stoch_elig_np = np.zeros(max_states, dtype=np.uint8)
+        self._req_structured_out_np = np.zeros(max_states, dtype=bool)
+        self._stoch_elig_dirty = False
+        if (
+            spark_safeprefix_topp_enabled()
+            and ensure_sm121_ops_loaded()
+            and hasattr(torch.ops.m5nano_sm121, "safeprefix_reserve_workspace")
+        ):
+            max_rows = max(
+                int(self.max_num_reqs) * (int(self.num_speculative_steps) + 1),
+                256,
+            )
+            torch.ops.m5nano_sm121.safeprefix_reserve_workspace(
+                max_rows,
+                max_states,
+                self.device,
+            )
+
+    def _speculator_has_stoch_mtp(self) -> bool:
+        return bool(
+            self.speculator is not None
+            and getattr(self.speculator, "_stoch_mtp_active", False)
+            and getattr(self.speculator, "_stoch_has_q", None) is not None
+        )
+
+    def _stage_req_stoch_mtp_eligibility(
+        self, req_idx: int, sampling_params: Any | None
+    ) -> None:
+        if (
+            self._stoch_elig_np is None
+            or self.sampler is None
+            or not self._speculator_has_stoch_mtp()
+        ):
+            return
+        if sampling_params is not None and self._req_structured_out_np is not None:
+            self._req_structured_out_np[req_idx] = (
+                getattr(sampling_params, "structured_outputs", None) is not None
+            )
+        has_struct = (
+            bool(self._req_structured_out_np[req_idx])
+            if self._req_structured_out_np is not None
+            else False
+        )
+        states = self.sampler.sampling_states
+        idx_arr = np.asarray([req_idx], dtype=np.intp)
+        elig = (
+            self._safeprefix_topp_available()
+            and not has_struct
+            and self.ytree_manager is None
+            and self.ml5_ytree_manager is None
+            and self.sink is None
+            and float(states.temperature.np[req_idx]) > 0.0
+            and not bool(self.sampler.logit_bias_state.use_logit_bias[req_idx])
+            and not bool(self.sampler.penalties_state.use_penalty[req_idx])
+            and int(self.sampler.bad_words_state.num_bad_words.np[req_idx]) == 0
+            and not (
+                self.sampler.thinking_budget_state.enabled
+                and bool(
+                    self.sampler.thinking_budget_state.use_thinking_budget[req_idx]
+                )
+            )
+            and self.sampler.get_logprobs_dims(idx_arr) is None
+        )
+        self._stoch_elig_np[req_idx] = 1 if elig else 0
+        self._stoch_elig_dirty = True
+
+    def _flush_stoch_mtp_eligibility(self) -> None:
+        if not self._stoch_elig_dirty or self._stoch_elig_np is None:
+            return
+        self._stoch_elig_dirty = False
+        elig_gpu = getattr(self.speculator, "_stoch_eligible_gpu", None)
+        if elig_gpu is not None:
+            n = min(int(elig_gpu.shape[0]), int(self._stoch_elig_np.shape[0]))
+            async_tensor_h2d(self._stoch_elig_np[:n], out=elig_gpu[:n])
+
+    def _safeprefix_topp_available(self) -> bool:
+        if self._safeprefix_topp_ready is None:
+            from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
+                ensure_sm121_ops_loaded,
+                spark_safeprefix_topp_enabled,
+            )
+
+            language_model = self._language_model()
+            processor = getattr(language_model, "logits_processor", None)
+            head = getattr(language_model, "lm_head", None)
+            tp_size = get_tensor_model_parallel_world_size()
+            si = getattr(head, "shard_indices", None)
+            shard_vocab = int(getattr(si, "num_org_elements", 0)) if si is not None else 0
+            org_vocab = getattr(processor, "org_vocab_size", 0)
+            self._safeprefix_topp_ready = bool(
+                spark_safeprefix_topp_enabled()
+                and ensure_sm121_ops_loaded()
+                and hasattr(torch.ops.m5nano_sm121, "safeprefix_topp_pack")
+                and hasattr(torch.ops.m5nano_sm121, "safeprefix_topp_verify_merge")
+                and 1 <= tp_size <= 2
+                and type(self.sampler) is Sampler
+                and not self.sampler.use_fp64_gumbel
+                and not self.sampler.compute_nans
+                and not self.sampler.return_sampling_mask
+                and self.sampler.trace_replay_state is None
+                and self.sampler.sink is None
+                and self.batch_sharder is None
+                and (
+                    self.rejection_sampler is None
+                    or (
+                        type(self.rejection_sampler) is RejectionSampler
+                        and self.rejection_sampler.watermark_key is None
+                        and self.rejection_sampler.synthetic_conditional_rates is None
+                        and getattr(self.speculator, "draft_logits", None) is None
+                    )
+                )
+                and isinstance(head, VocabParallelEmbedding)
+                and isinstance(processor, LogitsProcessor)
+                and (tp_size == 1 or getattr(processor, "use_all_gather", False))
+                and processor.scale == 1.0
+                and processor.soft_cap is None
+                and si is not None
+                and si.num_org_vocab_padding == 0
+                and si.num_added_elements == 0
+                and shard_vocab > 0
+                and shard_vocab * tp_size == org_vocab
+                and hasattr(self.model, "compute_logits_local")
+            )
+            logger.info(
+                "SM121 SafePrefixTopP shard-local verification & sampling (tp=%d): %s",
+                tp_size,
+                "on" if self._safeprefix_topp_ready else "off",
+            )
+        return self._safeprefix_topp_ready
+
+    def _uses_safeprefix_topp(
+        self,
+        sample_hidden_states: torch.Tensor,
+        input_batch: InputBatch,
+        grammar_output: GrammarOutput | None,
+        sink_flags: torch.Tensor | None,
+    ) -> bool:
+        if (
+            grammar_output is not None
+            or sink_flags is not None
+            or input_batch.num_reqs <= 0
+            or int(sample_hidden_states.shape[0]) <= 0
+            or not self._safeprefix_topp_available()
+        ):
+            return False
+        assert self.sampler is not None
+        if input_batch.num_draft_tokens > 0 and self.rejection_sampler is None:
+            return False
+        idx_mapping_np = input_batch.idx_mapping_np
+        if self.sampler.get_logprobs_dims(idx_mapping_np) is not None:
+            return False
+        if (
+            np.any(self.sampler.logit_bias_state.use_logit_bias[idx_mapping_np])
+            or np.any(self.sampler.penalties_state.use_penalty[idx_mapping_np])
+            or int(self.sampler.bad_words_state.num_bad_words.np[idx_mapping_np].max())
+            > 0
+            or (
+                self.sampler.thinking_budget_state.enabled
+                and np.any(
+                    self.sampler.thinking_budget_state.use_thinking_budget[
+                        idx_mapping_np
+                    ]
+                )
+            )
+        ):
+            return False
+        states = self.sampler.sampling_states
+        if not np.any(states.temperature.np[idx_mapping_np] > 0.0):
+            return False
+        if input_batch.num_draft_tokens == 0:
+            # Pure-temperature 1-token steps already took _sample_from_shards above;
+            # here we intercept non-temperature (top_p / top_k / min_p) 1-token steps!
+            return bool(self.sampler.any_non_temperature_logits_processing(idx_mapping_np))
+        return True
+
+    def _verify_or_sample_safeprefix_topp(
+        self,
+        sample_hidden_states: torch.Tensor,
+        input_batch: InputBatch,
+    ) -> SamplerOutput:
+        assert self.sampler is not None
+        lm = self._language_model()
+        head = lm.lm_head
+        shard = head.shard_indices
+        tp_size = get_tensor_model_parallel_world_size()
+        tp_rank = get_tensor_model_parallel_rank()
+        device = sample_hidden_states.device
+
+        total_rows = int(sample_hidden_states.shape[0])
+        num_reqs = int(input_batch.num_reqs)
+        has_drafts = input_batch.num_draft_tokens > 0 and self.rejection_sampler is not None
+        draft_sampled, pos = logits_rows(input_batch)
+        draft_arg = draft_sampled if has_drafts else None
+        dead_row_cut = (
+            getattr(self, "_dead_row_cut", None)
+            if has_drafts and input_batch._ytree_batch is None
+            else None
+        )
+
+        local_logits = self.model.compute_logits_local(sample_hidden_states)
+        states = self.sampler.sampling_states
+
+        # Tier 1: Pack shard-local top-256 + exact FP64 partition sum + Fagin unkept_max
+        packed = torch.empty((1, total_rows, 520), dtype=torch.float32, device=device)
+        torch.ops.m5nano_sm121.safeprefix_topp_pack(
+            local_logits,
+            draft_arg,
+            input_batch.expanded_idx_mapping,
+            states.temperature.gpu,
+            int(shard.org_vocab_start_index),
+            int(shard.num_org_elements),
+            packed,
+        )
+        gathered_packed = (
+            packed
+            if tp_size == 1
+            else tensor_model_parallel_all_gather(packed, dim=0)
+        )
+
+        out_width = (
+            int(self.rejection_sampler.num_speculative_steps) + 1
+            if has_drafts and self.rejection_sampler is not None
+            else 1
+        )
+        sampled = torch.empty(
+            (num_reqs, out_width), dtype=self._sampler_out_dtype, device=device
+        )
+        num_sampled_raw = torch.empty((num_reqs,), dtype=torch.int32, device=device)
+
+        use_stoch = has_drafts and self._speculator_has_stoch_mtp()
+        stoch_has_q = self.speculator._stoch_has_q if use_stoch else None
+        stoch_dtok = self.speculator._stoch_draft_tok if use_stoch else None
+        stoch_qdrawn = self.speculator._stoch_q_drawn if use_stoch else None
+        stoch_qids = self.speculator._stoch_q_ids if use_stoch else None
+        stoch_qprobs = self.speculator._stoch_q_probs if use_stoch else None
+
+        torch.ops.m5nano_sm121.safeprefix_topp_verify_merge(
+            sampled,
+            num_sampled_raw,
+            gathered_packed,
+            draft_arg,
+            input_batch.cu_num_logits,
+            pos,
+            input_batch.idx_mapping,
+            dead_row_cut,
+            states.temperature.gpu,
+            states.top_p.gpu,
+            states.top_k.gpu,
+            states.min_p.gpu,
+            states.seeds.gpu,
+            stoch_has_q,
+            stoch_dtok,
+            stoch_qdrawn,
+            stoch_qids,
+            stoch_qprobs,
+            int(self.vocab_size),
+        )
+
+        # Tier 2: Zero-host-sync GPU-predicated 32-bit exact radix & shard Gumbel tail
+        # (1-instruction GPU exit when d_any_tail == 0; handles top_p==1.0 & flat tails exact!)
+        fast_only = os.environ.get("SPARK_M5_SAFE_PREFIX_FAST_ONLY", "0") == "1"
+        idx_np = input_batch.idx_mapping_np
+        temps_np = states.temperature.np[idx_np]
+        top_k_np = states.top_k.np[idx_np]
+        top_p_np = states.top_p.np[idx_np]
+        min_p_np = states.min_p.np[idx_np]
+        any_has_k = bool(
+            np.any((temps_np > 0.0) & (top_k_np > 0) & (top_k_np < self.vocab_size))
+            or np.any(temps_np <= 0.0)
+        )
+        any_has_p_or_minp = bool(
+            np.any((temps_np > 0.0) & ((top_p_np < 1.0) | (min_p_np > 0.0)))
+        )
+        all_pure_temp = bool(
+            np.all(
+                (temps_np > 0.0)
+                & (top_p_np >= 1.0)
+                & (min_p_np == 0.0)
+                & ((top_k_np <= 0) | (top_k_np >= self.vocab_size))
+            )
+        )
+
+        if not fast_only or all_pure_temp:
+            if all_pure_temp:
+                gathered_draft_p = torch.ops.m5nano_sm121.safeprefix_workspace_row_p_draft(
+                    total_rows, device
+                )
+            else:
+                hist_buf = torch.empty(
+                    (1, total_rows, 772), dtype=torch.float32, device=device
+                )
+                if any_has_k:
+                    for rd in range(4):
+                        torch.ops.m5nano_sm121.safeprefix_tail_radix_hist(
+                            local_logits,
+                            draft_arg,
+                            input_batch.expanded_idx_mapping,
+                            states.temperature.gpu,
+                            states.top_k.gpu,
+                            int(shard.org_vocab_start_index),
+                            int(shard.num_org_elements),
+                            int(self.vocab_size),
+                            0,
+                            rd,
+                            hist_buf,
+                        )
+                        g_hist = (
+                            hist_buf
+                            if tp_size == 1
+                            else tensor_model_parallel_all_gather(hist_buf, dim=0)
+                        )
+                        torch.ops.m5nano_sm121.safeprefix_tail_radix_update(
+                            g_hist,
+                            input_batch.expanded_idx_mapping,
+                            states.top_p.gpu,
+                            states.top_k.gpu,
+                            states.min_p.gpu,
+                            int(self.vocab_size),
+                            int(tp_rank),
+                            0,
+                            rd,
+                        )
+                if any_has_p_or_minp:
+                    for rd in range(4):
+                        torch.ops.m5nano_sm121.safeprefix_tail_radix_hist(
+                            local_logits,
+                            draft_arg,
+                            input_batch.expanded_idx_mapping,
+                            states.temperature.gpu,
+                            states.top_k.gpu,
+                            int(shard.org_vocab_start_index),
+                            int(shard.num_org_elements),
+                            int(self.vocab_size),
+                            1,
+                            rd,
+                            hist_buf,
+                        )
+                        g_hist = (
+                            hist_buf
+                            if tp_size == 1
+                            else tensor_model_parallel_all_gather(hist_buf, dim=0)
+                        )
+                        torch.ops.m5nano_sm121.safeprefix_tail_radix_update(
+                            g_hist,
+                            input_batch.expanded_idx_mapping,
+                            states.top_p.gpu,
+                            states.top_k.gpu,
+                            states.min_p.gpu,
+                            int(self.vocab_size),
+                            int(tp_rank),
+                            1,
+                            rd,
+                        )
+                padded_rows = ((total_rows + 3) // 4) * 4
+                draft_p_local = torch.zeros(
+                    (1, padded_rows), dtype=torch.float32, device=device
+                )
+                torch.ops.m5nano_sm121.safeprefix_tail_draft_prob(
+                    local_logits,
+                    draft_arg,
+                    input_batch.expanded_idx_mapping,
+                    states.temperature.gpu,
+                    states.top_k.gpu,
+                    int(shard.org_vocab_start_index),
+                    int(shard.num_org_elements),
+                    int(self.vocab_size),
+                    draft_p_local,
+                )
+                gathered_draft_p = (
+                    draft_p_local
+                    if tp_size == 1
+                    else tensor_model_parallel_all_gather(draft_p_local, dim=0)
+                )
+
+            gumbel_pairs = torch.empty(
+                (1, num_reqs, 4), dtype=torch.float32, device=device
+            )
+            torch.ops.m5nano_sm121.safeprefix_tail_verify_gumbel(
+                sampled,
+                num_sampled_raw,
+                gumbel_pairs,
+                gathered_draft_p,
+                local_logits,
+                draft_arg,
+                input_batch.cu_num_logits,
+                pos,
+                input_batch.idx_mapping,
+                dead_row_cut,
+                states.temperature.gpu,
+                states.top_k.gpu,
+                states.seeds.gpu,
+                stoch_has_q,
+                stoch_dtok,
+                stoch_qdrawn,
+                stoch_qids,
+                stoch_qprobs,
+                int(shard.org_vocab_start_index),
+                int(shard.num_org_elements),
+                int(self.vocab_size),
+            )
+            gathered_gumbel = (
+                gumbel_pairs
+                if tp_size == 1
+                else tensor_model_parallel_all_gather(gumbel_pairs, dim=0)
+            )
+            torch.ops.m5nano_sm121.safeprefix_tail_commit(
+                sampled, num_sampled_raw, gathered_gumbel
+            )
+
+        del local_logits
+        if has_drafts:
+            num_sampled, num_rejected = get_num_sampled_and_rejected(
+                num_sampled_raw,
+                input_batch.seq_lens,
+                input_batch.cu_num_logits,
+                input_batch.idx_mapping,
+                self.sampler.req_states.prefill_len.gpu,
+                dead_row_cut=dead_row_cut,
+            )
+            out_tokens = sampled
+        else:
+            num_sampled, num_rejected = get_num_sampled_and_rejected(
+                None,
+                input_batch.seq_lens,
+                input_batch.cu_num_logits,
+                input_batch.idx_mapping,
+                self.sampler.req_states.prefill_len.gpu,
+            )
+            out_tokens = sampled if self._sampler_out_2d else sampled.view(-1)
+        return SamplerOutput(
+            sampled_token_ids=out_tokens,
+            logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+        )
+
+    def _verify_full_logits_with_stoch_q(
+        self,
+        logits: torch.Tensor,
+        input_batch: InputBatch,
+    ) -> SamplerOutput:
+        """Full-vocabulary exact fallback verifier when a mixed batch combines
+        a stochastic-MTP request with penalties/grammar/logit_bias on another
+        request. Runs 100% on GPU (tp_size=1 over already-gathered processed
+        FP32 logits) via SafePrefixTopP + exact radix/Gumbel tail with zero host sync."""
+        assert self.sampler is not None and self.rejection_sampler is not None
+        draft_sampled, pos = logits_rows(input_batch)
+        dead_row_cut = getattr(self, "_dead_row_cut", None)
+        processed = self.sampler.apply_sampling_params(
+            logits[:, : self.vocab_size],
+            input_batch.expanded_idx_mapping,
+            input_batch.idx_mapping,
+            input_batch.idx_mapping_np,
+            pos,
+            draft_sampled,
+            input_batch.expanded_local_pos,
+            skip_temperature=False,
+            dead_row_cut=dead_row_cut,
+            cu_num_logits=input_batch.cu_num_logits,
+            inplace_logits=True,
+        )
+        device = processed.device
+        total_rows = int(processed.shape[0])
+        num_reqs = int(input_batch.num_reqs)
+        states = self.sampler.sampling_states
+        unit_temp = torch.where(
+            states.temperature.gpu > 0.0,
+            torch.ones_like(states.temperature.gpu),
+            states.temperature.gpu,
+        )
+        unit_top_p = torch.ones_like(states.top_p.gpu)
+        full_top_k = torch.full_like(states.top_k.gpu, int(self.vocab_size))
+        zero_min_p = torch.zeros_like(states.min_p.gpu)
+
+        packed = torch.empty((1, total_rows, 520), dtype=torch.float32, device=device)
+        torch.ops.m5nano_sm121.safeprefix_topp_pack(
+            processed,
+            draft_sampled,
+            input_batch.expanded_idx_mapping,
+            unit_temp,
+            0,
+            int(self.vocab_size),
+            packed,
+        )
+        out_width = int(self.rejection_sampler.num_speculative_steps) + 1
+        sampled = torch.empty(
+            (num_reqs, out_width), dtype=self._sampler_out_dtype, device=device
+        )
+        num_sampled_raw = torch.empty((num_reqs,), dtype=torch.int32, device=device)
+        torch.ops.m5nano_sm121.safeprefix_topp_verify_merge(
+            sampled,
+            num_sampled_raw,
+            packed,
+            draft_sampled,
+            input_batch.cu_num_logits,
+            pos,
+            input_batch.idx_mapping,
+            dead_row_cut,
+            unit_temp,
+            unit_top_p,
+            full_top_k,
+            zero_min_p,
+            states.seeds.gpu,
+            self.speculator._stoch_has_q,
+            self.speculator._stoch_draft_tok,
+            self.speculator._stoch_q_drawn,
+            self.speculator._stoch_q_ids,
+            self.speculator._stoch_q_probs,
+            int(self.vocab_size),
+        )
+        gathered_draft_p = torch.ops.m5nano_sm121.safeprefix_workspace_row_p_draft(
+            total_rows, device
+        )
+        gumbel_pairs = torch.empty((1, num_reqs, 4), dtype=torch.float32, device=device)
+        torch.ops.m5nano_sm121.safeprefix_tail_verify_gumbel(
+            sampled,
+            num_sampled_raw,
+            gumbel_pairs,
+            gathered_draft_p,
+            processed,
+            draft_sampled,
+            input_batch.cu_num_logits,
+            pos,
+            input_batch.idx_mapping,
+            dead_row_cut,
+            unit_temp,
+            full_top_k,
+            states.seeds.gpu,
+            self.speculator._stoch_has_q,
+            self.speculator._stoch_draft_tok,
+            self.speculator._stoch_q_drawn,
+            self.speculator._stoch_q_ids,
+            self.speculator._stoch_q_probs,
+            0,
+            int(self.vocab_size),
+            int(self.vocab_size),
+        )
+        torch.ops.m5nano_sm121.safeprefix_tail_commit(
+            sampled, num_sampled_raw, gumbel_pairs
+        )
+        num_sampled, num_rejected = get_num_sampled_and_rejected(
+            num_sampled_raw,
+            input_batch.seq_lens,
+            input_batch.cu_num_logits,
+            input_batch.idx_mapping,
+            self.sampler.req_states.prefill_len.gpu,
+            dead_row_cut=dead_row_cut,
+        )
+        return SamplerOutput(
+            sampled_token_ids=sampled,
+            logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
         )
 
     _row_shard_ctrl_verify: bool | None = None
@@ -6100,6 +6708,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         : input_batch.num_reqs,
                         effective_spec_tokens : self.num_draft_steps,
                     ] = 0.0
+                    if hasattr(self.speculator, "clear_stoch_from_step"):
+                        self.speculator.clear_stoch_from_step(
+                            input_batch.idx_mapping[: input_batch.num_reqs],
+                            effective_spec_tokens,
+                        )
                     draft_tokens = self.speculator.draft_tokens[
                         : input_batch.num_reqs, : self.num_draft_steps
                     ]
@@ -6129,6 +6742,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         input_batch.idx_mapping, draft_tokens, confidences
                     )
                 )
+                if hasattr(self.speculator, "clear_stoch_on_copy_override"):
+                    self.speculator.clear_stoch_on_copy_override(
+                        input_batch.idx_mapping[: input_batch.num_reqs],
+                        self.copy_drafter.int_state,
+                    )
                 copy_cap = getattr(self, "_copy_multi_max_drafts", 0)
                 if (
                     copy_cap > 0

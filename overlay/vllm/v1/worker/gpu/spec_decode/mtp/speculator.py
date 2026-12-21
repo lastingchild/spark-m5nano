@@ -384,6 +384,9 @@ def _mtp_tail_copy_extend_kernel(
     neural_step_tau,
     min_neural_drafts,
     min_keep_conf,
+    stoch_has_q_ptr,
+    stoch_has_q_stride,
+    HAS_STOCH_Q: tl.constexpr,
     MAX_WINDOW: tl.constexpr,
     BLOCK_SCAN: tl.constexpr,
     MAX_SPEC_STEPS: tl.constexpr,
@@ -459,14 +462,19 @@ def _mtp_tail_copy_extend_kernel(
     best_score = tl.full([], -1, dtype=tl.int32)
     best_anchor = neural_steps
 
+    eff_fb_anchor = fallback_anchor
+    if HAS_STOCH_Q:
+        slot_has_q0 = tl.load(stoch_has_q_ptr + slot * stoch_has_q_stride).to(tl.int32)
+        eff_fb_anchor = tl.where(slot_has_q0 != 0, 0, fallback_anchor)
+
     for anchor_pass in tl.static_range(2):
-        cur_anchor = neural_steps if anchor_pass == 0 else fallback_anchor
+        cur_anchor = neural_steps if anchor_pass == 0 else eff_fb_anchor
         req_match = min_match if anchor_pass == 0 else tl.maximum(min_match + 1, 5)
         can_run = (best_score < 0) & (
             (anchor_pass == 0)
             | (
-                (fallback_anchor > 0)
-                & (neural_steps > fallback_anchor)
+                (eff_fb_anchor > 0)
+                & (neural_steps > eff_fb_anchor)
                 & (hist_len > req_match)
             )
         )
@@ -584,15 +592,103 @@ def _mtp_tail_copy_extend_kernel(
 
 
 class MTPSpeculator(AutoRegressiveSpeculator):
+    # Replicated Shortcut-Latent-MoE branches (Track A M>8 cuBLASLt BF16 GEMM)
+    # and multi-request AcceptanceEstimator atomicAdd updates can drift by 1 ULP
+    # across TP ranks; force record_confidences() to broadcast rank 0's snapshot
+    # so host draft_budget / row_split never diverge across SparkNet's 2048 B
+    # SINGLE_LANE vs DUAL_LANE threshold.
+    tp_invariant_confidence: bool = False
     share_mtp_topk_indices: bool = False
     rollback_qsa_interval_starts: bool = False
     boundary_checkpoint_capture = None
     _vp_greedy_stats: bool = False
     _vp_bf16_weight: torch.Tensor | None = None
     _req_states: Any = None
+    _sampling_states: Any = None
+    _stoch_mtp_active: bool = False
+    _stoch_has_q: torch.Tensor | None = None
+    _stoch_draft_tok: torch.Tensor | None = None
+    _stoch_q_drawn: torch.Tensor | None = None
+    _stoch_q_ids: torch.Tensor | None = None
+    _stoch_q_probs: torch.Tensor | None = None
+    _stoch_eligible_gpu: torch.Tensor | None = None
 
     def bind_req_states(self, req_states: Any) -> None:
         self._req_states = req_states
+
+    def bind_sampling_states(self, sampling_states: Any, max_spec_steps: int | None = None) -> None:
+        from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
+            ensure_sm121_ops_loaded,
+            spark_safeprefix_topp_enabled,
+            spark_stoch_mtp_draft_enabled,
+        )
+
+        self._sampling_states = sampling_states
+        if (
+            sampling_states is None
+            or not self._vp_greedy_stats
+            or int(self._vp_nblk) > 512
+            or not spark_stoch_mtp_draft_enabled()
+            or not spark_safeprefix_topp_enabled()
+            or not ensure_sm121_ops_loaded()
+            or not hasattr(torch.ops.m5nano_sm121, "mtp_stoch_draft_reduce")
+            or not hasattr(torch.ops.m5nano_sm121, "mtp_stoch_draft_combine")
+        ):
+            self._stoch_mtp_active = False
+            return
+
+        max_states = max(int(getattr(sampling_states, "max_num_reqs", self.max_num_reqs)), int(self.max_num_reqs), 128)
+        spec_steps_cap = max(
+            int(max_spec_steps or self.num_speculative_steps),
+            int(self.num_speculative_steps),
+            32,
+        )
+        dev = self.device
+        self._stoch_has_q = torch.zeros((max_states, spec_steps_cap), dtype=torch.uint8, device=dev)
+        self._stoch_draft_tok = torch.full((max_states, spec_steps_cap), -1, dtype=torch.int32, device=dev)
+        self._stoch_q_drawn = torch.ones((max_states, spec_steps_cap), dtype=torch.float32, device=dev)
+        self._stoch_q_ids = torch.full((max_states, spec_steps_cap, 32), -1, dtype=torch.int32, device=dev)
+        self._stoch_q_probs = torch.zeros((max_states, spec_steps_cap, 32), dtype=torch.float32, device=dev)
+        self._stoch_eligible_gpu = torch.zeros((max_states,), dtype=torch.uint8, device=dev)
+        self._stoch_mtp_active = True
+        logger.info_once(
+            "MTP lossless Top-32 BF16-rescored stochastic drafting enabled (states=%d, steps=%d, tp=%d).",
+            max_states,
+            spec_steps_cap,
+            self._vp_tp_size,
+        )
+
+    def clear_stoch_from_step(self, idx_mapping: torch.Tensor, from_step: int = 0) -> None:
+        if not self._stoch_mtp_active or self._stoch_has_q is None or idx_mapping.numel() == 0:
+            return
+        torch.ops.m5nano_sm121.mtp_stoch_clear_mask(
+            self._stoch_has_q,
+            idx_mapping,
+            None,
+            1,
+            int(from_step),
+            False,
+        )
+
+    def clear_stoch_on_copy_override(
+        self, idx_mapping: torch.Tensor, copy_int_state: torch.Tensor | None
+    ) -> None:
+        if (
+            not self._stoch_mtp_active
+            or self._stoch_has_q is None
+            or copy_int_state is None
+            or idx_mapping.numel() == 0
+        ):
+            return
+        stride = int(copy_int_state.stride(0)) if copy_int_state.ndim >= 2 else 1
+        torch.ops.m5nano_sm121.mtp_stoch_clear_mask(
+            self._stoch_has_q,
+            idx_mapping,
+            copy_int_state,
+            stride,
+            0,
+            True,
+        )
 
     def load_draft_model(
         self,
@@ -631,17 +727,6 @@ class MTPSpeculator(AutoRegressiveSpeculator):
         self._setup_vocab_parallel_greedy(draft_model, target_head)
         self._setup_tail_extension()
         return draft_model
-
-    @property
-    def tp_invariant_confidence(self) -> bool:
-        """Force rank-0 broadcast of adaptive-verification confidence snapshots.
-
-        Track A BF16 cuBLAS replicated projections and prefill PyNCCL reductions
-        can differ by 1 ULP across TP ranks; skipping the ~1 KiB broadcast lets
-        CopyDrafter / adaptive_verification choose divergent draft budgets and
-        deadlock SparkNet single-lane vs dual-lane RoCE collectives.
-        """
-        return False
 
     def _setup_tail_extension(self) -> None:
         raw_neural = int(os.environ.get("SPARK_M5_MTP_NEURAL_STEPS", "3"))
@@ -792,7 +877,7 @@ class MTPSpeculator(AutoRegressiveSpeculator):
             "OFF",
         )
         self._vp_cap_rows = 0
-        self._ensure_vp_scratch(max(int(self.max_num_reqs), 64))
+        self._ensure_vp_scratch(max(int(self.max_num_reqs), 128))
         self._vp_greedy_stats = True
 
         target_w = getattr(target_head, "weight", None)
@@ -834,7 +919,7 @@ class MTPSpeculator(AutoRegressiveSpeculator):
     def _ensure_vp_scratch(self, min_rows: int) -> None:
         if min_rows <= self._vp_cap_rows:
             return
-        cap = max(min_rows, 64)
+        cap = max(min_rows, 128)
         nblk = self._vp_nblk
         tp = self._vp_tp_size
         dev = self.device
@@ -859,6 +944,7 @@ class MTPSpeculator(AutoRegressiveSpeculator):
         self._vp_runner_up_probs = torch.zeros(
             (cap, max_steps), dtype=torch.float32, device=dev
         )
+        self._vp_stoch_stats = torch.empty((1, cap, 68), dtype=torch.float32, device=dev)
         self._vp_sampled = torch.empty((cap,), dtype=torch.int64, device=dev)
         self._vp_cap_rows = cap
 
@@ -938,43 +1024,93 @@ class MTPSpeculator(AutoRegressiveSpeculator):
                 num_warps=4,
             )
         store_runner_up = bool(getattr(self, "_vp_store_runner_up", False))
-        stats_slice = self._vp_stats[:, :rows, :]
-        _vp_greedy_reduce_kernel[(rows,)](
-            stats_slice,
-            self._vp_blk_raw_max,
-            self._vp_blk_best_id,
-            self._vp_blk_s_max,
-            self._vp_blk_s_sum,
-            nblk,
-            PADDED_NBLK=self._vp_padded_nblk,
-            STORE_RUNNER_UP=store_runner_up,
-        )
-        gathered = (
-            stats_slice
-            if self._vp_tp_size == 1
-            else tensor_model_parallel_all_gather(stats_slice, dim=0)
-        )
         sampled = self._vp_sampled[:rows]
         shard_maxes = self._vp_shard_maxes[:rows]
         shard_sums = self._vp_shard_sums[:rows]
-        _vp_greedy_combine_kernel[(rows,)](
-            sampled,
-            shard_maxes,
-            shard_sums,
-            self._vp_primary_probs,
-            self._vp_runner_up_tokens,
-            self._vp_runner_up_probs,
-            self._vp_runner_up_tokens.stride(0),
-            self._vp_max_runner_steps,
-            draft_step,
-            idx_mapping,
-            temperature,
-            gathered,
-            rows,
-            TP_SIZE=self._vp_tp_size,
-            PADDED_TP=self._vp_padded_tp,
-            STORE_RUNNER_UP=store_runner_up,
-        )
+        if (
+            self._stoch_mtp_active
+            and self._sampling_states is not None
+            and self._stoch_has_q is not None
+            and self._stoch_draft_tok is not None
+            and self._stoch_q_drawn is not None
+            and self._stoch_q_ids is not None
+            and self._stoch_q_probs is not None
+        ):
+            stoch_slice = self._vp_stoch_stats[:, :rows, :]
+            torch.ops.m5nano_sm121.mtp_stoch_draft_reduce(
+                self._vp_blk_raw_max[:rows],
+                self._vp_blk_best_id[:rows],
+                self._vp_blk_s_max[:rows],
+                self._vp_blk_s_sum[:rows],
+                stoch_slice,
+            )
+            gathered_stoch = (
+                stoch_slice
+                if self._vp_tp_size == 1
+                else tensor_model_parallel_all_gather(stoch_slice, dim=0)
+            )
+            ss = self._sampling_states
+            torch.ops.m5nano_sm121.mtp_stoch_draft_combine(
+                sampled,
+                shard_maxes,
+                shard_sums,
+                self._vp_primary_probs,
+                self._vp_runner_up_tokens,
+                self._vp_runner_up_probs,
+                self._stoch_has_q,
+                self._stoch_draft_tok,
+                self._stoch_q_drawn,
+                self._stoch_q_ids,
+                self._stoch_q_probs,
+                gathered_stoch,
+                sample_src_positions,
+                idx_mapping,
+                draft_step,
+                temperature,
+                ss.top_p.gpu,
+                ss.top_k.gpu,
+                ss.min_p.gpu,
+                seeds,
+                self._stoch_eligible_gpu,
+                int(self.vocab_size),
+                True,
+                store_runner_up,
+            )
+        else:
+            stats_slice = self._vp_stats[:, :rows, :]
+            _vp_greedy_reduce_kernel[(rows,)](
+                stats_slice,
+                self._vp_blk_raw_max,
+                self._vp_blk_best_id,
+                self._vp_blk_s_max,
+                self._vp_blk_s_sum,
+                nblk,
+                PADDED_NBLK=self._vp_padded_nblk,
+                STORE_RUNNER_UP=store_runner_up,
+            )
+            gathered = (
+                stats_slice
+                if self._vp_tp_size == 1
+                else tensor_model_parallel_all_gather(stats_slice, dim=0)
+            )
+            _vp_greedy_combine_kernel[(rows,)](
+                sampled,
+                shard_maxes,
+                shard_sums,
+                self._vp_primary_probs,
+                self._vp_runner_up_tokens,
+                self._vp_runner_up_probs,
+                self._vp_runner_up_tokens.stride(0),
+                self._vp_max_runner_steps,
+                draft_step,
+                idx_mapping,
+                temperature,
+                gathered,
+                rows,
+                TP_SIZE=self._vp_tp_size,
+                PADDED_TP=self._vp_padded_tp,
+                STORE_RUNNER_UP=store_runner_up,
+            )
         if self.acceptance_estimator is not None:
             # shard_maxes and shard_sums are re-anchored at post-BF16-rescore win_scaled
             # for both TP=1 and TP>=2 inside _vp_greedy_combine_kernel.
@@ -1139,6 +1275,8 @@ class MTPSpeculator(AutoRegressiveSpeculator):
         ):
             self._mtp_neural_steps = self._mtp_default_neural_steps
             super().capture()
+            if self._stoch_has_q is not None:
+                self._stoch_has_q.zero_()
             return
 
         pre_containers = {
@@ -1217,6 +1355,8 @@ class MTPSpeculator(AutoRegressiveSpeculator):
             self._mtp_depth_cg_state[d] = {k: self._read_cg_key(k) for k in tracked}
 
         self._activate_mtp_depth(self._mtp_default_neural_steps)
+        if self._stoch_has_q is not None:
+            self._stoch_has_q.zero_()
         logger.info_once(
             "MTP multi-depth fused decode CUDA graphs captured: depths=%s, default=%d, attrs=%s.",
             self._mtp_multi_depths,
@@ -1251,8 +1391,12 @@ class MTPSpeculator(AutoRegressiveSpeculator):
             else num_speculative_tokens
         )
         neural_cap = getattr(self, "_mtp_neural_steps", self.num_speculative_steps)
+        if not dummy_run and not is_profile and int(input_batch.num_reqs) > 0:
+            self.clear_stoch_from_step(
+                input_batch.idx_mapping[: int(input_batch.num_reqs)], 0
+            )
         if target_steps <= 1:
-            return super().propose(
+            out1 = super().propose(
                 input_batch,
                 attn_metadata,
                 slot_mappings,
@@ -1271,6 +1415,9 @@ class MTPSpeculator(AutoRegressiveSpeculator):
                 mm_inputs=mm_inputs,
                 is_profile=is_profile,
             )
+            if (dummy_run or is_profile) and self._stoch_has_q is not None:
+                self._stoch_has_q.zero_()
+            return out1
 
         if dummy_run or is_profile:
             neural_cap = getattr(
@@ -1302,6 +1449,8 @@ class MTPSpeculator(AutoRegressiveSpeculator):
                 mm_inputs=mm_inputs,
                 is_profile=is_profile,
             )
+            if self._stoch_has_q is not None:
+                self._stoch_has_q.zero_()
             return out[:, :target_steps]
 
         dyn_depth = self.select_dynamic_neural_depth(
@@ -1404,6 +1553,9 @@ class MTPSpeculator(AutoRegressiveSpeculator):
                 neural_step_tau,
                 min_neural_drafts,
                 min_keep_conf,
+                self._stoch_has_q if self._stoch_has_q is not None else self.draft_tokens,
+                self._stoch_has_q.stride(0) if self._stoch_has_q is not None else 1,
+                HAS_STOCH_Q=bool(self._stoch_mtp_active and self._stoch_has_q is not None),
                 MAX_WINDOW=16384,
                 BLOCK_SCAN=128,
                 MAX_SPEC_STEPS=self._max_spec_steps_pow2,
