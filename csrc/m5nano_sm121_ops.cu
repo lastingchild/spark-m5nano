@@ -7393,50 +7393,38 @@ void bf16_small_m_gemv_op(
         );
     };
 
-    if (norm_mode == 0) {
-        constexpr auto nm = std::integral_constant<int, 0>{};
+    auto dispatch_m = [&](auto nm_tag, bool allow_tm6) {
         if (M == 1) {
-            launch_slice(std::integral_constant<int, 1>{}, nm, 0, 1);
-        } else if (M == 2) {
-            launch_slice(std::integral_constant<int, 2>{}, nm, 0, 2);
-        } else if (M <= 4) {
-            launch_slice(std::integral_constant<int, 4>{}, nm, 0, M);
-        } else if (M <= 6 && 6ULL * row_smem <= kSm121DefaultDynSmemMax) {
-            launch_slice(std::integral_constant<int, 6>{}, nm, 0, M);
-        } else if (8ULL * row_smem <= kSm121DefaultDynSmemMax) {
-            launch_slice(std::integral_constant<int, 8>{}, nm, 0, M);
-        } else {
-            launch_slice(std::integral_constant<int, 4>{}, nm, 0, 4);
-            launch_slice(std::integral_constant<int, 4>{}, nm, 4, M - 4);
-        }
-    } else if (norm_mode == 1) {
-        constexpr auto nm = std::integral_constant<int, 1>{};
-        if (M == 1) {
-            launch_slice(std::integral_constant<int, 1>{}, nm, 0, 1);
-        } else if (M == 2) {
-            launch_slice(std::integral_constant<int, 2>{}, nm, 0, 2);
-        } else if (M <= 4) {
-            launch_slice(std::integral_constant<int, 4>{}, nm, 0, M);
+            launch_slice(std::integral_constant<int, 1>{}, nm_tag, 0, 1);
+        } else if (M == 2 && 2ULL * row_smem + extra_smem <= kSm121DefaultDynSmemMax) {
+            launch_slice(std::integral_constant<int, 2>{}, nm_tag, 0, 2);
+        } else if (M <= 4 && 4ULL * row_smem + extra_smem <= kSm121DefaultDynSmemMax) {
+            launch_slice(std::integral_constant<int, 4>{}, nm_tag, 0, M);
+        } else if (allow_tm6 && M <= 6 && 6ULL * row_smem + extra_smem <= kSm121DefaultDynSmemMax) {
+            launch_slice(std::integral_constant<int, 6>{}, nm_tag, 0, M);
         } else if (8ULL * row_smem + extra_smem <= kSm121DefaultDynSmemMax) {
-            launch_slice(std::integral_constant<int, 8>{}, nm, 0, M);
+            launch_slice(std::integral_constant<int, 8>{}, nm_tag, 0, M);
+        } else if (4ULL * row_smem + extra_smem <= kSm121DefaultDynSmemMax) {
+            for (int64_t off = 0; off < M; off += 4) {
+                launch_slice(std::integral_constant<int, 4>{}, nm_tag, off, std::min<int64_t>(4, M - off));
+            }
+        } else if (2ULL * row_smem + extra_smem <= kSm121DefaultDynSmemMax) {
+            for (int64_t off = 0; off < M; off += 2) {
+                launch_slice(std::integral_constant<int, 2>{}, nm_tag, off, std::min<int64_t>(2, M - off));
+            }
         } else {
-            launch_slice(std::integral_constant<int, 4>{}, nm, 0, 4);
-            launch_slice(std::integral_constant<int, 4>{}, nm, 4, M - 4);
+            for (int64_t off = 0; off < M; ++off) {
+                launch_slice(std::integral_constant<int, 1>{}, nm_tag, off, 1);
+            }
         }
+    };
+
+    if (norm_mode == 0) {
+        dispatch_m(std::integral_constant<int, 0>{}, true);
+    } else if (norm_mode == 1) {
+        dispatch_m(std::integral_constant<int, 1>{}, false);
     } else {
-        constexpr auto nm = std::integral_constant<int, 2>{};
-        if (M == 1) {
-            launch_slice(std::integral_constant<int, 1>{}, nm, 0, 1);
-        } else if (M == 2) {
-            launch_slice(std::integral_constant<int, 2>{}, nm, 0, 2);
-        } else if (M <= 4) {
-            launch_slice(std::integral_constant<int, 4>{}, nm, 0, M);
-        } else if (8ULL * row_smem <= kSm121DefaultDynSmemMax) {
-            launch_slice(std::integral_constant<int, 8>{}, nm, 0, M);
-        } else {
-            launch_slice(std::integral_constant<int, 4>{}, nm, 0, 4);
-            launch_slice(std::integral_constant<int, 4>{}, nm, 4, M - 4);
-        }
+        dispatch_m(std::integral_constant<int, 2>{}, false);
     }
 }
 
