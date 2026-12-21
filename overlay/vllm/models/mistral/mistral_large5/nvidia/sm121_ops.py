@@ -529,6 +529,17 @@ def ensure_sm121_ops_loaded() -> bool:
         ) -> None:
             return None
 
+    if hasattr(torch.ops.m5nano_sm121, "moe_pack_w2_col"):
+        @torch.library.register_fake("m5nano_sm121::moe_pack_w2_col")
+        def _moe_pack_w2_col_fake(
+            dst_w2_col: torch.Tensor,
+            dst_w2_col_scale: torch.Tensor,
+            src_w2_row: torch.Tensor,
+            src_w2_scale: torch.Tensor,
+        ) -> None:
+            del dst_w2_col, dst_w2_col_scale, src_w2_row, src_w2_scale
+            return None
+
     if hasattr(torch.ops.m5nano_sm121, "tp2_3band_sum_rmsnorm_bf16"):
         @torch.library.register_fake("m5nano_sm121::tp2_3band_sum_rmsnorm_bf16")
         def _tp2_3band_sum_rmsnorm_bf16_fake(
@@ -1223,6 +1234,12 @@ def spark_native_kv_fp8_write_enabled() -> bool:
         "off",
         "OFF",
     )
+
+
+def spark_moe_relu2_sparse_w2_enabled() -> bool:
+    """Return True when Wave 5D ReLU^2-sparse column-major MoE W2 (`w2_col`) is enabled."""
+    val = os.environ.get("SPARK_M5_MOE_RELU2_SPARSE_W2", "1").strip().lower()
+    return val not in ("0", "off", "false", "no")
 
 
 def sm121_moe_banded_prep_w1(

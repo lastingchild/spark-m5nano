@@ -29,7 +29,10 @@ from vllm.model_executor.model_loader.reload.layerwise import (
     record_metadata_for_reloading,
 )
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
-from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import ensure_sm121_ops_loaded
+from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
+    ensure_sm121_ops_loaded,
+    spark_moe_relu2_sparse_w2_enabled,
+)
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 
@@ -72,32 +75,31 @@ def prepare_ml5_mxfp4_routed_experts(
     w13_weight_scale: torch.Tensor,
     w2_weight_scale: torch.Tensor,
 ) -> None:
-    """Copy transport-format MXFP4 into already allocated CuTe 6D MMA buffers.
+    """Copy transport-format MXFP4 into already allocated SM121 kernel buffers.
 
-    Weights are uint8 (E, N, K/2); scales are linear E8M0 uint8 (E, N, K/32).
-    CuTe scales have logical shape (32, 4, N/128, 4, K/128, E) over contiguous
-    physical storage (E, N/128, K/128, 32, 4, 4).
+    `w13` always uses CuTe 6D MMA scales `(32, 4, N/128, 4, K/128, E)`.
+    `w2` uses either Wave 5D `w2_col` (`w2_weight` `[E, N, K/2]`, `w2_weight_scale`
+    3D contiguous `[E, N/32, K]`, 0 B extra steady-state VRAM) or CuTe 6D MMA layout.
     """
-    pairs = (
-        (
-            layer.get_parameter("w13_weight"),
-            layer.get_parameter("w13_weight_scale"),
-            w13_weight,
-            w13_weight_scale,
-        ),
-        (
-            layer.get_parameter("w2_weight"),
-            layer.get_parameter("w2_weight_scale"),
-            w2_weight,
-            w2_weight_scale,
-        ),
-    )
+    dest_w13 = layer.get_parameter("w13_weight")
+    dest_w13_scale = layer.get_parameter("w13_weight_scale")
+    dest_w2 = layer.get_parameter("w2_weight")
+    dest_w2_scale = layer.get_parameter("w2_weight_scale")
     assert (
         w13_weight.ndim == w2_weight.ndim == 3
         and w13_weight.shape[1] == w2_weight.shape[2] * 2
         and w2_weight.shape[1] == w13_weight.shape[2] * 2
     ), "MXFP4 transport must contain matching non-gated w1 and w2 projections"
-    for destination, destination_scale, weight, scale in pairs:
+    w2_is_col = isinstance(dest_w2_scale, torch.Tensor) and dest_w2_scale.ndim == 3
+    cute_pairs = (
+        ((dest_w13, dest_w13_scale, w13_weight, w13_weight_scale),)
+        if w2_is_col
+        else (
+            (dest_w13, dest_w13_scale, w13_weight, w13_weight_scale),
+            (dest_w2, dest_w2_scale, w2_weight, w2_weight_scale),
+        )
+    )
+    for destination, destination_scale, weight, scale in cute_pairs:
         assert isinstance(destination, torch.Tensor), "Missing packed MXFP4 weight"
         assert isinstance(destination_scale, torch.Tensor), "Missing CuTe scales"
         assert weight.ndim == 3 and scale.ndim == 3, (
@@ -134,12 +136,56 @@ def prepare_ml5_mxfp4_routed_experts(
             weight.shape[1],
             weight.shape[2] // 16,
         ), "Expected one E8M0 scale per 32 unpacked weight elements"
-    for destination, destination_scale, weight, scale in pairs:
+
+    if w2_is_col:
+        assert isinstance(dest_w2, torch.Tensor) and isinstance(
+            dest_w2_scale, torch.Tensor
+        ), "Missing w2_col destination buffers"
+        assert w2_weight.ndim == 3 and w2_weight_scale.ndim == 3, (
+            "MXFP4 w2 transport requires stacked weights and linear block scales"
+        )
+        assert all(
+            tensor.dtype == torch.uint8
+            for tensor in (dest_w2, dest_w2_scale, w2_weight, w2_weight_scale)
+        ), "w2_col weights and E8M0 scales must remain uint8 bytes"
+        assert all(
+            tensor.device == dest_w2.device
+            for tensor in (dest_w2_scale, w2_weight, w2_weight_scale)
+        ), "Move transport w2 weights and scales to the destination device first"
+        experts, inter_dst, packed_hidden_dst = dest_w2.shape
+        hidden_dst = packed_hidden_dst * 2
+        assert dest_w2.is_contiguous() and dest_w2_scale.is_contiguous(), (
+            "w2_col and w2_col_scale must be contiguous 3D buffers"
+        )
+        assert dest_w2_scale.shape == (
+            experts,
+            inter_dst // 32,
+            hidden_dst,
+        ), "w2_col_scale must have shape (E, N/32, K)"
+        assert (
+            w2_weight.shape[0] == experts
+            and w2_weight.shape[1] <= hidden_dst
+            and w2_weight.shape[2] * 2 <= inter_dst
+            and w2_weight.shape[2] % 16 == 0
+        ), "MXFP4 w2 transport shard does not fit the allocated w2_col buffer"
+        assert w2_weight_scale.shape == (
+            experts,
+            w2_weight.shape[1],
+            w2_weight.shape[2] // 16,
+        ), "Expected one E8M0 w2 scale per 32 unpacked weight elements"
+
+    for destination, destination_scale, weight, scale in cute_pairs:
         if destination.shape != weight.shape:
             destination.zero_()
         destination[:, : weight.shape[1], : weight.shape[2]].copy_(weight)
         _copy_linear_scales_to_mma(
             destination_scale, scale, destination.shape[1], destination.shape[2] // 16
+        )
+
+    if w2_is_col:
+        src_w2_c = w2_weight if w2_weight.is_contiguous() else w2_weight.contiguous()
+        torch.ops.m5nano_sm121.moe_pack_w2_col(
+            dest_w2, dest_w2_scale, src_w2_c, w2_weight_scale
         )
 
 
@@ -288,21 +334,42 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
         hidden = self.moe.hidden_dim
         intermediate = self.moe.intermediate_size_per_partition
         w13_shape = (experts, intermediate, hidden // 2)
-        w2_shape = (experts, hidden, intermediate // 2)
         if w13_weight.shape != w13_shape:
             replace_parameter(layer, "w13_weight", w13_weight.new_empty(w13_shape))
-        if w2_weight.shape != w2_shape:
-            replace_parameter(layer, "w2_weight", w2_weight.new_empty(w2_shape))
         replace_parameter(
             layer,
             "w13_weight_scale",
             _empty_mma_scales(w13_weight_scale, intermediate, hidden // 32),
         )
-        replace_parameter(
-            layer,
-            "w2_weight_scale",
-            _empty_mma_scales(w2_weight_scale, hidden, intermediate // 32),
+        use_w2_col = (
+            spark_moe_relu2_sparse_w2_enabled()
+            and w2_weight.is_cuda
+            and hasattr(torch.ops.m5nano_sm121, "moe_pack_w2_col")
         )
+        if use_w2_col:
+            w2_col_shape = (experts, intermediate, hidden // 2)
+            if (
+                w2_weight.is_contiguous()
+                and w2_weight.shape == (experts, hidden, intermediate // 2)
+            ):
+                # Reuse existing storage in-place (<= 24 MiB chunk staging, 0 B steady-state extra VRAM).
+                replace_parameter(layer, "w2_weight", w2_weight.view(w2_col_shape))
+            else:
+                replace_parameter(layer, "w2_weight", w2_weight.new_empty(w2_col_shape))
+            replace_parameter(
+                layer,
+                "w2_weight_scale",
+                w2_weight_scale.new_empty((experts, intermediate // 32, hidden)),
+            )
+        else:
+            w2_shape = (experts, hidden, intermediate // 2)
+            if w2_weight.shape != w2_shape:
+                replace_parameter(layer, "w2_weight", w2_weight.new_empty(w2_shape))
+            replace_parameter(
+                layer,
+                "w2_weight_scale",
+                _empty_mma_scales(w2_weight_scale, hidden, intermediate // 32),
+            )
         prepare_ml5_mxfp4_routed_experts(
             layer, w13_weight, w2_weight, w13_weight_scale, w2_weight_scale
         )
