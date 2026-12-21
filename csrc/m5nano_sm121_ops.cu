@@ -2480,7 +2480,7 @@ M5_DEVICE uint32_t m5_smem_u32(const void* p) noexcept {
 
 M5_DEVICE float m5_fadd_rn(float x, float y) noexcept {
 #if defined(__CUDA_ARCH__)
-    return m5_fadd_rn(x, y);
+    return __fadd_rn(x, y);
 #else
     return x + y;
 #endif
@@ -2517,6 +2517,10 @@ M5_DEVICE void m5_cp_async16_cg_pol(uint32_t dst_smem, const void* src_gmem, boo
     (void)pol;
 #endif
 }
+
+M5_DEVICE void m5_cp_async_commit() noexcept;
+template <int N>
+M5_DEVICE void m5_cp_async_wait() noexcept;
 
 M5_DEVICE void m5_mbar_init(uint64_t* m, uint32_t cnt) noexcept {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -2600,6 +2604,7 @@ M5_DEVICE float4 m5_ldg_cg_f4(const float4* p, uint64_t pol) noexcept {
         "ld.global.cg.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
         : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w)
         : "l"(p), "l"(pol)
+        : "memory"
     );
     return r;
 #else
@@ -2692,10 +2697,10 @@ __global__ void sm121_moe_count_sliced_and_quant_kernel(
     }
 
     // Deduplicate expert IDs per token so per-slice histogram matches sorted scatter 1:1.
+    __shared__ uint32_t seen[kMoeMaxTopK];
     if (tid == 0U) {
         const uint32_t s = (n_slices <= 1U) ? 0U : (t / slice_len);
         uint32_t* cnt_base = slice_exp_counts + static_cast<size_t>(s) * num_experts;
-        uint32_t seen[kMoeMaxTopK];
         uint32_t n_seen = 0U;
         const size_t row_base = static_cast<size_t>(t) * topk;
         for (uint32_t k = 0U; k < topk && k < kMoeMaxTopK; ++k) {
@@ -2888,7 +2893,7 @@ __global__ void __launch_bounds__(256) sm121_moe_tma_build_plan_kernel(
 }
 
 template <typename IdT>
-__global__ void __launch_bounds__(256, 4) sm121_moe_scatter_sorted_kernel(
+__global__ void __launch_bounds__(128, 2) sm121_moe_scatter_sorted_kernel(
     const IdT* __restrict__ topk_ids,
     const float* __restrict__ topk_weights,
     uint32_t num_tokens,
@@ -2904,6 +2909,8 @@ __global__ void __launch_bounds__(256, 4) sm121_moe_scatter_sorted_kernel(
     uint32_t* __restrict__ zero_toks,
     uint32_t* __restrict__ n_zero_toks
 ) {
+    __shared__ uint32_t s_ex[128][kMoeMaxTopK];
+    __shared__ float s_wt[128][kMoeMaxTopK];
     const uint32_t tok = blockIdx.x * blockDim.x + threadIdx.x;
     if (tok >= num_tokens) return;
 
@@ -2913,8 +2920,8 @@ __global__ void __launch_bounds__(256, 4) sm121_moe_scatter_sorted_kernel(
         tickets[ltok] = 0U;
     }
 
-    uint32_t ex[kMoeMaxTopK];
-    float wt[kMoeMaxTopK];
+    uint32_t* ex = s_ex[threadIdx.x];
+    float* wt = s_wt[threadIdx.x];
     uint32_t nvalid = 0U;
     const size_t row_base = static_cast<size_t>(tok) * topk;
     for (uint32_t k = 0U; k < topk && k < kMoeMaxTopK; ++k) {
@@ -3600,6 +3607,9 @@ __global__ void __launch_bounds__(512, 1) sm121_moe_tma_w2_band_kernel(
                 }
                 empty_sweeps = 0;
                 rem_mask &= ~ready_mask;
+                // Ensure all 32 lanes (not just lanes 0..3 that polled ld.acquire.gpu)
+                // observe prior-slot band_fp32 stores before reading acc_f4.
+                m5_fence_acq_rel_gpu();
                 uint32_t rel_mask = 0U;
 
                 #pragma unroll
@@ -4022,7 +4032,7 @@ bool try_launch_moe_tma_prep_and_w1(
         n_zero_ptr
     );
 
-    sm121_moe_scatter_sorted_kernel<IdT><<<(M + 255U) / 256U, 256, 0, st>>>(
+    sm121_moe_scatter_sorted_kernel<IdT><<<(M + 127U) / 128U, 128, 0, st>>>(
         topk_ids.data_ptr<IdT>(),
         topk_weights.data_ptr<float>(),
         M, E, topk, n_slices, slice_len,

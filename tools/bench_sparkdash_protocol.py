@@ -37,6 +37,43 @@ from typing import Any
 DEFAULT_MODEL = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
 
 
+def _read_env_local() -> dict[str, str]:
+    vals: dict[str, str] = {}
+    env_local = Path(__file__).resolve().parents[1] / ".env.local"
+    if env_local.is_file():
+        for raw_line in env_local.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            vals[k.strip()] = v.strip().strip('"').strip("'")
+    return vals
+
+
+def default_cool_nodes() -> list[str]:
+    if env_nodes := os.environ.get("SPARK_COOL_NODES"):
+        raw = env_nodes.strip()
+        if raw.lower() in ("none", "off", "0", "false"):
+            return []
+        return [x.strip() for x in raw.split(",") if x.strip()]
+    local_env = _read_env_local()
+    nodes: list[str] = []
+    for key in ("HEAD", "WORKER"):
+        val = (os.environ.get(key) or local_env.get(key) or "").strip()
+        if val and val not in nodes:
+            nodes.append(val)
+    return nodes if nodes else ["local"]
+
+
+def resolve_cool_nodes(raw: str) -> list[str]:
+    s = raw.strip()
+    if not s:
+        return default_cool_nodes()
+    if s.lower() in ("none", "off", "0", "false"):
+        return []
+    return [x.strip() for x in s.split(",") if x.strip()]
+
+
 def default_api_url() -> str:
     if url := os.environ.get("SPARK_M5_API_URL"):
         return url
@@ -644,7 +681,7 @@ def main() -> None:
     )
     ap.add_argument("--cooldown-s", type=float, default=15.0, help="Timed cooldown (s) between steps/heavy repeats (0 to disable)")
     ap.add_argument("--phase-cooldown-s", type=float, default=30.0, help="Timed cooldown (s) between decode and prefill phases")
-    ap.add_argument("--cool-nodes", default="", help="Comma-separated SSH hosts (or 'local') for active GPU/CPU thermal gating")
+    ap.add_argument("--cool-nodes", default="", help="Comma-separated SSH hosts (or 'local', 'none' to disable) for active GPU/CPU thermal gating; defaults to HEAD,WORKER from .env.local or 'local'")
     ap.add_argument("--max-gpu-temp", type=float, default=60.0, help="Target max GPU temp (C) when --cool-nodes is set")
     ap.add_argument("--max-cpu-temp", type=float, default=70.0, help="Target max CPU thermal_zone temp (C) when --cool-nodes is set")
     ap.add_argument("--cool-poll-s", type=float, default=3.0, help="Polling interval (s) for thermal-gated cooldown")
@@ -653,7 +690,7 @@ def main() -> None:
     ap.add_argument("--out", default="", help="Optional JSON output path")
     args = ap.parse_args()
 
-    cool_nodes = [x.strip() for x in args.cool_nodes.split(",") if x.strip()]
+    cool_nodes = resolve_cool_nodes(args.cool_nodes)
     cooldown = CooldownConfig(
         cooldown_s=args.cooldown_s,
         phase_cooldown_s=args.phase_cooldown_s,

@@ -20,7 +20,13 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bench_sparkdash_protocol import DEFAULT_MODEL, CooldownConfig, default_api_url, wait_cooldown
+from bench_sparkdash_protocol import (
+    DEFAULT_MODEL,
+    CooldownConfig,
+    default_api_url,
+    resolve_cool_nodes,
+    wait_cooldown,
+)
 
 DEFAULT_TOP_LOGPROBS = 20
 
@@ -372,7 +378,7 @@ def _add_collect_args(parser: argparse.ArgumentParser, out_required: bool = True
     parser.add_argument(
         "--cool-nodes",
         default="",
-        help="Comma-separated SSH hosts to thermally gate (e.g. head,worker)",
+        help="Comma-separated SSH hosts to thermally gate ('none' to disable; defaults to HEAD,WORKER from .env.local or 'local')",
     )
     parser.add_argument("--max-gpu-temp", type=float, default=60.0)
     parser.add_argument("--max-cpu-temp", type=float, default=70.0)
@@ -381,7 +387,7 @@ def _add_collect_args(parser: argparse.ArgumentParser, out_required: bool = True
 
 
 def _build_cooldown(args: argparse.Namespace) -> CooldownConfig | None:
-    cool_nodes = [n.strip() for n in args.cool_nodes.split(",") if n.strip()]
+    cool_nodes = resolve_cool_nodes(args.cool_nodes)
     if not cool_nodes:
         return None
     return CooldownConfig(
