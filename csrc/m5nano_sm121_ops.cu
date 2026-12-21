@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // spark-m5nano: Native SM121 (DGX Spark GB10, sm_121a) CUDA Custom Ops for vLLM
 //   1. m5nano_sm121::moe_mxfp4_forward       (Non-gated MXFP4 x MXFP8 Clamped-ReLU^2 Routed MoE, 100% CUDA-Graph safe)
 //   2. m5nano_sm121::cake_gdp_mtp            (Fused 1-launch Register-Resident J=3 Gated DeltaProduct Decode / MTP / CopyVerify)

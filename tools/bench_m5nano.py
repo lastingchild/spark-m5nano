@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Standard TP=2 benchmark & verification suite for spark-m5nano (NemoChonk-Nano-95B-A7B-Preview).
 
 Measures via streaming SSE + vLLM `/metrics`:

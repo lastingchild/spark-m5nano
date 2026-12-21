@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Quantitative quality gate for Mistral 5 Nano (greedy text + logprobs + bounded KL/PPL diff).
 
 Usage:

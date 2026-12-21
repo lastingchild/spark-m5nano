@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """GPU regression verifier for Wave 3E (`sparse_mqa.py` cold-dense unified-pool slot mapping).
 
 Reproduces the exact unified `BLHNC` hybrid KV-pool geometry where:

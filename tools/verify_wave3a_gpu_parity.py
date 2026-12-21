@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """On-device SM121 GPU parity and micro-benchmark gate for Wave 3A prefill optimizations.
 
 Verifies:

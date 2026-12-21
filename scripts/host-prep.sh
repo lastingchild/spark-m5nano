@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 # Prepare a headless NVIDIA DGX Spark (GB10 UMA) host for spark-ernie55 TP2 serving.
 #
 # Reclaims ~1.5+ GiB of host RAM headroom and prevents false-positive memguard kills:

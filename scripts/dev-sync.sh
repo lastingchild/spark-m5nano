@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 # Fast dev-loop sync: rsync Python overlay files to Spark nodes' ~/vllm-m5nano-dev/vllm
 # (used with DEV_TREE=1 in tp2.sh). First run seeds ~/vllm-m5nano-dev from the image.
 #   scripts/dev-sync.sh [node ...]

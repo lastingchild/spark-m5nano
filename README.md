@@ -122,15 +122,21 @@ python3 tools/quality_gate.py collect --url http://<api-host>:8000 --max-tokens 
 ```text
 spark-m5nano/
 ├── Dockerfile              # Multi-stage build atop spark-ernie55:8f3312602 (sparknet v0.9.4 + mistral-common 2.0.0rc1 + SM121 ops)
-├── LICENSE                 # Apache-2.0
-├── NOTICE                  # Upstream attributions
+├── LICENSE                 # Apache-2.0 (upstream / third-party code)
+├── LICENSE-MITNC-1.0       # MIT + NO CLAUDE License (first-party code, kernels, scripts, tools, docs)
+├── NOTICE                  # Upstream attributions & licensing scope
 ├── csrc/                   # Native SM121 (sm_121a) C++/CUDA custom ops (m5nano_sm121_ops.cu)
 ├── overlay/                # vLLM Python overlay (Mistral Large 5 model, B12x MXFP8, MTPSpeculator BF16 rescore & tail-copy)
-├── scripts/                # build.sh, tp2.sh, dev-sync.sh, host-prep.sh, memguard.sh, memguard-start.sh
-├── tools/                  # bench_sparkdash_protocol.py, bench_m5nano.py, quality_gate.py
+├── scripts/                # build.sh, tp2.sh, tp1.sh, dev-sync.sh, host-prep.sh, memguard.sh, memguard-start.sh
+├── tools/                  # bench_sparkdash_protocol.py, bench_m5nano.py, quality_gate.py, verify_wave*_gpu_parity.py
 └── docs/                   # Engine development log (README.md, model.md, kernel-map.md, overlay.md, rejected.md, sessions/)
 ```
 
 ## License & Attribution
 
-Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for upstream attributions (`lastingchild/spark-ernie55`, `christopherowen/dgx-spark-networking`, `vllm-project/vllm`, `mistralai/NemoChonk-Nano-95B-A7B-Preview`).
+This repository uses a mixed licensing structure to respect upstream licenses:
+
+- **First-party code, SM121 kernels, scripts, tools, and documentation** (marked with `SPDX-License-Identifier: LicenseRef-MITNC-1.0`) are licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE-MITNC-1.0) -- a source-available license that grants MIT-style permissions to everyone except Anthropic, PBC and its affiliates/models. Using the Claude Code CLI solely as a local harness with non-Anthropic third-party or self-hosted models (without sending the code to Anthropic APIs/servers) is explicitly permitted.
+- **Third-party / upstream code, packaging recipes, and patches** (`Dockerfile`, `overlay/vllm/` upstream base & modifications, `patches/sparknet-v0.9.4-multicta.patch`) remain under their original licenses ([Apache License 2.0](LICENSE), MIT, BSD-3-Clause).
+
+See [NOTICE](NOTICE) for full upstream attributions (`lastingchild/spark-ernie55`, `christopherowen/spark-ds41f`, `christopherowen/dgx-spark-networking`, `vllm-project/vllm`, `mistralai/NemoChonk-Nano-95B-A7B-Preview`, `flashinfer-ai/flashinfer`) and licensing scope details.

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 # Serve Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`) at TP=1 on a single DGX Spark.
 #   scripts/tp1.sh up [image] [extra serve args...]
 #   scripts/tp1.sh down | logs | status | guard [steady|stop]

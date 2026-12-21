@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Wave 4E GPU parity, zero-spill, CUDA-graph, and microbenchmark verifier.
 
 Run inside the container on DGX Spark GB10 (`sm_121a`) after `python3 /workspace/csrc/build_ops.py`:

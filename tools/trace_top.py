@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """GPU kernel time by name from a torch profiler trace (vLLM --profiler-config torch).
 
     trace_top.py <trace.json[.gz]> [--top 40] [--steps N]

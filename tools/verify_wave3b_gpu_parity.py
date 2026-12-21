@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """On-device SM121 GPU parity, CUDA-Graph safety, and micro-benchmark verifier for Wave 3B.
 
 Checks:

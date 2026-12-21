@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Profile one prefill or decode run on a vLLM server started with --profiler-config torch.
 
     profile_run.py --mode prefill [--words 2700] [--concurrency 1]

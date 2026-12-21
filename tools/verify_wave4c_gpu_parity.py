@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """On-device GPU parity, zero-spill, 2-rank dual-stream overlap, and timing verifier for Wave 4C.
 
 Verifies on live SM121 (`sm_121a`) hardware:

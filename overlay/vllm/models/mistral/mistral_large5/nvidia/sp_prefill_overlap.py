@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright 2026 Seoul Information Evaluation Co., Ltd.
 """Wave 4C: TP=2 128-row-aligned Sequence-Parallel WideResidual & 40-block RoCE overlap.
 
 Eliminates the two dominant 16K prefill bottlenecks on 2x DGX Spark GB10 (SM121 +

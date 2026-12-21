@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Offline CUDA kernel register-spill and resource-usage checker for sm_121a.
 
 Inspects compiled `.cubin` artifacts (e.g., TileLang or Triton caches) using
@@ -8,7 +9,7 @@ exceeds `--max-spills` bytes of stack/local spill memory.
 
 Examples:
     # Check local TileLang cache
-    python3 tools/check_spills.py /home/kt/.cache/spark-m5nano-jit/tilelang --max-spills 0
+    python3 tools/check_spills.py $HOME/.cache/spark-m5nano-jit/tilelang --max-spills 0
 
     # Check only vocab / sampling / oneshot kernels inside running container
     python3 tools/check_spills.py /root/.cache/tilelang --docker m5nano-tp2 \\

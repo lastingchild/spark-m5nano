@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Standalone benchmark reproducing the sparkDash PrefillBench & DecodeBench protocols.
 
 Aligned with `spark-ernie55/tools/bench_sparkdash_protocol.py` for Mistral 5 Nano.

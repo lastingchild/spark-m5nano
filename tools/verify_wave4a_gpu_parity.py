@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """On-device GPU parity and zero-spill verifier for spark-m5nano Wave 4A.
 
 Verifies on live SM121 (`sm_121a`) hardware:

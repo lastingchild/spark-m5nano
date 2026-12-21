@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright 2026 Seoul Information Evaluation Co., Ltd.
 """C=1 1-Split Dynamic Y-Tree speculative verification, exact-screen small-M combiners,
 and hybrid state compactor for Mistral Large 5 (`NemoChonk-Nano-95B-A7B-Preview`).
 

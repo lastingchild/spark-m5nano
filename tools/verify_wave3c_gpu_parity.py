@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """GPU parity verifier for spark-m5nano Wave 3C SM121 kernels and Y-Tree top-k compaction.
 
 Verifies on live SM121 hardware:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """Offline AOT compiler and zero-spill verifier for spark-m5nano SM121 ops (`m5nano_sm121_ops.so`)."""
 
 import os

@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# SPDX-FileCopyrightText: Copyright 2026 Seoul Information Evaluation Co., Ltd.
 """SM121 (DGX Spark GB10, sm_121a) native CUDA custom op loader and wrappers."""
 
 import os

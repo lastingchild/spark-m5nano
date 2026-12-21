@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 # Build the spark-m5nano Docker image locally or on a remote DGX Spark node.
 #   scripts/build.sh [local|<ssh-node>] [--sync-to <ssh-peer>] [--base-image <tag>]
 # Defaults: node = HEAD from .env.local (or local if unset).

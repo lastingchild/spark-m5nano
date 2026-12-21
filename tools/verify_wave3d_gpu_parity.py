@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 """GPU parity and zero-allocation verifier for spark-m5nano Wave 3D SM121 4-head DSA indexer.
 
 Verifies on live SM121 hardware:
