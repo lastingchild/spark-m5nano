@@ -432,6 +432,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.speculative_config is not None
             else None
         )
+        self._copy_multi_max_drafts = int(
+            os.environ.get("SPARK_M5_COPY_MULTI_MAX_DRAFTS", "15")
+        )
+        self._copy_multi_min_reqs = max(
+            2, int(os.environ.get("SPARK_M5_COPY_MULTI_MIN_REQS", "4"))
+        )
         if copy_drafts is not None and self.speculator is not None:
             self.copy_drafter = CopyDrafter(
                 copy_drafts,
@@ -6123,6 +6129,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         input_batch.idx_mapping, draft_tokens, confidences
                     )
                 )
+                copy_cap = getattr(self, "_copy_multi_max_drafts", 0)
+                if (
+                    copy_cap > 0
+                    and input_batch.num_reqs
+                    >= getattr(self, "_copy_multi_min_reqs", 4)
+                    and confidences is not None
+                    and confidences.shape[1] > copy_cap
+                ):
+                    # Bound C>=4 batch verification to <= 16 tokens/req so 8*16 = 128
+                    # stays inside Wave 4D-1 unified M<=128 tiled MoE dispatch and one
+                    # copy-heavy request never forces 7 peer requests onto CSR GEMM.
+                    confidences[: input_batch.num_reqs, copy_cap:].zero_()
+                    if (
+                        planned_confidences is not None
+                        and planned_confidences is not confidences
+                        and planned_confidences.shape[1] > copy_cap
+                    ):
+                        planned_confidences[: input_batch.num_reqs, copy_cap:].zero_()
                 if self.ytree_manager is not None:
                     self.ytree_manager.mask_copy_overrides(
                         input_batch.idx_mapping, self.copy_drafter.int_state

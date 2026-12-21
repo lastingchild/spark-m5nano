@@ -38,7 +38,7 @@ namespace {
 #define M5_HD __host__ __device__ __forceinline__
 
 constexpr uint32_t kMoeDecodeMaxTokens = 32U;
-constexpr uint32_t kMoeTiledDecodeMaxTokens = 64U;
+constexpr uint32_t kMoeTiledDecodeMaxTokens = 128U;
 constexpr uint32_t kMoeTiledTileM = 16U;
 constexpr uint32_t kMoeMaxExperts = 2048U;
 constexpr uint32_t kMoeMaxTopK = 32U;
@@ -65,15 +65,43 @@ inline uint32_t moe_csr_batches() noexcept {
 }
 
 inline bool moe_sparse_m8_enabled() noexcept {
-    static const bool enabled = []() {
-        const char* env = std::getenv("SPARK_M5_MOE_SPARSE_M8");
-        if (env == nullptr || env[0] == '\0') return true;
-        if (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 || std::strcmp(env, "OFF") == 0) {
-            return false;
-        }
-        return true;
-    }();
-    return enabled;
+    const char* env = std::getenv("SPARK_M5_MOE_SPARSE_M8");
+    if (env == nullptr || env[0] == '\0') return true;
+    if (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 ||
+        std::strcmp(env, "OFF") == 0 || std::strcmp(env, "false") == 0 ||
+        std::strcmp(env, "False") == 0) {
+        return false;
+    }
+    return true;
+}
+
+inline uint32_t moe_tiled_max_m() noexcept {
+    const char* env = std::getenv("SPARK_M5_MOE_TILED_MAX_M");
+    if (env == nullptr || env[0] == '\0') return kMoeTiledDecodeMaxTokens;
+    const long v = std::strtol(env, nullptr, 10);
+    if (v <= 8L) return 8U;
+    if (v >= static_cast<long>(kMoeTiledDecodeMaxTokens)) return kMoeTiledDecodeMaxTokens;
+    return static_cast<uint32_t>(v);
+}
+
+inline uint32_t moe_tile8_max_m() noexcept {
+    const char* env = std::getenv("SPARK_M5_MOE_TILE8_MAX_M");
+    if (env == nullptr || env[0] == '\0') return 48U;
+    const long v = std::strtol(env, nullptr, 10);
+    if (v <= 8L) return 8U;
+    if (v >= 64L) return 64U;
+    return static_cast<uint32_t>(v);
+}
+
+inline bool dsa_indexer_4h_bm64_enabled() noexcept {
+    const char* env = std::getenv("SPARK_M5_INDEXER_4H_BM64");
+    if (env == nullptr || env[0] == '\0') return true;
+    if (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 ||
+        std::strcmp(env, "OFF") == 0 || std::strcmp(env, "false") == 0 ||
+        std::strcmp(env, "False") == 0) {
+        return false;
+    }
+    return true;
 }
 
 M5_DEVICE float bf16_u16_to_f32(uint16_t b) noexcept {
@@ -740,7 +768,7 @@ __global__ void __launch_bounds__(128, 2) sm121_moe_tc_grouped_w2_kernel(
 
 // Wave 3B-1 (Stage 7 M1~M4): Co-scheduled 512-thread parallel tile planner + multi-SM BF16->MXFP8 input quant,
 // division-free SMEM loads, cnt <= 8 sparse-tile fast path, and __launch_bounds__(128, 3) occupancy for M <= 64.
-template <typename IdT, bool kQuantizeBf16>
+template <typename IdT, bool kQuantizeBf16, uint32_t kTileM = 16U>
 __global__ void __launch_bounds__(512, 2) sm121_moe_group_tiles_quant_kernel(
     const uint16_t* __restrict__ in_bf16,
     const IdT* __restrict__ topk_ids,
@@ -829,8 +857,10 @@ __global__ void __launch_bounds__(512, 2) sm121_moe_group_tiles_quant_kernel(
 
     for (uint32_t base_e = 0U; base_e < num_experts; base_e += 512U) {
         const uint32_t e = base_e + tid;
+        static_assert(kTileM == 8U || kTileM == 16U, "kTileM must be 8 or 16");
+        constexpr uint32_t kTileShift = (kTileM == 8U) ? 3U : 4U;
         const uint32_t c = (e < num_experts) ? s_count[e] : 0U;
-        const uint32_t nt = (c + kMoeTiledTileM - 1U) >> 4;
+        const uint32_t nt = (c + kTileM - 1U) >> kTileShift;
         uint32_t sc = c;
         uint32_t st = nt;
         #pragma unroll
@@ -881,10 +911,10 @@ __global__ void __launch_bounds__(512, 2) sm121_moe_group_tiles_quant_kernel(
             const uint32_t tbase = s_woff_t[wid] + st - nt;
             s_next[e] = first;
             for (uint32_t m = 0U; m < nt; ++m) {
-                const uint32_t off = m << 4;
+                const uint32_t off = m << kTileShift;
                 out_tile_eid[tbase + m] = e;
                 out_tile_start[tbase + m] = first + off;
-                out_tile_cnt[tbase + m] = ((c - off) < kMoeTiledTileM) ? (c - off) : kMoeTiledTileM;
+                out_tile_cnt[tbase + m] = ((c - off) < kTileM) ? (c - off) : kTileM;
             }
         }
         __syncthreads();
@@ -2439,7 +2469,7 @@ void launch_moe_mxfp4_typed(
     auto* inter_sc_ptr = ws.inter_scale.data_ptr<uint8_t>();
     auto* slot_w2_ptr = ws.slot_w2.data_ptr<float>();
 
-    if (moe_sparse_m8_enabled() && M <= kMoeTiledDecodeMaxTokens) {
+    if (moe_sparse_m8_enabled() && M <= moe_tiled_max_m()) {
         auto* num_tiles_d = reinterpret_cast<uint32_t*>(ws.decode_num_tiles.data_ptr<int32_t>());
         auto* tile_eid_d = reinterpret_cast<uint32_t*>(ws.decode_tile_eid.data_ptr<int32_t>());
         auto* tile_start_d = reinterpret_cast<uint32_t*>(ws.decode_tile_start.data_ptr<int32_t>());
@@ -2447,32 +2477,33 @@ void launch_moe_mxfp4_typed(
         auto* sorted_tok_d = reinterpret_cast<uint32_t*>(ws.decode_sorted_tok.data_ptr<int32_t>());
         auto* sorted_slot_d = reinterpret_cast<uint32_t*>(ws.decode_sorted_slot.data_ptr<int32_t>());
 
-        const uint32_t total_b32 = M * (K >> 5);
-        const uint32_t quant_ctas = input_is_bf16 ? std::min<uint32_t>(47U, (total_b32 + 15U) >> 4) : 0U;
-        if (input_is_bf16) {
-            sm121_moe_group_tiles_quant_kernel<IdT, true><<<1U + quant_ctas, 512, 0, st>>>(
-                reinterpret_cast<const uint16_t*>(hidden_states.data_ptr()),
-                ids_ptr, M, K, E, topk,
-                ws.lat_fp8.data_ptr<uint8_t>(), ws.lat_scale.data_ptr<uint8_t>(),
-                num_tiles_d, tile_eid_d, tile_start_d, tile_cnt_d, sorted_tok_d, sorted_slot_d
-            );
-        } else {
-            sm121_moe_group_tiles_quant_kernel<IdT, false><<<1U, 512, 0, st>>>(
-                nullptr,
-                ids_ptr, M, K, E, topk,
-                nullptr, nullptr,
-                num_tiles_d, tile_eid_d, tile_start_d, tile_cnt_d, sorted_tok_d, sorted_slot_d
-            );
-        }
-
-        const uint32_t total_routes = M * topk;
-        const uint32_t max_tiles = std::min<uint32_t>(total_routes, E + (total_routes >> 4));
-        const dim3 grid_w1((N + 63U) / 64U, max_tiles, 1U);
-        const dim3 grid_w2((K + 31U) / 32U, max_tiles, 1U);
         const size_t row_w1 = static_cast<size_t>(K) + (K >> 5);
         const size_t row_w2 = static_cast<size_t>(N) + (N >> 5);
+        const bool use_tile8 = (M <= moe_tile8_max_m()) && ((8ULL * row_w2) <= 76ULL * 1024ULL);
 
-        if (M <= 8U) {
+        const uint32_t total_b32 = M * (K >> 5);
+        const uint32_t quant_ctas = input_is_bf16 ? std::min<uint32_t>(47U, (total_b32 + 15U) >> 4) : 0U;
+        if (use_tile8) {
+            if (input_is_bf16) {
+                sm121_moe_group_tiles_quant_kernel<IdT, true, 8U><<<1U + quant_ctas, 512, 0, st>>>(
+                    reinterpret_cast<const uint16_t*>(hidden_states.data_ptr()),
+                    ids_ptr, M, K, E, topk,
+                    ws.lat_fp8.data_ptr<uint8_t>(), ws.lat_scale.data_ptr<uint8_t>(),
+                    num_tiles_d, tile_eid_d, tile_start_d, tile_cnt_d, sorted_tok_d, sorted_slot_d
+                );
+            } else {
+                sm121_moe_group_tiles_quant_kernel<IdT, false, 8U><<<1U, 512, 0, st>>>(
+                    nullptr,
+                    ids_ptr, M, K, E, topk,
+                    nullptr, nullptr,
+                    num_tiles_d, tile_eid_d, tile_start_d, tile_cnt_d, sorted_tok_d, sorted_slot_d
+                );
+            }
+
+            const uint32_t total_routes = M * topk;
+            const uint32_t max_tiles = std::min<uint32_t>(total_routes, E + (total_routes >> 3));
+            const dim3 grid_w1((N + 63U) / 64U, max_tiles, 1U);
+            const dim3 grid_w2((K + 31U) / 32U, max_tiles, 1U);
             const size_t smem_w1 = std::max<size_t>(8ULL * row_w1, 8ULL * 65ULL * sizeof(float));
             const size_t smem_w2 = 8ULL * row_w2;
             sm121_moe_tc_tiled_w1_kernel<8U><<<grid_w1, 128, smem_w1, st>>>(
@@ -2484,6 +2515,26 @@ void launch_moe_mxfp4_typed(
                 sorted_slot_d, w2_ptr, w2_sc_ptr, K, N, slot_w2_ptr
             );
         } else {
+            if (input_is_bf16) {
+                sm121_moe_group_tiles_quant_kernel<IdT, true, 16U><<<1U + quant_ctas, 512, 0, st>>>(
+                    reinterpret_cast<const uint16_t*>(hidden_states.data_ptr()),
+                    ids_ptr, M, K, E, topk,
+                    ws.lat_fp8.data_ptr<uint8_t>(), ws.lat_scale.data_ptr<uint8_t>(),
+                    num_tiles_d, tile_eid_d, tile_start_d, tile_cnt_d, sorted_tok_d, sorted_slot_d
+                );
+            } else {
+                sm121_moe_group_tiles_quant_kernel<IdT, false, 16U><<<1U, 512, 0, st>>>(
+                    nullptr,
+                    ids_ptr, M, K, E, topk,
+                    nullptr, nullptr,
+                    num_tiles_d, tile_eid_d, tile_start_d, tile_cnt_d, sorted_tok_d, sorted_slot_d
+                );
+            }
+
+            const uint32_t total_routes = M * topk;
+            const uint32_t max_tiles = std::min<uint32_t>(total_routes, E + (total_routes >> 4));
+            const dim3 grid_w1((N + 63U) / 64U, max_tiles, 1U);
+            const dim3 grid_w2((K + 31U) / 32U, max_tiles, 1U);
             const size_t smem_w1 = std::max<size_t>(16ULL * row_w1, 16ULL * 65ULL * sizeof(float));
             const size_t smem_w2 = 16ULL * row_w2;
             sm121_moe_tc_tiled_w1_kernel<16U><<<grid_w1, 128, smem_w1, st>>>(
@@ -8124,6 +8175,229 @@ __global__ void __launch_bounds__(128, 4) sm121_dsa_indexer_score_tc_4h_kernel(
     }
 }
 
+// Wave 4D-3: BM=64 x BN=32 4-Head FP8 Tensor Core DSA Indexer Score Kernel.
+//   - Reuses each 32-row k_quant + k_scale tile across 4x (64 vs 16) query rows in
+//     38.16 KiB static SMEM (__launch_bounds__(128, 2), 2 CTAs/SM = 76.3 KiB <= 99 KiB),
+//     skipping out-of-window 64-row CTAs and individual 16-row causal subtiles with
+//     100.000% 0-ULP bitwise parity to BM=16.
+template <bool kQAligned16, bool kKAligned16>
+__global__ void __launch_bounds__(128, 2) sm121_dsa_indexer_score_tc_4h_bm64_kernel(
+    const uint8_t* __restrict__ q_fp8,
+    const float* __restrict__ w_eff,
+    const uint8_t* __restrict__ k_quant,
+    const float* __restrict__ k_scale,
+    const int32_t* __restrict__ cu_seqlen_ks,
+    const int32_t* __restrict__ cu_seqlen_ke,
+    float* __restrict__ scores_out,
+    int sub_m,
+    int n_kv,
+    int64_t stride_q_m,
+    int64_t stride_w_m
+) {
+    __shared__ __align__(16) uint32_t s_q[64][kDsaIdxHeads][32];
+    __shared__ float s_w[64][kDsaIdxHeads];
+    __shared__ int32_t s_ks[64];
+    __shared__ int32_t s_ke[64];
+    __shared__ int32_t s_sub_ks[4];
+    __shared__ int32_t s_sub_ke[4];
+    __shared__ __align__(16) uint32_t s_k[32][36];
+    __shared__ float s_kscale[32];
+
+    const int k_base = static_cast<int>(blockIdx.x) * 32;
+    const int t_base = static_cast<int>(blockIdx.y) * 64;
+    if (k_base >= n_kv || t_base >= sub_m) {
+        return;
+    }
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int valid_t = (sub_m - t_base < 64) ? (sub_m - t_base) : 64;
+
+    // Each warp `qt = warp` (0..3) reduces one 16-row subtile `[qt*16 .. qt*16+15]`.
+    {
+        const int r_loc = warp * 16 + lane;
+        const bool in_sub = (lane < 16) && (r_loc < valid_t);
+        int32_t ks_v = in_sub ? __ldg(cu_seqlen_ks + t_base + r_loc) : INT32_MAX;
+        int32_t ke_v = in_sub ? __ldg(cu_seqlen_ke + t_base + r_loc) : 0;
+        if (lane < 16) {
+            s_ks[r_loc] = in_sub ? ks_v : 0;
+            s_ke[r_loc] = in_sub ? ke_v : 0;
+        }
+        #pragma unroll
+        for (int offset = 16; offset >= 1; offset >>= 1) {
+            const int32_t o_ks = __shfl_xor_sync(0xFFFFFFFFU, ks_v, offset);
+            const int32_t o_ke = __shfl_xor_sync(0xFFFFFFFFU, ke_v, offset);
+            ks_v = (o_ks < ks_v) ? o_ks : ks_v;
+            ke_v = (o_ke > ke_v) ? o_ke : ke_v;
+        }
+        if (lane == 0) {
+            s_sub_ks[warp] = ks_v;
+            s_sub_ke[warp] = ke_v;
+        }
+    }
+    __syncthreads();
+
+    int32_t g_ks = (s_sub_ks[0] < s_sub_ks[1]) ? s_sub_ks[0] : s_sub_ks[1];
+    const int32_t g_ks23 = (s_sub_ks[2] < s_sub_ks[3]) ? s_sub_ks[2] : s_sub_ks[3];
+    g_ks = (g_ks < g_ks23) ? g_ks : g_ks23;
+
+    int32_t g_ke = (s_sub_ke[0] > s_sub_ke[1]) ? s_sub_ke[0] : s_sub_ke[1];
+    const int32_t g_ke23 = (s_sub_ke[2] > s_sub_ke[3]) ? s_sub_ke[2] : s_sub_ke[3];
+    g_ke = (g_ke > g_ke23) ? g_ke : g_ke23;
+
+    if (k_base >= g_ke || (k_base + 32) <= g_ks) {
+        return;
+    }
+
+    // Load active 16-row query subtiles and single shared 32-row KV tile.
+    for (int qt = 0; qt < 4; ++qt) {
+        const int q_off = qt * 16;
+        if (q_off >= valid_t) break;
+        if (k_base >= s_sub_ke[qt] || (k_base + 32) <= s_sub_ks[qt]) continue;
+        const int sub_valid = (valid_t - q_off < 16) ? (valid_t - q_off) : 16;
+        for (int t = warp; t < sub_valid; t += 4) {
+            const int r = q_off + t;
+            const uint8_t* q_row =
+                q_fp8 + static_cast<size_t>(t_base + r) * static_cast<size_t>(stride_q_m);
+            if constexpr (kQAligned16) {
+                reinterpret_cast<uint4*>(s_q[r])[lane] =
+                    __ldg(reinterpret_cast<const uint4*>(q_row) + lane);
+            } else {
+                uint32_t* q_dst32 = &s_q[r][0][0];
+                const uint32_t* q_src32 = reinterpret_cast<const uint32_t*>(q_row);
+                #pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    q_dst32[lane * 4 + u] = __ldg(q_src32 + lane * 4 + u);
+                }
+            }
+            if (lane < kDsaIdxHeads) {
+                s_w[r][lane] = __ldg(
+                    w_eff + static_cast<size_t>(t_base + r) * static_cast<size_t>(stride_w_m) + lane
+                );
+            }
+        }
+    }
+
+    const int valid_k = (n_kv - k_base < 32) ? (n_kv - k_base) : 32;
+    #pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const int idx = pass * 128 + tid;
+        const int k = idx >> 3;
+        const int u4 = idx & 7;
+        if (k < valid_k) {
+            const uint8_t* k_row =
+                k_quant + static_cast<size_t>(k_base + k) * static_cast<size_t>(kDsaIdxDim);
+            if constexpr (kKAligned16) {
+                reinterpret_cast<uint4*>(s_k[k])[u4] =
+                    moe_ld_u4_cs(reinterpret_cast<const uint4*>(k_row) + u4);
+            } else {
+                const uint32_t* k_src32 = reinterpret_cast<const uint32_t*>(k_row) + u4 * 4;
+                s_k[k][u4 * 4 + 0] = __ldg(k_src32 + 0);
+                s_k[k][u4 * 4 + 1] = __ldg(k_src32 + 1);
+                s_k[k][u4 * 4 + 2] = __ldg(k_src32 + 2);
+                s_k[k][u4 * 4 + 3] = __ldg(k_src32 + 3);
+            }
+        } else {
+            reinterpret_cast<uint4*>(s_k[k])[u4] = make_uint4(0U, 0U, 0U, 0U);
+        }
+    }
+    if (tid < 32) {
+        s_kscale[tid] = (tid < valid_k) ? __ldg(k_scale + k_base + tid) : 0.0f;
+    }
+    __syncthreads();
+
+    const int group = lane >> 2;
+    const int tig = lane & 3;
+    const int wk = warp * 8;
+    const int my_k = wk + group;
+    const bool my_k_ok = (my_k < valid_k);
+    const uint32_t* kr = s_k[my_k];
+
+    const int local_c0 = wk + tig * 2;
+    const int local_c1 = local_c0 + 1;
+    const int j0 = k_base + local_c0;
+    const int j1 = j0 + 1;
+    const float ks0 = (local_c0 < valid_k) ? s_kscale[local_c0] : 0.0f;
+    const float ks1 = (local_c1 < valid_k) ? s_kscale[local_c1] : 0.0f;
+
+    // Preload all 8 (b0, b1) FP8x4 K fragments for this thread into registers once!
+    uint32_t kb0[4];
+    uint32_t kb1[4];
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        kb0[ks] = my_k_ok ? kr[ks * 8 + tig] : 0U;
+        kb1[ks] = my_k_ok ? kr[ks * 8 + 4 + tig] : 0U;
+    }
+
+    for (int qt = 0; qt < 4; ++qt) {
+        const int q_off = qt * 16;
+        if (q_off >= valid_t) break;
+        if (k_base >= s_sub_ke[qt] || (k_base + 32) <= s_sub_ks[qt]) continue;
+
+        const int r0 = q_off + group;
+        const int r1 = r0 + 8;
+        const bool r0_ok = (r0 < valid_t);
+        const bool r1_ok = (r1 < valid_t);
+
+        float tot0 = 0.0f;
+        float tot1 = 0.0f;
+        float tot2 = 0.0f;
+        float tot3 = 0.0f;
+
+        #pragma unroll
+        for (int h = 0; h < kDsaIdxHeads; ++h) {
+            float acc0 = 0.0f;
+            float acc1 = 0.0f;
+            float acc2 = 0.0f;
+            float acc3 = 0.0f;
+            const uint32_t* ql = s_q[r0][h];
+            const uint32_t* qh = s_q[r1][h];
+
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const uint32_t a0 = r0_ok ? ql[ks * 8 + tig] : 0U;
+                const uint32_t a1 = r1_ok ? qh[ks * 8 + tig] : 0U;
+                const uint32_t a2 = r0_ok ? ql[ks * 8 + 4 + tig] : 0U;
+                const uint32_t a3 = r1_ok ? qh[ks * 8 + 4 + tig] : 0U;
+                mma_e4m3_m16n8k32_4s(
+                    acc0, acc1, acc2, acc3, a0, a1, a2, a3, kb0[ks], kb1[ks]
+                );
+            }
+
+            const float w0 = r0_ok ? s_w[r0][h] : 0.0f;
+            const float w1 = r1_ok ? s_w[r1][h] : 0.0f;
+            if (acc0 > 0.0f) tot0 = fmaf(w0, acc0, tot0);
+            if (acc1 > 0.0f) tot1 = fmaf(w0, acc1, tot1);
+            if (acc2 > 0.0f) tot2 = fmaf(w1, acc2, tot2);
+            if (acc3 > 0.0f) tot3 = fmaf(w1, acc3, tot3);
+        }
+
+        if (r0_ok) {
+            const int32_t row_ks = s_ks[r0];
+            const int32_t row_ke = s_ke[r0];
+            float* dst = scores_out + static_cast<size_t>(t_base + r0) * static_cast<size_t>(n_kv);
+            if (j0 < n_kv) {
+                dst[j0] = (j0 >= row_ks && j0 < row_ke) ? (tot0 * ks0) : -INFINITY;
+            }
+            if (j1 < n_kv) {
+                dst[j1] = (j1 >= row_ks && j1 < row_ke) ? (tot1 * ks1) : -INFINITY;
+            }
+        }
+        if (r1_ok) {
+            const int32_t row_ks = s_ks[r1];
+            const int32_t row_ke = s_ke[r1];
+            float* dst = scores_out + static_cast<size_t>(t_base + r1) * static_cast<size_t>(n_kv);
+            if (j0 < n_kv) {
+                dst[j0] = (j0 >= row_ks && j0 < row_ke) ? (tot2 * ks0) : -INFINITY;
+            }
+            if (j1 < n_kv) {
+                dst[j1] = (j1 >= row_ks && j1 < row_ke) ? (tot3 * ks1) : -INFINITY;
+            }
+        }
+    }
+}
+
 torch::Tensor dsa_indexer_score_4h_prefill_op(
     const torch::Tensor& q_fp8,
     const torch::Tensor& weights,
@@ -8213,12 +8487,45 @@ torch::Tensor dsa_indexer_score_4h_prefill_op(
     }
 
     const uint32_t grid_x = static_cast<uint32_t>((n_kv + 31) / 32);
-    const uint32_t grid_y = static_cast<uint32_t>((sub_m + 15) / 16);
+    const bool use_bm64 = (sub_m >= 32) && dsa_indexer_4h_bm64_enabled();
+    const uint32_t grid_y = use_bm64
+                                ? static_cast<uint32_t>((sub_m + 63) / 64)
+                                : static_cast<uint32_t>((sub_m + 15) / 16);
     TORCH_CHECK(grid_y <= 65535U, "sub_m exceeds CUDA gridDim.y limit: ", sub_m);
 
     cudaStream_t st = c10::cuda::getCurrentCUDAStream(dev).stream();
     dim3 grid(grid_x, grid_y, 1U);
-    if (q_aligned16 && k_aligned16) {
+    if (use_bm64) {
+        if (q_aligned16 && k_aligned16) {
+            sm121_dsa_indexer_score_tc_4h_bm64_kernel<true, true><<<grid, 128, 0, st>>>(
+                q_ptr,
+                w_ptr,
+                k_ptr,
+                ks_ptr,
+                cu_seqlen_ks.data_ptr<int32_t>(),
+                cu_seqlen_ke.data_ptr<int32_t>(),
+                scores_view.data_ptr<float>(),
+                static_cast<int>(sub_m),
+                static_cast<int>(n_kv),
+                stride_q_m,
+                stride_w_m
+            );
+        } else {
+            sm121_dsa_indexer_score_tc_4h_bm64_kernel<false, false><<<grid, 128, 0, st>>>(
+                q_ptr,
+                w_ptr,
+                k_ptr,
+                ks_ptr,
+                cu_seqlen_ks.data_ptr<int32_t>(),
+                cu_seqlen_ke.data_ptr<int32_t>(),
+                scores_view.data_ptr<float>(),
+                static_cast<int>(sub_m),
+                static_cast<int>(n_kv),
+                stride_q_m,
+                stride_w_m
+            );
+        }
+    } else if (q_aligned16 && k_aligned16) {
         sm121_dsa_indexer_score_tc_4h_kernel<true, true><<<grid, 128, 0, st>>>(
             q_ptr,
             w_ptr,

@@ -12,8 +12,10 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PreTrainedConfig
 
+import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config
+from vllm.distributed import get_pp_group, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import LayerNorm
@@ -101,8 +103,17 @@ def _pack_ue8m0_x4(scale: tl.tensor) -> tl.tensor:
 
 
 _INDEXER_KERNEL_BLOCK_SIZE = 64
-_DEFAULT_INDEXER_SCORE_CAP_MIB = 36
+_TP2_INTERLEAVE_BLOCK_ROWS = 64
+_DEFAULT_INDEXER_SCORE_CAP_MIB = 16
 _DEEP_GEMM_JIT_WARMED = False
+
+# Device-indexed side streams bound from `MistralLarge5Model`'s `prefill_comm_ctx`
+# so TP=2 prefill indexer `AllGather` collectives serialize strictly on the exact
+# same CUDA stream (`comm_stream`) as Wave 4C `SPPrefillCommRuntime`.
+_PREFILL_INDEXER_COMM_STREAMS: dict[
+    int, tuple[torch.cuda.Stream, torch.cuda.Event, torch.cuda.Event]
+] = {}
+_TP2_OWNED_INDEX_CACHE: dict[tuple[int, int], torch.Tensor] = {}
 
 
 def _maybe_warmup_deep_gemm_paged_mqa(
@@ -166,9 +177,11 @@ def _maybe_warmup_deep_gemm_paged_mqa(
 def compute_ml5_indexer_subchunk_rows(n_kv: int, score_cap_bytes: int) -> int:
     """Bound [sub_m, n_kv] FP32 indexer score working set to score_cap_bytes.
 
-    Matches Basalt Stage 8 (36 MiB cap -> 256 @ <=36K, 128 @ 64K, 64 @ 128K)
-    while stepping down in 16-row Tensor Core tiles at >147K..262K (32 @ 256K)
-    so the persistent device workspace never reallocates.
+    Wave 4D-3 defaults `SPARK_M5_INDEXER_SCORE_CAP_MIB=16` (`16 MiB < 24 MiB`
+    GB10 L2 cache -> `256` @ <=16K, `128` @ 32K, `64` @ 64K, `32` @ 128K,
+    `16` @ 256K), keeping the `[sub_m, n_kv]` FP32 score buffer L2-resident
+    between `dsa_indexer_score_4h_prefill` (`BM=64`) and `top_k_per_row_prefill`
+    instead of spilling `36 MiB` to LPDDR5X on every sub-chunk.
     """
     if n_kv <= 0:
         return 256
@@ -179,6 +192,238 @@ def compute_ml5_indexer_subchunk_rows(n_kv: int, score_cap_bytes: int) -> int:
     if raw_rows >= 16:
         return (raw_rows // 16) * 16
     return max(1, raw_rows)
+
+
+def tp2_interleaved64_owned_count(num_rows: int, rank: int) -> int:
+    """Count global rows `g in [0, num_rows)` with `(g // 64) % 2 == rank`."""
+    if num_rows <= 0:
+        return 0
+    full_pairs = num_rows // 128
+    rem = num_rows - full_pairs * 128
+    if rank == 0:
+        return full_pairs * 64 + min(64, rem)
+    return full_pairs * 64 + max(0, rem - 64)
+
+
+def _get_tp2_interleaved64_owned_table(
+    min_global_rows: int, rank: int, device: torch.device
+) -> torch.Tensor:
+    """Return cached 1D int64 table of global indices `(g // 64) % 2 == rank`."""
+    dev_idx = 0 if device.index is None else int(device.index)
+    key = (dev_idx, rank)
+    num_pairs_needed = max(128, (int(min_global_rows) + 127) // 128)
+    needed_local = num_pairs_needed * 64
+    cached = _TP2_OWNED_INDEX_CACHE.get(key)
+    if cached is not None and cached.shape[0] >= needed_local:
+        return cached
+    cap_pairs = 128
+    while cap_pairs < num_pairs_needed:
+        cap_pairs *= 2
+    pair_bases = (
+        torch.arange(cap_pairs, dtype=torch.int64, device=device).unsqueeze(1) * 128
+        + int(rank) * 64
+    )
+    in_blk = torch.arange(64, dtype=torch.int64, device=device).unsqueeze(0)
+    table = (pair_bases + in_blk).reshape(-1).contiguous()
+    _TP2_OWNED_INDEX_CACHE[key] = table
+    return table
+
+
+def _get_tp2_chunk_rel_indices(
+    token_start: int,
+    l_start: int,
+    l_end: int,
+    rank: int,
+    device: torch.device,
+) -> torch.Tensor:
+    count = l_end - l_start
+    if count <= 0:
+        return torch.empty((0,), dtype=torch.int64, device=device)
+    if (token_start % 128) == 0:
+        table = _get_tp2_interleaved64_owned_table(count * 2 + 128, rank, device)
+        return table[:count]
+    table = _get_tp2_interleaved64_owned_table(
+        token_start + count * 2 + 128, rank, device
+    )
+    return table[l_start:l_end] - int(token_start)
+
+
+def _ml5_tp2_sharded_indexer_enabled() -> bool:
+    return os.environ.get("SPARK_M5_INDEXER_TP2_SHARD", "1") not in (
+        "0",
+        "false",
+        "False",
+        "off",
+        "OFF",
+    )
+
+
+def _ml5_tp2_sharded_indexer_min_tokens() -> int:
+    return max(128, int(os.environ.get("SPARK_M5_INDEXER_TP2_MIN_TOKENS", "2048")))
+
+
+def _resolve_indexer_tp2_pynccl(
+    override_comm: tuple[Any, int, int] | None = None,
+) -> tuple[Any, int, int] | None:
+    if override_comm is not None:
+        return override_comm
+    if envs.VLLM_BATCH_INVARIANT:
+        return None
+    pp_group = get_pp_group()
+    if not (pp_group.is_first_rank and pp_group.is_last_rank):
+        return None
+    tp_group = get_tp_group()
+    dev_comm = getattr(tp_group, "device_communicator", None)
+    if dev_comm is None or getattr(dev_comm, "world_size", 1) != 2:
+        return None
+    pynccl = getattr(dev_comm, "pynccl_comm", None)
+    if pynccl is None or getattr(pynccl, "disabled", True):
+        return None
+    rank = int(getattr(dev_comm, "rank_in_group", 0))
+    return pynccl, rank, 2
+
+
+def _run_tp2_sharded_4h_chunks(
+    *,
+    num_tokens: int,
+    kv_cache: torch.Tensor,
+    q_quant: torch.Tensor,
+    weights: torch.Tensor,
+    q_is_local: bool,
+    local_topk_padded: torch.Tensor | None,
+    topk_tokens: int,
+    head_dim: int,
+    total_seq_lens: int,
+    topk_indices_buffer: torch.Tensor,
+    prefill_metadata: Any,
+    score_cap_bytes: int,
+    pynccl: Any,
+    rank: int,
+    comm_ctx: tuple[torch.cuda.Stream, torch.cuda.Event, torch.cuda.Event] | None,
+) -> torch.Tensor:
+    """Execute 64-row block-interleaved TP=2 M/2 4H scoring + top-k + AllGather.
+
+    Under `(g // 64) % 2 == rank`, both TP ranks receive identical quadratic
+    causal attention work (`sum k ~ M^2 / 4` within `<= 1.55%` at `M >= 8192` and `0.10%` at `128K` vs
+    `1:3` imbalance for naive contiguous `M/2` halves), every chunk slice
+    `[token_start, token_end)` maps monotonically to `[l_start, l_end)`, and
+    `gathered_topk.view(2, num_pairs, 64, K).transpose(0, 1).reshape(-1, K)[:M]`
+    restores all `M` rows in exact global order without an index-scatter kernel.
+    """
+    dev = kv_cache.device
+    m_local = tp2_interleaved64_owned_count(num_tokens, rank)
+    num_blks = (num_tokens + 63) // 64
+    num_pairs = max(1, (num_blks + 1) // 2)
+    m_pad = num_pairs * 64
+
+    if not q_is_local:
+        owned_idx = _get_tp2_interleaved64_owned_table(num_tokens, rank, dev)[:m_local]
+        q_local = q_quant.index_select(0, owned_idx)[:, :4, :]
+        w_local = weights.index_select(0, owned_idx)[:, :4]
+    else:
+        q_local = q_quant[:, :4, :]
+        w_local = weights[:, :4]
+
+    if local_topk_padded is None:
+        local_topk_padded = torch.empty(
+            (m_pad, topk_tokens),
+            dtype=topk_indices_buffer.dtype,
+            device=dev,
+        )
+        if m_local > 0:
+            local_topk_padded[:m_local].fill_(-1)
+
+    fp8_dtype = current_platform.fp8_dtype()
+    values_spec, scales_spec = _gather_workspace_shapes(
+        total_seq_lens, head_dim, fp8_dtype, False
+    )
+    k_quant_full, k_scale_full = current_workspace_manager().get_simultaneous(
+        values_spec,
+        scales_spec,
+    )
+
+    for chunk in prefill_metadata.chunks:
+        t_start = int(chunk.token_start)
+        t_end = int(chunk.token_end)
+        l_start = tp2_interleaved64_owned_count(t_start, rank)
+        l_end = tp2_interleaved64_owned_count(t_end, rank)
+        m_chunk_local = l_end - l_start
+        assert chunk.local_cu_seq_lens is not None
+        k_quant = k_quant_full[: chunk.max_local_total_seq_lens]
+        k_scale = k_scale_full[: chunk.max_local_total_seq_lens]
+        if not chunk.skip_kv_gather and chunk.local_total_seq_lens > 0:
+            ops.cp_gather_indexer_k_quant_cache(
+                kv_cache,
+                k_quant,
+                k_scale,
+                chunk.block_table,
+                chunk.local_cu_seq_lens,
+            )
+        if m_chunk_local <= 0:
+            continue
+
+        topk_chunk = local_topk_padded[l_start:l_end, :topk_tokens]
+        n_kv = int(k_quant.shape[0])
+        if chunk.local_total_seq_lens == 0 or n_kv == 0:
+            topk_chunk.fill_(-1)
+            continue
+
+        rel_idx = _get_tp2_chunk_rel_indices(t_start, l_start, l_end, rank, dev)
+        ks_local = chunk.cu_seqlen_ks.index_select(0, rel_idx)
+        ke_local = chunk.cu_seqlen_ke.index_select(0, rel_idx)
+        q_chunk = q_local[l_start:l_end]
+        w_chunk = w_local[l_start:l_end]
+        k_scale_f32 = k_scale.view(torch.float32).squeeze(-1)
+        sub_step = compute_ml5_indexer_subchunk_rows(n_kv, score_cap_bytes)
+        for q_off in range(0, m_chunk_local, sub_step):
+            sub_rows = min(sub_step, m_chunk_local - q_off)
+            ks_sub = ks_local[q_off : q_off + sub_rows]
+            ke_sub = ke_local[q_off : q_off + sub_rows]
+            scores_view = torch.ops.m5nano_sm121.dsa_indexer_score_4h_prefill(
+                q_chunk[q_off : q_off + sub_rows],
+                w_chunk[q_off : q_off + sub_rows],
+                k_quant,
+                k_scale_f32,
+                ks_sub,
+                ke_sub,
+            )
+            ops.top_k_per_row_prefill(
+                scores_view,
+                ks_sub,
+                ke_sub,
+                topk_chunk[q_off : q_off + sub_rows],
+                sub_rows,
+                scores_view.stride(0),
+                scores_view.stride(1),
+                topk_tokens,
+            )
+
+    gathered_topk = torch.empty(
+        (2 * m_pad, topk_tokens),
+        dtype=local_topk_padded.dtype,
+        device=dev,
+    )
+    main_stream = torch.cuda.current_stream(dev)
+    if comm_ctx is not None and comm_ctx[0] != main_stream:
+        comm_stream, ev_ready, ev_done = comm_ctx
+        local_topk_padded.record_stream(comm_stream)
+        gathered_topk.record_stream(comm_stream)
+        ev_ready.record(main_stream)
+        with torch.cuda.stream(comm_stream):
+            comm_stream.wait_event(ev_ready)
+            pynccl.all_gather(gathered_topk, local_topk_padded)
+            ev_done.record(comm_stream)
+        main_stream.wait_event(ev_done)
+    else:
+        pynccl.all_gather(gathered_topk, local_topk_padded)
+
+    deinterleaved = (
+        gathered_topk.view(2, num_pairs, 64, topk_tokens)
+        .transpose(0, 1)
+        .reshape(2 * m_pad, topk_tokens)[:num_tokens]
+    )
+    topk_indices_buffer[:num_tokens, :topk_tokens].copy_(deinterleaved)
+    return topk_indices_buffer
 
 
 def _ml5_native_4h_indexer_requested() -> bool:
@@ -978,11 +1223,40 @@ def _ml5_sparse_attn_indexer(
             ):
                 return topk_indices_buffer
 
-    if not skip_topk_buffer_clear:
-        topk_indices_buffer[: hidden_states.shape[0]] = -1
-
+    num_tokens = int(hidden_states.shape[0])
     prefill_metadata = attn_metadata_narrowed.prefill
     assert prefill_metadata is not None
+    if (
+        not has_decode
+        and num_tokens >= _ml5_tp2_sharded_indexer_min_tokens()
+        and _ml5_tp2_sharded_indexer_enabled()
+    ):
+        comm_info = _resolve_indexer_tp2_pynccl()
+        if comm_info is not None:
+            pynccl, tp_rank, _ = comm_info
+            dev_idx = (
+                0 if hidden_states.device.index is None else int(hidden_states.device.index)
+            )
+            return _run_tp2_sharded_4h_chunks(
+                num_tokens=num_tokens,
+                kv_cache=kv_cache,
+                q_quant=q_quant,
+                weights=weights,
+                q_is_local=False,
+                local_topk_padded=None,
+                topk_tokens=topk_tokens,
+                head_dim=head_dim,
+                total_seq_lens=total_seq_lens,
+                topk_indices_buffer=topk_indices_buffer,
+                prefill_metadata=prefill_metadata,
+                score_cap_bytes=score_cap_bytes,
+                pynccl=pynccl,
+                rank=tp_rank,
+                comm_ctx=_PREFILL_INDEXER_COMM_STREAMS.get(dev_idx),
+            )
+
+    if not skip_topk_buffer_clear:
+        topk_indices_buffer[:num_tokens] = -1
     fp8_dtype = current_platform.fp8_dtype()
     values_spec, scales_spec = _gather_workspace_shapes(
         total_seq_lens, head_dim, fp8_dtype, False
@@ -1422,13 +1696,207 @@ class MistralLarge5Indexer(nn.Module):
             and ensure_sm121_ops_loaded()
             and hasattr(torch.ops.m5nano_sm121, "dsa_indexer_score_4h_prefill")
         )
+        self._prefill_comm_ctx: (
+            tuple[torch.cuda.Stream, torch.cuda.Event, torch.cuda.Event] | None
+        ) = None
         if self._use_sm121_4h_indexer:
             torch.ops.m5nano_sm121.dsa_indexer_reserve_workspace(
                 self._score_cap_bytes,
                 torch.device("cuda", torch.cuda.current_device()),
             )
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def bind_prefill_comm_stream(
+        self, comm_stream: torch.cuda.Stream | None
+    ) -> None:
+        """Bind `comm_stream` so TP=2 prefill `AllGather` serializes on PyNCCL stream."""
+        if comm_stream is None:
+            self._prefill_comm_ctx = None
+            return
+        ctx = (comm_stream, torch.cuda.Event(), torch.cuda.Event())
+        self._prefill_comm_ctx = ctx
+        dev_idx = (
+            torch.cuda.current_device()
+            if comm_stream.device.index is None
+            else int(comm_stream.device.index)
+        )
+        _PREFILL_INDEXER_COMM_STREAMS[dev_idx] = ctx
+
+    def _can_tp2_shard_prefill_indexer(
+        self,
+        num_tokens: int,
+        *,
+        override_comm: tuple[Any, int, int] | None = None,
+    ) -> tuple[Any, int, DeepseekV32IndexerMetadata] | None:
+        if (
+            not self.use_fused_fp8
+            or not self._use_sm121_4h_indexer
+            or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing()
+            or num_tokens < _ml5_tp2_sharded_indexer_min_tokens()
+            or not _ml5_tp2_sharded_indexer_enabled()
+        ):
+            return None
+        if not _DEEP_GEMM_JIT_WARMED and is_deep_gemm_supported() and override_comm is None:
+            return None
+        forward_context = get_forward_context()
+        attn_metadata = forward_context.attn_metadata
+        if not isinstance(attn_metadata, dict):
+            return None
+        meta = attn_metadata.get(self.k_cache.prefix)
+        if (
+            not isinstance(meta, DeepseekV32IndexerMetadata)
+            or meta.num_prefills <= 0
+            or meta.num_decodes > 0
+            or meta.prefill is None
+        ):
+            return None
+        op = self.indexer_op
+        if op.use_fp4_cache or op.use_pcp or op.dcp_world_size > 1:
+            return None
+        if forward_context.cudagraph_runtime_mode != CUDAGraphMode.FULL:
+            dense_mha_layer = op.dense_mha_metadata_layer_name
+            if dense_mha_layer:
+                mla_metadata = attn_metadata.get(dense_mha_layer)
+                prefill_mha = getattr(mla_metadata, "prefill", None)
+                if (
+                    getattr(prefill_mha, "use_dense_mha", False)
+                    and getattr(mla_metadata, "num_decode_tokens", -1) == 0
+                ):
+                    return None
+        comm_info = _resolve_indexer_tp2_pynccl(override_comm)
+        if comm_info is None:
+            return None
+        pynccl, rank, _ = comm_info
+        return pynccl, rank, meta
+
+    def _forward_tp2_sharded_prefill(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        pynccl: Any,
+        rank: int,
+        meta: DeepseekV32IndexerMetadata,
+        comm_stream_override: torch.cuda.Stream | None = None,
+    ) -> torch.Tensor:
+        """Shard `q_input_norm + wq_b + q_quant_scale + 4H score + topk` by M/2."""
+        num_tokens = int(hidden_states.shape[0])
+        dev = hidden_states.device
+        encoded_prefix = _encode_layer_name(self.k_cache.prefix)
+
+        # Replicated K projection + LayerNorm + FP8 cache write for all M tokens.
+        kw, _ = self.wk_weights_proj(hidden_states)
+        k, weights_all = kw.split([self.head_dim, self.n_heads], dim=-1)
+        assert self.k_norm.weight is not None and self.k_norm.bias is not None
+        torch.ops.vllm.mistral_large5_indexer_k_norm_cache_write(
+            k,
+            self.k_norm.weight,
+            self.k_norm.bias,
+            float(self.k_norm.eps),
+            self.k_cache.paged_kv_cache,
+            encoded_prefix,
+            self.k_amax_floor,
+        )
+
+        # 64-row block-interleaved M/2 query projection and quantization.
+        m_local = tp2_interleaved64_owned_count(num_tokens, rank)
+        num_blks = (num_tokens + 63) // 64
+        num_pairs = max(1, (num_blks + 1) // 2)
+        m_pad = num_pairs * 64
+        local_topk_padded = torch.empty(
+            (m_pad, self.topk_tokens),
+            dtype=self.topk_indices_buffer.dtype,
+            device=dev,
+        )
+        if m_local > 0:
+            owned_idx = _get_tp2_interleaved64_owned_table(num_tokens, rank, dev)[
+                :m_local
+            ]
+            h_local = hidden_states.index_select(0, owned_idx)
+            w_local = weights_all.index_select(0, owned_idx)
+            q_in_local = self.q_input_norm(h_local)
+            q_local, _ = self.wq_b(q_in_local)
+            q_local = q_local.view(m_local, self.n_heads, self.head_dim)
+            q_fp8_local, w_scaled_local = (
+                torch.ops.vllm.mistral_large5_indexer_q_quant_scale(
+                    q_local,
+                    w_local,
+                    self.n_heads_padded,
+                    self.weights_scale,
+                    self.q_amax_floor,
+                    local_topk_padded[:m_local],
+                    encoded_prefix,
+                    True,
+                )
+            )
+        else:
+            q_fp8_local = torch.empty(
+                (0, self.n_heads_padded, self.head_dim),
+                dtype=current_platform.fp8_dtype(),
+                device=dev,
+            )
+            w_scaled_local = torch.empty(
+                (0, self.n_heads_padded),
+                dtype=torch.float32,
+                device=dev,
+            )
+
+        comm_ctx = self._prefill_comm_ctx
+        if comm_stream_override is not None:
+            if comm_ctx is not None and comm_ctx[0] == comm_stream_override:
+                active_comm_ctx = comm_ctx
+            else:
+                active_comm_ctx = (
+                    comm_stream_override,
+                    torch.cuda.Event(),
+                    torch.cuda.Event(),
+                )
+        else:
+            active_comm_ctx = comm_ctx
+
+        assert meta.prefill is not None
+        res = _run_tp2_sharded_4h_chunks(
+            num_tokens=num_tokens,
+            kv_cache=self.k_cache.paged_kv_cache,
+            q_quant=q_fp8_local,
+            weights=w_scaled_local,
+            q_is_local=True,
+            local_topk_padded=local_topk_padded,
+            topk_tokens=self.topk_tokens,
+            head_dim=self.head_dim,
+            total_seq_lens=self.indexer_op.max_total_seq_len,
+            topk_indices_buffer=self.topk_indices_buffer,
+            prefill_metadata=meta.prefill,
+            score_cap_bytes=self._score_cap_bytes,
+            pynccl=pynccl,
+            rank=rank,
+            comm_ctx=active_comm_ctx,
+        )
+        if self._enable_ytree_mask:
+            torch.ops.vllm.mistral_large5_indexer_ytree_mask(
+                hidden_states, self.topk_indices_buffer
+            )
+        return res
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        override_comm: tuple[Any, int, int] | None = None,
+        comm_stream_override: torch.cuda.Stream | None = None,
+    ) -> torch.Tensor:
+        sharded = self._can_tp2_shard_prefill_indexer(
+            int(hidden_states.shape[0]),
+            override_comm=override_comm,
+        )
+        if sharded is not None:
+            pynccl, rank, meta = sharded
+            return self._forward_tp2_sharded_prefill(
+                hidden_states,
+                pynccl=pynccl,
+                rank=rank,
+                meta=meta,
+                comm_stream_override=comm_stream_override,
+            )
         q_in = self.q_input_norm(hidden_states)
         q, _ = self.wq_b(q_in)
         q = q.view(-1, self.n_heads, self.head_dim)

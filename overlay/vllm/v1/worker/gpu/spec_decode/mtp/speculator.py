@@ -707,6 +707,27 @@ class MTPSpeculator(AutoRegressiveSpeculator):
         self._min_keep_conf_c1 = max(
             0.0, float(os.environ.get("SPARK_M5_MIN_KEEP_CONF_C1", "0.05"))
         )
+        self._multi_req_conf_gate_enabled = os.environ.get(
+            "SPARK_M5_MULTI_REQ_CONF_GATE", "1"
+        ) not in ("0", "false", "False", "off", "OFF")
+        self._min_neural_conf_multi = float(
+            os.environ.get("SPARK_M5_MIN_NEURAL_CONF_MULTI", "0.0")
+        )
+        self._neural_cum_tau_multi = max(
+            0.0, float(os.environ.get("SPARK_M5_NEURAL_CUM_TAU_MULTI", "0.08"))
+        )
+        self._neural_step_tau_multi = max(
+            0.0, float(os.environ.get("SPARK_M5_NEURAL_STEP_TAU_MULTI", "0.18"))
+        )
+        self._min_neural_drafts_multi = max(
+            1, int(os.environ.get("SPARK_M5_MIN_NEURAL_DRAFTS_MULTI", "1"))
+        )
+        self._min_keep_conf_multi = max(
+            0.0, float(os.environ.get("SPARK_M5_MIN_KEEP_CONF_MULTI", "0.05"))
+        )
+        self._mtp_multi_req_depth_enabled = os.environ.get(
+            "SPARK_M5_MTP_MULTI_REQ_DEPTH", "1"
+        ) not in ("0", "false", "False", "off", "OFF")
         self._max_spec_steps_pow2 = max(
             16, triton.next_power_of_2(max(int(self.num_speculative_steps), 1))
         )
@@ -1031,24 +1052,44 @@ class MTPSpeculator(AutoRegressiveSpeculator):
                     setattr(self, key, val)
 
     def select_dynamic_neural_depth(
-        self, num_reqs: int, has_prefill: bool, verified_drafts: int | None = None
+        self,
+        num_reqs: int,
+        has_prefill: bool,
+        verified_drafts: int | None = None,
+        scheduled_tokens_np: Any = None,
     ) -> int:
         if (
             not self._mtp_multi_depth_enabled
             or not self._mtp_depth_cg_state
             or has_prefill
-            or num_reqs != 1
+            or num_reqs <= 0
         ):
             return self._mtp_default_neural_steps
-        if verified_drafts is None:
-            av = getattr(self, "_av_ref", None)
-            if av is None or not hasattr(av, "step_steps"):
-                return self._mtp_default_neural_steps
-            verified_drafts = int(av.step_steps)
+        if num_reqs > 1 and not getattr(self, "_mtp_multi_req_depth_enabled", True):
+            return self._mtp_default_neural_steps
 
         depths = self._mtp_multi_depths
         min_d = depths[0]
         max_d = depths[-1]
+        if verified_drafts is None:
+            if num_reqs > 1 and scheduled_tokens_np is not None:
+                drafts_per_req = [
+                    max(0, int(x) - 1) for x in scheduled_tokens_np[:num_reqs]
+                ]
+                if not drafts_per_req:
+                    return self._mtp_default_neural_steps
+                non_copy = sorted(d for d in drafts_per_req if d <= max_d + 1)
+                if non_copy:
+                    n_nc = len(non_copy)
+                    p75_idx = min(n_nc - 1, (3 * (n_nc - 1) + 2) // 4)
+                    verified_drafts = non_copy[p75_idx]
+                else:
+                    verified_drafts = max_d + 2
+            else:
+                av = getattr(self, "_av_ref", None)
+                if av is None or not hasattr(av, "step_steps"):
+                    return self._mtp_default_neural_steps
+                verified_drafts = int(av.step_steps)
         mid_d = self._mtp_default_neural_steps
         if mid_d not in self._mtp_depth_cg_state:
             mid_d = depths[len(depths) // 2]
@@ -1249,7 +1290,9 @@ class MTPSpeculator(AutoRegressiveSpeculator):
             return out[:, :target_steps]
 
         dyn_depth = self.select_dynamic_neural_depth(
-            int(input_batch.num_reqs), bool(input_batch.has_prefill)
+            int(input_batch.num_reqs),
+            bool(input_batch.has_prefill),
+            scheduled_tokens_np=getattr(input_batch, "num_scheduled_tokens", None),
         )
         if self._mtp_depth_cg_state:
             self._activate_mtp_depth(dyn_depth)
@@ -1286,11 +1329,24 @@ class MTPSpeculator(AutoRegressiveSpeculator):
         idle_conf = (
             self._tail_idle_conf_c1 if num_reqs == 1 else self._tail_idle_conf_multi
         )
-        min_neural_conf = self._min_neural_conf_c1 if num_reqs == 1 else 0.0
-        neural_cum_tau = self._neural_cum_tau_c1 if num_reqs == 1 else 0.0
-        neural_step_tau = self._neural_step_tau_c1 if num_reqs == 1 else 0.0
-        min_neural_drafts = self._min_neural_drafts_c1 if num_reqs == 1 else 1
-        min_keep_conf = self._min_keep_conf_c1 if num_reqs == 1 else 0.0
+        if num_reqs == 1:
+            min_neural_conf = self._min_neural_conf_c1
+            neural_cum_tau = self._neural_cum_tau_c1
+            neural_step_tau = self._neural_step_tau_c1
+            min_neural_drafts = self._min_neural_drafts_c1
+            min_keep_conf = self._min_keep_conf_c1
+        elif getattr(self, "_multi_req_conf_gate_enabled", True):
+            min_neural_conf = self._min_neural_conf_multi
+            neural_cum_tau = self._neural_cum_tau_multi
+            neural_step_tau = self._neural_step_tau_multi
+            min_neural_drafts = self._min_neural_drafts_multi
+            min_keep_conf = self._min_keep_conf_multi
+        else:
+            min_neural_conf = 0.0
+            neural_cum_tau = 0.0
+            neural_step_tau = 0.0
+            min_neural_drafts = 1
+            min_keep_conf = 0.0
         if self._vp_greedy_stats:
             prob_buf = self._vp_primary_probs
             prob_stride = self._vp_primary_probs.stride(0)

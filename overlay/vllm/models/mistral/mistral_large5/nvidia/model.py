@@ -490,6 +490,8 @@ class MistralLarge5DecoderLayer(nn.Module):
                 prefix=f"{prefix}.self_attn",
                 reduce_results=mixer_reduce,
             )
+            if prefill_comm_ctx is not None and self.self_attn.indexer is not None:
+                self.self_attn.indexer.bind_prefill_comm_stream(prefill_comm_ctx[0])
 
         # Populated by MistralLarge5Model to fuse this block's final write with
         # the next block's reads (or the final readout on the last block).
