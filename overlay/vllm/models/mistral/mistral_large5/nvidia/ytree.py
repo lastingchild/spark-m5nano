@@ -28,7 +28,7 @@ from vllm.triton_utils import tl, triton
 logger = init_logger(__name__)
 
 ML5_YTREE_MAX_TOKENS = 16
-ML5_SCREEN_SMALL_M_MAX = 4
+ML5_SCREEN_SMALL_M_MAX = 8
 _YTREE_BLOCK_VOCAB = 512
 
 # Per-device static 5-int32 GPU control tensor:
@@ -318,15 +318,17 @@ def _ml5_plan_ytree_kernel(
             match_pos = (best_match & 0xFFFFF).to(tl.int64)
             avail_hist = tl.maximum(0, (tot_len - (match_pos + 1)).to(tl.int32))
             ext = tl.minimum(cap_alt - 1, avail_hist)
-            for u in range(0, ext):
-                tok_u = tl.load(all_tok_base + match_pos + 1 + u).to(tl.int64)
-                tl.store(draft_tokens_ptr + neural_cap + 1 + u, tok_u)
-                tl.store(conf_ptr + neural_cap + 1 + u, alt_conf_fill)
+            for u in range(0, 8):
+                if u < ext:
+                    tok_u = tl.load(all_tok_base + match_pos + 1 + u).to(tl.int64)
+                    tl.store(draft_tokens_ptr + neural_cap + 1 + u, tok_u)
+                    tl.store(conf_ptr + neural_cap + 1 + u, alt_conf_fill)
             actual_alt_len = 1 + ext
 
     # Zero remaining tail confidences beyond neural_cap + actual_alt_len
-    for k in range(neural_cap + actual_alt_len, total_spec_steps):
-        tl.store(conf_ptr + k, 0.0)
+    for k in range(0, 16):
+        if (k >= neural_cap + actual_alt_len) & (k < total_spec_steps):
+            tl.store(conf_ptr + k, 0.0)
 
     # Record request plan: [active=1, split_s, L_p=neural_cap, alt_len=actual_alt_len]
     tl.store(plan_base + 0, 1)
@@ -503,7 +505,7 @@ def _ml5_linear_greedy_verify_small_m_kernel(
     cu_num_logits_ptr,
     max_spec_steps,
 ):
-    """Exact multi-request linear T=0 greedy verifier for `1 <= M <= 4` screened rows."""
+    """Exact multi-request linear T=0 greedy verifier for `1 <= M <= 8` screened rows."""
     req = tl.program_id(0).to(tl.int64)
     start = tl.load(cu_num_logits_ptr + req)
     end = tl.load(cu_num_logits_ptr + req + 1)
@@ -516,7 +518,7 @@ def _ml5_linear_greedy_verify_small_m_kernel(
     cap_drafts = tl.minimum(m_rows - 1, max_spec_steps)
     cur = 0
     keep_going = True
-    for step in range(0, 4):
+    for step in range(0, 8):
         if keep_going & (step < cap_drafts):
             pred = tl.load(row_argmax_ptr + start + step).to(tl.int64)
             draft_tok = tl.load(draft_inputs_ptr + start + step + 1).to(tl.int64)
@@ -538,7 +540,7 @@ def combine_and_sample_screen_greedy(
     out_dtype: torch.dtype,
     out_2d: bool,
 ) -> torch.Tensor:
-    """Combine `1 <= M <= 4` shard-local exact-screen argmax pairs across TP ranks (<= 32 B RoCE)."""
+    """Combine `1 <= M <= 8` shard-local exact-screen argmax pairs across TP ranks (<= 64 B RoCE)."""
     rows = int(local_max_vals.shape[0])
     assert 1 <= rows <= ML5_SCREEN_SMALL_M_MAX
     if tp_size <= 1:
@@ -577,7 +579,7 @@ def combine_and_verify_linear_screen_greedy(
     tp_size: int,
     out_dtype: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Combine `1 <= M <= 4` shard-local exact-screen argmax pairs and run linear greedy verification."""
+    """Combine `1 <= M <= 8` shard-local exact-screen argmax pairs and run linear greedy verification."""
     rows = int(local_max_vals.shape[0])
     assert 1 <= rows <= ML5_SCREEN_SMALL_M_MAX and num_reqs >= 1
     local_pairs_buf, row_argmax_buf = _get_small_m_scratch(local_max_vals.device)

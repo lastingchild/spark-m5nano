@@ -54,8 +54,8 @@ def _sm121_small_m_gemv_max_tokens() -> int:
         and hasattr(torch.ops.m5nano_sm121, "mxfp8_small_m_gemv")
     ):
         return 0
-    raw = int(os.environ.get("SPARK_M5_SMALL_M_MXFP8_MAX_M", "4"))
-    return max(0, min(raw, 4))
+    raw = int(os.environ.get("SPARK_M5_SMALL_M_MXFP8_MAX_M", "8"))
+    return max(0, min(raw, 8))
 
 
 def _sm121_mxfp8_linear_dispatch(

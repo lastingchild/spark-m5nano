@@ -5,7 +5,7 @@
 //   3. m5nano_sm121::gdp_prefill_in_pool     (96-CTA x 4-Warp 16-Token SMEM-Batched Register-Resident GDP Prefill in Pool)
 //   4. m5nano_sm121::sparse_mqa_fp8_decode   (Double-Buffered cp.async Split-K 528B fp8_ds_mla Sparse-MQA Decode/Verify)
 //   5. m5nano_sm121::lm_head_exact_screen_*  (Certified Lossless 6-Bit Planar Upper-Bound Screen + Exact BF16 Argmax, KL=0)
-//   6. m5nano_sm121::mxfp8_small_m_gemv      (M <= 4 Launch-Free Inline-Quant & Swizzled-QA MXFP8 GEMV)
+//   6. m5nano_sm121::mxfp8_small_m_gemv      (M <= 8 Launch-Free Inline-Quant & Swizzled-QA MXFP8 GEMV)
 //   7. m5nano_sm121::dsa_indexer_score_4h_*  (4-Head SM121 FP8 TC ReLU Indexer + 36 MiB Static Sub-Chunk Buffer)
 
 #include <ATen/ATen.h>
@@ -5358,7 +5358,8 @@ void sparse_mqa_fp8_decode_op(
 //         (0 bits of target BF16 lm_head altered; guaranteed 0 false rejections)
 // ============================================================================
 
-constexpr int kLmScreenMaxRows = 4;
+constexpr int kLmScreenMaxRows = 8;
+constexpr size_t kSm121DefaultDynSmemMax = 49152ULL;
 constexpr int kLmScreenMaxK = 8192;
 constexpr int kLmScreenPass2Ctas = 48;
 
@@ -6057,7 +6058,7 @@ DeviceLmHeadScreenWorkspace& get_lmhead_screen_workspace(int dev, int64_t local_
 }
 
 void lm_head_reserve_screen_workspace_op(int64_t max_rows, int64_t local_vocab, c10::Device device) {
-    TORCH_CHECK(max_rows >= 1 && max_rows <= kLmScreenMaxRows, "max_rows must be in 1..4");
+    TORCH_CHECK(max_rows >= 1 && max_rows <= kLmScreenMaxRows, "max_rows must be in 1..8");
     const int dev = device.has_index() ? device.index() : c10::cuda::current_device();
     c10::cuda::CUDAGuard guard(dev);
     (void)get_lmhead_screen_workspace(dev, local_vocab);
@@ -6113,7 +6114,7 @@ void lm_head_exact_screen_argmax_op(
     const int64_t K = x_bf16.size(1);
     const int64_t V = weight_bf16.size(0);
     if (M == 0) return;
-    TORCH_CHECK(M >= 1 && M <= kLmScreenMaxRows, "lm_head_exact_screen_argmax supports M in 1..4, got ", M);
+    TORCH_CHECK(M >= 1 && M <= kLmScreenMaxRows, "lm_head_exact_screen_argmax supports M in 1..8, got ", M);
     TORCH_CHECK(weight_bf16.size(1) == K && K >= 128 && K <= kLmScreenMaxK && (K % 128) == 0, "Invalid K=", K);
     TORCH_CHECK(x_bf16.stride(1) == 1, "x_bf16 last dim must be contiguous");
     TORCH_CHECK(out_max_logit.numel() >= M && out_best_id.numel() >= M, "output buffers too small");
@@ -6147,27 +6148,46 @@ void lm_head_exact_screen_argmax_op(
         x_ptr, stride_x_m, xi8_ptr, xsc_ptr, xh_ptr, dx_ptr, static_cast<int>(M), static_cast<int>(K)
     );
 
-    auto launch_pass1 = [&](auto tm_tag) {
+    const size_t n_u32 = static_cast<size_t>(K >> 2);
+    const size_t n_groups_sz = static_cast<size_t>(K >> 5);
+    const size_t n_super_sz = static_cast<size_t>(K >> 7);
+    const size_t pass1_row_smem =
+        n_u32 * sizeof(uint32_t) + n_groups_sz * sizeof(float) + 2ULL * n_super_sz * sizeof(float);
+
+    auto launch_pass1_slice = [&](auto tm_tag, int64_t m_off, int64_t m_cnt) {
         constexpr int kTM = decltype(tm_tag)::value;
-        const size_t smem_bytes =
-            static_cast<size_t>(kTM) * ((K >> 2) * sizeof(uint32_t) + (K >> 5) * sizeof(float) + 2ULL * (K >> 7) * sizeof(float));
+        const size_t smem_bytes = static_cast<size_t>(kTM) * pass1_row_smem;
+        const size_t u_off = static_cast<size_t>(m_off);
         sm121_lmhead_screen_pass1_kernel<kTM><<<static_cast<uint32_t>(n_tiles), 256, smem_bytes, st>>>(
             s_base + L.off_hi4,
             s_base + L.off_lo2,
             reinterpret_cast<const uint16_t*>(s_base + L.off_scales),
             reinterpret_cast<const uint32_t*>(s_base + L.off_rho_nu),
-            xi8_ptr, xsc_ptr, xh_ptr, dx_ptr,
-            ub_ptr, tval_ptr, trow_ptr,
-            static_cast<int>(M), static_cast<int>(V), static_cast<int>(K), n_tiles
+            xi8_ptr + u_off * n_u32,
+            xsc_ptr + u_off * n_groups_sz,
+            xh_ptr + u_off * n_super_sz,
+            dx_ptr + u_off * n_super_sz,
+            ub_ptr + u_off * static_cast<size_t>(V),
+            tval_ptr + u_off * static_cast<size_t>(n_tiles),
+            trow_ptr + u_off * static_cast<size_t>(n_tiles),
+            static_cast<int>(m_cnt), static_cast<int>(V), static_cast<int>(K), n_tiles
         );
     };
 
     if (M == 1) {
-        launch_pass1(std::integral_constant<int, 1>{});
+        launch_pass1_slice(std::integral_constant<int, 1>{}, 0, 1);
     } else if (M == 2) {
-        launch_pass1(std::integral_constant<int, 2>{});
+        launch_pass1_slice(std::integral_constant<int, 2>{}, 0, 2);
+    } else if (M <= 4) {
+        launch_pass1_slice(std::integral_constant<int, 4>{}, 0, M);
+    } else if (M <= 6 && 6ULL * pass1_row_smem <= kSm121DefaultDynSmemMax) {
+        launch_pass1_slice(std::integral_constant<int, 6>{}, 0, M);
+    } else if (8ULL * pass1_row_smem <= kSm121DefaultDynSmemMax) {
+        launch_pass1_slice(std::integral_constant<int, 8>{}, 0, M);
     } else {
-        launch_pass1(std::integral_constant<int, 4>{});
+        // K > 4096 fallback: stay within standard 48 KiB dynamic SMEM without cudaFuncSetAttribute.
+        launch_pass1_slice(std::integral_constant<int, 4>{}, 0, 4);
+        launch_pass1_slice(std::integral_constant<int, 4>{}, 4, M - 4);
     }
 
     sm121_lmhead_screen_seed_kernel<<<static_cast<uint32_t>(M), 256, 0, st>>>(
@@ -6191,10 +6211,10 @@ void lm_head_exact_screen_argmax_op(
 }
 
 // ============================================================================
-// PART 8: SM121 M <= 4 Launch-Free Inline-Quant & Swizzled-QA MXFP8 GEMV
+// PART 8: SM121 M <= 8 Launch-Free Inline-Quant & Swizzled-QA MXFP8 GEMV
 // ============================================================================
 
-constexpr int kMxfp8SmallMMax = 4;
+constexpr int kMxfp8SmallMMax = 8;
 constexpr int kMxfp8SmallKMax = 8192;
 
 M5_DEVICE size_t m5_f8_128x4_offset(uint32_t row, uint32_t group, uint32_t num_gt) noexcept {
@@ -6213,7 +6233,7 @@ M5_DEVICE uint32_t m5_fetch_f8_128x4_u32(const uint8_t* scale_swiz, uint32_t row
 }
 
 template <int TILE_M, bool kPreQuant>
-__global__ void __launch_bounds__(256, 3) sm121_mxfp8_small_m_gemv_kernel(
+__global__ void __launch_bounds__(256, (TILE_M <= 4 ? 3 : 2)) sm121_mxfp8_small_m_gemv_kernel(
     const uint16_t* __restrict__ x_bf16,
     int64_t stride_x_m,
     const uint8_t* __restrict__ q_fp8,
@@ -6224,7 +6244,8 @@ __global__ void __launch_bounds__(256, 3) sm121_mxfp8_small_m_gemv_kernel(
     uint16_t* __restrict__ out_bf16,
     int M,
     int N,
-    int K
+    int K,
+    int row_offset
 ) {
     extern __shared__ uint4 smem_u4[];
     const uint32_t n_u4 = static_cast<uint32_t>(K >> 4);
@@ -6241,19 +6262,20 @@ __global__ void __launch_bounds__(256, 3) sm121_mxfp8_small_m_gemv_kernel(
     const uint32_t lane = tid & 31U;
     const int row_n = static_cast<int>(blockIdx.x * 8U + wid);
 
-    // Stage/quantize M <= 4 activation rows into SMEM once per CTA
+    // Stage/quantize M <= 8 activation rows into SMEM once per CTA
     const int valid_m = (M < TILE_M) ? M : TILE_M;
     if constexpr (kPreQuant) {
-        const auto* q_u4 = reinterpret_cast<const uint4*>(q_fp8);
+        const auto* q_u4 = reinterpret_cast<const uint4*>(q_fp8 + static_cast<size_t>(row_offset) * static_cast<size_t>(K));
         const uint32_t total_u4 = static_cast<uint32_t>(valid_m) * n_u4;
         for (uint32_t idx = tid; idx < total_u4; idx += 256U) {
             s_x_u4[idx] = q_u4[idx];
         }
         const uint32_t total_g = static_cast<uint32_t>(valid_m) * n_groups;
+        const uint32_t row_off_u32 = static_cast<uint32_t>(row_offset);
         for (uint32_t idx = tid; idx < total_g; idx += 256U) {
             const uint32_t m = idx / n_groups;
             const uint32_t g = idx - m * n_groups;
-            s_xs[idx] = m5_ue8m0_to_f32(q_scale_swiz[m5_f8_128x4_offset(m, g, num_gt)]);
+            s_xs[idx] = m5_ue8m0_to_f32(q_scale_swiz[m5_f8_128x4_offset(row_off_u32 + m, g, num_gt)]);
         }
     } else {
         // 4 threads (1 sub-quad) quantize 1 MXFP8 block of 32 BF16 values (8 BF16s per thread)
@@ -6262,7 +6284,7 @@ __global__ void __launch_bounds__(256, 3) sm121_mxfp8_small_m_gemv_kernel(
         for (uint32_t idx = tid; idx < total_vec8; idx += 256U) {
             const uint32_t m = idx / vecs_per_row;
             const uint32_t v8 = idx - m * vecs_per_row;
-            const uint16_t* x_ptr = x_bf16 + static_cast<int64_t>(m) * stride_x_m + (v8 << 3);
+            const uint16_t* x_ptr = x_bf16 + static_cast<int64_t>(row_offset + static_cast<int>(m)) * stride_x_m + (v8 << 3);
             float yf[8];
             if ((reinterpret_cast<uintptr_t>(x_ptr) & 15ULL) == 0ULL) {
                 const uint4 xv = *reinterpret_cast<const uint4*>(x_ptr);
@@ -6337,15 +6359,23 @@ __global__ void __launch_bounds__(256, 3) sm121_mxfp8_small_m_gemv_kernel(
         for (int m = 0; m < TILE_M; ++m) {
             if (m < M) {
                 const uint4 xv = s_x_u4[static_cast<uint32_t>(m) * n_u4 + u4_off];
-                const float4 xf0 = m5_e4m3x4_to_f4(xv.x);
-                const float4 xf1 = m5_e4m3x4_to_f4(xv.y);
-                const float4 xf2 = m5_e4m3x4_to_f4(xv.z);
-                const float4 xf3 = m5_e4m3x4_to_f4(xv.w);
                 float p = 0.0f;
-                p = fmaf(wf0.x, xf0.x, fmaf(wf0.y, xf0.y, fmaf(wf0.z, xf0.z, fmaf(wf0.w, xf0.w, p))));
-                p = fmaf(wf1.x, xf1.x, fmaf(wf1.y, xf1.y, fmaf(wf1.z, xf1.z, fmaf(wf1.w, xf1.w, p))));
-                p = fmaf(wf2.x, xf2.x, fmaf(wf2.y, xf2.y, fmaf(wf2.z, xf2.z, fmaf(wf2.w, xf2.w, p))));
-                p = fmaf(wf3.x, xf3.x, fmaf(wf3.y, xf3.y, fmaf(wf3.z, xf3.z, fmaf(wf3.w, xf3.w, p))));
+                {
+                    const float4 xf0 = m5_e4m3x4_to_f4(xv.x);
+                    p = fmaf(wf0.x, xf0.x, fmaf(wf0.y, xf0.y, fmaf(wf0.z, xf0.z, fmaf(wf0.w, xf0.w, p))));
+                }
+                {
+                    const float4 xf1 = m5_e4m3x4_to_f4(xv.y);
+                    p = fmaf(wf1.x, xf1.x, fmaf(wf1.y, xf1.y, fmaf(wf1.z, xf1.z, fmaf(wf1.w, xf1.w, p))));
+                }
+                {
+                    const float4 xf2 = m5_e4m3x4_to_f4(xv.z);
+                    p = fmaf(wf2.x, xf2.x, fmaf(wf2.y, xf2.y, fmaf(wf2.z, xf2.z, fmaf(wf2.w, xf2.w, p))));
+                }
+                {
+                    const float4 xf3 = m5_e4m3x4_to_f4(xv.w);
+                    p = fmaf(wf3.x, xf3.x, fmaf(wf3.y, xf3.y, fmaf(wf3.z, xf3.z, fmaf(wf3.w, xf3.w, p))));
+                }
                 acc[m] = fmaf(p, sw * s_xs[static_cast<uint32_t>(m) * n_groups + g_idx], acc[m]);
             }
         }
@@ -6386,7 +6416,7 @@ __global__ void __launch_bounds__(256, 3) sm121_mxfp8_small_m_gemv_kernel(
                 sum += __shfl_down_sync(0xFFFFFFFFU, sum, off);
             }
             if (lane == 0U) {
-                out_bf16[static_cast<size_t>(m) * N + row_n] = f32_to_bf16_u16(sum + bias_val);
+                out_bf16[static_cast<size_t>(row_offset + m) * N + row_n] = f32_to_bf16_u16(sum + bias_val);
             }
         }
     }
@@ -6411,7 +6441,7 @@ void mxfp8_small_m_gemv_op(
     const int64_t M = output.size(0);
     if (M == 0 || N == 0) return;
 
-    TORCH_CHECK(M >= 1 && M <= kMxfp8SmallMMax, "mxfp8_small_m_gemv supports M in 1..4, got ", M);
+    TORCH_CHECK(M >= 1 && M <= kMxfp8SmallMMax, "mxfp8_small_m_gemv supports M in 1..8, got ", M);
     TORCH_CHECK(K >= 128 && K <= kMxfp8SmallKMax && (K % 128) == 0, "mxfp8_small_m_gemv requires 128 <= K <= 8192 and K % 128 == 0, got ", K);
     TORCH_CHECK(output.size(1) == N, "output shape mismatch");
 
@@ -6462,10 +6492,12 @@ void mxfp8_small_m_gemv_op(
     cudaStream_t st = c10::cuda::getCurrentCUDAStream(dev).stream();
     const uint32_t grid_n = static_cast<uint32_t>((N + 7) / 8);
 
-    auto launch = [&](auto tm_tag, auto pq_tag) {
+    const size_t row_smem = static_cast<size_t>(K) + static_cast<size_t>(n_groups) * sizeof(float);
+
+    auto launch_slice = [&](auto tm_tag, auto pq_tag, int64_t m_off, int64_t m_cnt) {
         constexpr int kTM = decltype(tm_tag)::value;
         constexpr bool kPQ = decltype(pq_tag)::value;
-        const size_t smem_bytes = static_cast<size_t>(kTM) * (static_cast<size_t>(K) + static_cast<size_t>(n_groups) * sizeof(float));
+        const size_t smem_bytes = static_cast<size_t>(kTM) * row_smem;
         sm121_mxfp8_small_m_gemv_kernel<kTM, kPQ><<<grid_n, 256, smem_bytes, st>>>(
             x_ptr,
             stride_x_m,
@@ -6475,19 +6507,28 @@ void mxfp8_small_m_gemv_op(
             weight_scale.data_ptr<uint8_t>(),
             b_ptr,
             reinterpret_cast<uint16_t*>(output.data_ptr()),
-            static_cast<int>(M),
+            static_cast<int>(m_cnt),
             static_cast<int>(N),
-            static_cast<int>(K)
+            static_cast<int>(K),
+            static_cast<int>(m_off)
         );
     };
 
     auto dispatch_m = [&](auto pq_tag) {
         if (M == 1) {
-            launch(std::integral_constant<int, 1>{}, pq_tag);
+            launch_slice(std::integral_constant<int, 1>{}, pq_tag, 0, 1);
         } else if (M == 2) {
-            launch(std::integral_constant<int, 2>{}, pq_tag);
+            launch_slice(std::integral_constant<int, 2>{}, pq_tag, 0, 2);
+        } else if (M <= 4) {
+            launch_slice(std::integral_constant<int, 4>{}, pq_tag, 0, M);
+        } else if (M <= 6 && 6ULL * row_smem <= kSm121DefaultDynSmemMax) {
+            launch_slice(std::integral_constant<int, 6>{}, pq_tag, 0, M);
+        } else if (8ULL * row_smem <= kSm121DefaultDynSmemMax) {
+            launch_slice(std::integral_constant<int, 8>{}, pq_tag, 0, M);
         } else {
-            launch(std::integral_constant<int, 4>{}, pq_tag);
+            // K > 5120 fallback: stay within standard 48 KiB dynamic SMEM without cudaFuncSetAttribute.
+            launch_slice(std::integral_constant<int, 4>{}, pq_tag, 0, 4);
+            launch_slice(std::integral_constant<int, 4>{}, pq_tag, 4, M - 4);
         }
     };
 

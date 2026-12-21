@@ -3754,7 +3754,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             m_rows = int(sample_hidden_states.shape[0])
             screen_pair = (
                 self.model.exact_screen_argmax_local(sample_hidden_states)
-                if 1 <= m_rows <= 4
+                if 1 <= m_rows <= 8
                 and hasattr(self.model, "exact_screen_argmax_local")
                 else None
             )
@@ -3798,7 +3798,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if (
             not rejection
             and input_batch._ytree_batch is None
-            and 1 <= int(sample_hidden_states.shape[0]) <= 4
+            and 1 <= int(sample_hidden_states.shape[0]) <= 8
             and hasattr(self.model, "exact_screen_argmax_local")
         ):
             screen_pair = self.model.exact_screen_argmax_local(sample_hidden_states)
@@ -4118,7 +4118,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             grammar_output is not None
             or has_sink_rejection
             or input_batch.num_reqs < 1
-            or input_batch.num_reqs > 4
+            or input_batch.num_reqs > 8
             or input_batch.num_draft_tokens != 0
             or m_rows != input_batch.num_reqs
             or self.sampler is None

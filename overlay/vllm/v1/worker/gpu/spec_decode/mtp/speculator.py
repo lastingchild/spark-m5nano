@@ -211,43 +211,62 @@ def _vp_greedy_combine_kernel(
         s_sum = tl.load(gathered_ptr + base + 3, mask=mask, other=0.0)
 
     win_rank = tl.argmax(r_max1, axis=0, tie_break_left=True)
+    win_val = tl.max(r_max1, axis=0)
     win_id = tl.sum(tl.where(ranks == win_rank, r_id1, 0.0), axis=0).to(tl.int64)
     tl.store(sampled_ptr + row, win_id)
 
-    tl.store(shard_maxes_ptr + row * TP_SIZE + ranks, s_max, mask=mask)
-    tl.store(shard_sums_ptr + row * TP_SIZE + ranks, s_sum, mask=mask)
+    req = tl.load(idx_mapping_ptr + row).to(tl.int64)
+    temp = tl.load(temp_ptr + req, mask=req >= 0, other=0.0).to(tl.float32)
+    temp = tl.where(temp > 0.0, temp, 1.0)
+    win_scaled = tl.where(win_val > float("-inf"), win_val / temp, float("-inf"))
+    raw_glob_max = tl.max(s_max, axis=0)
+    glob_s_max = tl.maximum(raw_glob_max, win_scaled)
+    part_terms = tl.where(
+        mask & (glob_s_max > float("-inf")),
+        s_sum * tl.exp(s_max - glob_s_max),
+        0.0,
+    )
+    glob_s_sum = tl.sum(part_terms, axis=0)
+    win_exp = tl.where(
+        (glob_s_max > float("-inf")) & (win_scaled > float("-inf")),
+        tl.exp(win_scaled - glob_s_max),
+        0.0,
+    )
+    eff_glob_sum = tl.maximum(glob_s_sum, win_exp)
+    prim_prob = tl.where(
+        (eff_glob_sum > 0.0) & (win_exp > 0.0),
+        win_exp / eff_glob_sum,
+        0.0,
+    )
 
-    if STORE_RUNNER_UP:
-        win_val = tl.max(r_max1, axis=0)
-        cand2_val = tl.where(ranks == win_rank, r_max2, r_max1)
-        cand2_id = tl.where(ranks == win_rank, r_id2, r_id1)
-        sec_rank = tl.argmax(cand2_val, axis=0, tie_break_left=True)
-        sec_val = tl.max(cand2_val, axis=0)
-        sec_id = tl.sum(tl.where(ranks == sec_rank, cand2_id, 0.0), axis=0).to(tl.int64)
+    # Re-anchor shard stats at post-BF16-rescore win_scaled so predict_from_stats never
+    # sees s_sum < 1.0 (fake p_top1 > 1.0) when BF16 rescore lowers an MXFP4 outlier spike.
+    inv_prim = tl.where(prim_prob > 1e-12, 1.0 / prim_prob, 1.0)
+    part_share = tl.where(
+        glob_s_sum > 0.0,
+        part_terms / glob_s_sum,
+        1.0 / TP_SIZE,
+    )
+    anch_max = tl.where(win_scaled > float("-inf"), win_scaled, 0.0)
+    anch_sum = tl.where(mask, part_share * inv_prim, 0.0)
+    tl.store(shard_maxes_ptr + row * TP_SIZE + ranks, anch_max, mask=mask)
+    tl.store(shard_sums_ptr + row * TP_SIZE + ranks, anch_sum, mask=mask)
 
-        step_idx = tl.load(draft_step_ptr).to(tl.int64)
-        if (step_idx >= 0) & (step_idx < max_runner_steps):
-            req = tl.load(idx_mapping_ptr + row).to(tl.int64)
-            temp = tl.load(temp_ptr + req, mask=req >= 0, other=0.0).to(tl.float32)
-            temp = tl.where(temp > 0.0, temp, 1.0)
-            glob_s_max = tl.max(s_max, axis=0)
-            glob_s_sum = tl.where(
-                glob_s_max > float("-inf"),
-                tl.sum(tl.where(mask, s_sum * tl.exp(s_max - glob_s_max), 0.0), axis=0),
-                0.0,
-            )
-            prim_prob = tl.where(
-                (glob_s_sum > 0.0) & (win_val > float("-inf")),
-                tl.exp(win_val / temp - glob_s_max) / glob_s_sum,
-                0.0,
-            )
+    step_idx = tl.load(draft_step_ptr).to(tl.int64)
+    if (step_idx >= 0) & (step_idx < max_runner_steps):
+        r_off = row * runner_up_stride + step_idx
+        tl.store(primary_probs_ptr + r_off, prim_prob)
+        if STORE_RUNNER_UP:
+            cand2_val = tl.where(ranks == win_rank, r_max2, r_max1)
+            cand2_id = tl.where(ranks == win_rank, r_id2, r_id1)
+            sec_rank = tl.argmax(cand2_val, axis=0, tie_break_left=True)
+            sec_val = tl.max(cand2_val, axis=0)
+            sec_id = tl.sum(tl.where(ranks == sec_rank, cand2_id, 0.0), axis=0).to(tl.int64)
             sec_prob = tl.where(
-                (glob_s_sum > 0.0) & (sec_val > float("-inf")),
-                tl.exp(sec_val / temp - glob_s_max) / glob_s_sum,
+                (eff_glob_sum > 0.0) & (sec_val > float("-inf")),
+                tl.minimum(1.0, tl.exp(sec_val / temp - glob_s_max) / eff_glob_sum),
                 0.0,
             )
-            r_off = row * runner_up_stride + step_idx
-            tl.store(primary_probs_ptr + r_off, prim_prob)
             tl.store(runner_up_ids_ptr + r_off, sec_id)
             tl.store(runner_up_probs_ptr + r_off, sec_prob)
 
@@ -264,11 +283,90 @@ def _load_virt_tok(all_tok_base, draft_row_base, hist_len, idx):
 
 
 @triton.jit
+def _mtp_fuse_and_gate_neural_conf(
+    fused_n_conf,
+    s_offs,
+    in_neural,
+    neural_cum_tau,
+    neural_step_tau,
+    min_neural_drafts,
+    min_keep_conf,
+):
+    safe_c = tl.where(in_neural, tl.maximum(fused_n_conf, 1e-9), 1.0)
+    cum_prob = tl.exp(tl.cumsum(tl.log(safe_c), axis=0))
+    step_ok = (fused_n_conf >= neural_step_tau) & (cum_prob >= neural_cum_tau)
+    fail_i32 = tl.where(
+        in_neural & (s_offs >= min_neural_drafts) & (~step_ok), 1, 0
+    )
+    any_prior_fail = tl.cumsum(fail_i32, axis=0) > 0
+    kept = tl.where(
+        s_offs < min_neural_drafts,
+        tl.maximum(fused_n_conf, min_keep_conf),
+        fused_n_conf,
+    )
+    return tl.where(any_prior_fail, 0.0, kept)
+
+
+@triton.jit
+def _mtp_neural_conf_gate_kernel(
+    conf_ptr,
+    conf_stride,
+    primary_probs_ptr,
+    primary_prob_stride,
+    neural_steps,
+    total_steps,
+    idle_conf,
+    min_neural_conf,
+    mtp_prob_weight,
+    neural_cum_tau,
+    neural_step_tau,
+    min_neural_drafts,
+    min_keep_conf,
+    MAX_SPEC_STEPS: tl.constexpr,
+):
+    r = tl.program_id(0).to(tl.int64)
+    conf_row_base = conf_ptr + r * conf_stride
+    prob_row_base = primary_probs_ptr + r * primary_prob_stride
+    s_offs = tl.arange(0, MAX_SPEC_STEPS).to(tl.int64)
+    eff_neural = tl.minimum(neural_steps, total_steps)
+    in_neural = s_offs < eff_neural
+    in_tail = (s_offs >= eff_neural) & (s_offs < total_steps)
+
+    est_n_conf = tl.load(conf_row_base + s_offs, mask=in_neural, other=0.0)
+    p1_n_conf = tl.load(prob_row_base + s_offs, mask=in_neural, other=0.0)
+    fused_n_conf = tl.where(
+        mtp_prob_weight >= 1.0,
+        p1_n_conf,
+        tl.where(
+            mtp_prob_weight <= 0.0,
+            est_n_conf,
+            (1.0 - mtp_prob_weight) * est_n_conf + mtp_prob_weight * p1_n_conf,
+        ),
+    )
+    fused_n_conf = tl.minimum(1.0, tl.maximum(fused_n_conf, min_neural_conf))
+    enable_gate = (neural_cum_tau > 0.0) | (neural_step_tau > 0.0)
+    cand_gated = _mtp_fuse_and_gate_neural_conf(
+        fused_n_conf,
+        s_offs,
+        in_neural,
+        neural_cum_tau,
+        neural_step_tau,
+        min_neural_drafts,
+        min_keep_conf,
+    )
+    gated_n_conf = tl.where(enable_gate, cand_gated, fused_n_conf)
+    tl.store(conf_row_base + s_offs, gated_n_conf, mask=in_neural)
+    tl.store(conf_row_base + s_offs, idle_conf, mask=in_tail)
+
+
+@triton.jit
 def _mtp_tail_copy_extend_kernel(
     draft_tokens_ptr,
     draft_stride,
     conf_ptr,
     conf_stride,
+    primary_probs_ptr,
+    primary_prob_stride,
     idx_mapping_ptr,
     all_token_ids_ptr,
     tok_stride,
@@ -280,6 +378,11 @@ def _mtp_tail_copy_extend_kernel(
     idle_conf,
     min_neural_conf,
     fallback_anchor,
+    mtp_prob_weight,
+    neural_cum_tau,
+    neural_step_tau,
+    min_neural_drafts,
+    min_keep_conf,
     MAX_WINDOW: tl.constexpr,
     BLOCK_SCAN: tl.constexpr,
     MAX_SPEC_STEPS: tl.constexpr,
@@ -298,18 +401,35 @@ def _mtp_tail_copy_extend_kernel(
     slot = tl.load(idx_mapping_ptr + r).to(tl.int64)
     draft_row_base = draft_tokens_ptr + r * draft_stride
     conf_row_base = conf_ptr + r * conf_stride
+    prob_row_base = primary_probs_ptr + r * primary_prob_stride
 
     s_offs = tl.arange(0, MAX_SPEC_STEPS).to(tl.int64)
     in_neural = s_offs < neural_steps
     in_tail = (s_offs >= neural_steps) & (s_offs < total_steps)
 
-    if min_neural_conf > 0.0:
-        cur_n_conf = tl.load(conf_row_base + s_offs, mask=in_neural, other=0.0)
-        tl.store(
-            conf_row_base + s_offs,
-            tl.maximum(cur_n_conf, min_neural_conf),
-            mask=in_neural,
-        )
+    est_n_conf = tl.load(conf_row_base + s_offs, mask=in_neural, other=0.0)
+    p1_n_conf = tl.load(prob_row_base + s_offs, mask=in_neural, other=0.0)
+    fused_n_conf = tl.where(
+        mtp_prob_weight >= 1.0,
+        p1_n_conf,
+        tl.where(
+            mtp_prob_weight <= 0.0,
+            est_n_conf,
+            (1.0 - mtp_prob_weight) * est_n_conf + mtp_prob_weight * p1_n_conf,
+        ),
+    )
+    fused_n_conf = tl.minimum(1.0, tl.maximum(fused_n_conf, min_neural_conf))
+    enable_gate = (neural_cum_tau > 0.0) | (neural_step_tau > 0.0)
+    cand_gated = _mtp_fuse_and_gate_neural_conf(
+        fused_n_conf,
+        s_offs,
+        in_neural,
+        neural_cum_tau,
+        neural_step_tau,
+        min_neural_drafts,
+        min_keep_conf,
+    )
+    gated_n_conf = tl.where(enable_gate, cand_gated, fused_n_conf)
 
     last_neural_tok = tl.load(
         draft_row_base + tl.maximum(neural_steps - 1, 0),
@@ -318,6 +438,7 @@ def _mtp_tail_copy_extend_kernel(
     )
 
     if slot < 0:
+        tl.store(conf_row_base + s_offs, gated_n_conf, mask=in_neural)
         tl.store(draft_row_base + s_offs, last_neural_tok, mask=in_tail)
         tl.store(conf_row_base + s_offs, idle_conf, mask=in_tail)
         return
@@ -325,6 +446,7 @@ def _mtp_tail_copy_extend_kernel(
     hist_len = tl.load(total_len_ptr + slot).to(tl.int64)
     virt_len = hist_len + neural_steps
     if hist_len <= min_match or virt_len < min_match + 1:
+        tl.store(conf_row_base + s_offs, gated_n_conf, mask=in_neural)
         tl.store(draft_row_base + s_offs, last_neural_tok, mask=in_tail)
         tl.store(conf_row_base + s_offs, idle_conf, mask=in_tail)
         return
@@ -444,10 +566,9 @@ def _mtp_tail_copy_extend_kernel(
             tl.where(has_src, copied, last_neural_tok),
             mask=in_fill,
         )
-        cur_n_conf = tl.load(conf_row_base + s_offs, mask=in_kept, other=0.0)
         tl.store(
             conf_row_base + s_offs,
-            tl.maximum(cur_n_conf, match_conf),
+            tl.maximum(fused_n_conf, match_conf),
             mask=in_kept,
         )
         tl.store(
@@ -456,6 +577,7 @@ def _mtp_tail_copy_extend_kernel(
             mask=in_fill,
         )
     else:
+        tl.store(conf_row_base + s_offs, gated_n_conf, mask=in_neural)
         tl.store(draft_row_base + s_offs, last_neural_tok, mask=in_tail)
         tl.store(conf_row_base + s_offs, idle_conf, mask=in_tail)
 
@@ -534,7 +656,23 @@ class MTPSpeculator(AutoRegressiveSpeculator):
             os.environ.get("SPARK_M5_TAIL_IDLE_CONF_MULTI", "0.0")
         )
         self._min_neural_conf_c1 = float(
-            os.environ.get("SPARK_M5_MIN_NEURAL_CONF_C1", "0.75")
+            os.environ.get("SPARK_M5_MIN_NEURAL_CONF_C1", "0.0")
+        )
+        self._av_mtp_prob_weight = min(
+            1.0,
+            max(0.0, float(os.environ.get("SPARK_M5_AV_MTP_PROB_WEIGHT", "0.5"))),
+        )
+        self._neural_cum_tau_c1 = max(
+            0.0, float(os.environ.get("SPARK_M5_NEURAL_CUM_TAU_C1", "0.08"))
+        )
+        self._neural_step_tau_c1 = max(
+            0.0, float(os.environ.get("SPARK_M5_NEURAL_STEP_TAU_C1", "0.18"))
+        )
+        self._min_neural_drafts_c1 = max(
+            1, int(os.environ.get("SPARK_M5_MIN_NEURAL_DRAFTS_C1", "1"))
+        )
+        self._min_keep_conf_c1 = max(
+            0.0, float(os.environ.get("SPARK_M5_MIN_KEEP_CONF_C1", "0.05"))
         )
         self._max_spec_steps_pow2 = max(
             16, triton.next_power_of_2(max(int(self.num_speculative_steps), 1))
@@ -773,15 +911,11 @@ class MTPSpeculator(AutoRegressiveSpeculator):
             STORE_RUNNER_UP=store_runner_up,
         )
         if self.acceptance_estimator is not None:
-            est_maxes = (
-                self._vp_blk_s_max[:rows] if self._vp_tp_size == 1 else shard_maxes
-            )
-            est_sums = (
-                self._vp_blk_s_sum[:rows] if self._vp_tp_size == 1 else shard_sums
-            )
+            # shard_maxes and shard_sums are re-anchored at post-BF16-rescore win_scaled
+            # for both TP=1 and TP>=2 inside _vp_greedy_combine_kernel.
             self.acceptance_estimator.predict_from_stats(
-                est_maxes,
-                est_sums,
+                shard_maxes,
+                shard_sums,
                 idx_mapping,
                 draft_step,
                 self.draft_token_confidence_probs,
@@ -888,7 +1022,7 @@ class MTPSpeculator(AutoRegressiveSpeculator):
             if self.use_fused_multi_step_decode
             else min(target_steps, neural_cap)
         )
-        if dummy_run or is_profile or target_steps <= neural_cap:
+        if dummy_run or is_profile:
             out = super().propose(
                 input_batch,
                 attn_metadata,
@@ -937,10 +1071,25 @@ class MTPSpeculator(AutoRegressiveSpeculator):
             self._tail_idle_conf_c1 if num_reqs == 1 else self._tail_idle_conf_multi
         )
         min_neural_conf = self._min_neural_conf_c1 if num_reqs == 1 else 0.0
+        neural_cum_tau = self._neural_cum_tau_c1 if num_reqs == 1 else 0.0
+        neural_step_tau = self._neural_step_tau_c1 if num_reqs == 1 else 0.0
+        min_neural_drafts = self._min_neural_drafts_c1 if num_reqs == 1 else 1
+        min_keep_conf = self._min_keep_conf_c1 if num_reqs == 1 else 0.0
+        if self._vp_greedy_stats:
+            prob_buf = self._vp_primary_probs
+            prob_stride = self._vp_primary_probs.stride(0)
+            eff_prob_weight = (
+                1.0 if self.acceptance_estimator is None else self._av_mtp_prob_weight
+            )
+        else:
+            prob_buf = self.draft_token_confidence_probs
+            prob_stride = self.draft_token_confidence_probs.stride(0)
+            eff_prob_weight = 0.0
 
         if (
             not input_batch.has_prefill
             and self._tail_ext_enabled
+            and target_steps > neural_cap
             and self._req_states is not None
         ):
             all_tok = self._req_states.all_token_ids.gpu
@@ -950,6 +1099,8 @@ class MTPSpeculator(AutoRegressiveSpeculator):
                 self.draft_tokens.stride(0),
                 self.draft_token_confidence_probs,
                 self.draft_token_confidence_probs.stride(0),
+                prob_buf,
+                prob_stride,
                 input_batch.idx_mapping,
                 all_tok,
                 all_tok.stride(0),
@@ -961,21 +1112,37 @@ class MTPSpeculator(AutoRegressiveSpeculator):
                 idle_conf,
                 min_neural_conf,
                 self._tail_ext_fallback_anchor,
+                eff_prob_weight,
+                neural_cum_tau,
+                neural_step_tau,
+                min_neural_drafts,
+                min_keep_conf,
                 MAX_WINDOW=16384,
                 BLOCK_SCAN=128,
                 MAX_SPEC_STEPS=self._max_spec_steps_pow2,
                 num_warps=4,
             )
         else:
-            self.draft_tokens[:num_reqs, neural_cap:target_steps] = self.draft_tokens[
-                :num_reqs, neural_cap - 1 : neural_cap
-            ]
-            if min_neural_conf > 0.0:
-                self.draft_token_confidence_probs[:num_reqs, :neural_cap].clamp_(
-                    min=min_neural_conf
+            if target_steps > neural_cap:
+                self.draft_tokens[:num_reqs, neural_cap:target_steps] = (
+                    self.draft_tokens[:num_reqs, neural_cap - 1 : neural_cap]
                 )
-            self.draft_token_confidence_probs[:num_reqs, neural_cap:target_steps] = (
-                idle_conf
+            _mtp_neural_conf_gate_kernel[(num_reqs,)](
+                self.draft_token_confidence_probs,
+                self.draft_token_confidence_probs.stride(0),
+                prob_buf,
+                prob_stride,
+                neural_cap,
+                target_steps,
+                idle_conf,
+                min_neural_conf,
+                eff_prob_weight,
+                neural_cum_tau,
+                neural_step_tau,
+                min_neural_drafts,
+                min_keep_conf,
+                MAX_SPEC_STEPS=self._max_spec_steps_pow2,
+                num_warps=2,
             )
         return self.draft_tokens[:num_reqs, :target_steps]
 

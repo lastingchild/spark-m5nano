@@ -2,10 +2,10 @@
 """GPU parity verifier for spark-m5nano Wave 3C SM121 kernels and Y-Tree top-k compaction.
 
 Verifies on live SM121 hardware:
-1. `lm_head_build_exact_screen` + `lm_head_exact_screen_argmax` (`M=1..4`, `[131072, 3072]` BF16,
+1. `lm_head_build_exact_screen` + `lm_head_exact_screen_argmax` (`M=1..8`, `[131072, 3072]` BF16,
    including near-tied rows across `z_win = 3.8..5.5`): 100.000% 0-ULP exact argmax match against
    `torch.matmul(x.float(), w.float().T)` (or BF16->FP32 dot reference).
-2. `mxfp8_small_m_gemv` (`M=1..4`, raw BF16 inline-quant and `F8_128x4` swizzled prequant,
+2. `mxfp8_small_m_gemv` (`M=1..8`, raw BF16 inline-quant and `F8_128x4` swizzled prequant,
    `K in {768, 3072}`, `N in {384, 4096, 6144}`): <= 1 BF16 ULP vs exact block-32 MXFP8 reference.
 3. `maybe_mask_ml5_ytree_indexer_topk`: exact order-preserving hole-free compaction of
    `topk_indices_buffer` on alternate Y-Tree rows while leaving primary rows untouched.
@@ -85,7 +85,7 @@ def main() -> int:
         torch.bfloat16
     )
     screen = torch.ops.m5nano_sm121.lm_head_build_exact_screen(w_bf16)
-    for m in (1, 2, 3, 4):
+    for m in range(1, 9):
         x_bf16 = torch.randn((m, k_test), device=dev, dtype=torch.bfloat16)
         # Inject adversarial near-tie rows at z_win ~ 4.2
         ref_logits = torch.matmul(x_bf16.float(), w_bf16.float().T)
@@ -109,7 +109,7 @@ def main() -> int:
             w_fp8, w_e8m0, w_deq = _quant_bf16_to_mxfp8_ref(w_src)
             w_swiz = _f8_128x4_swizzle(w_e8m0)
             bias = (torch.randn((n,), device=dev) * 0.01).to(torch.bfloat16)
-            for m in (1, 2, 3, 4):
+            for m in range(1, 9):
                 x = torch.randn((m, k), device=dev, dtype=torch.bfloat16)
                 q_fp8, q_e8m0, x_deq = _quant_bf16_to_mxfp8_ref(x)
                 q_swiz = _f8_128x4_swizzle(q_e8m0)
@@ -139,7 +139,7 @@ def main() -> int:
                     raise AssertionError(
                         f"mxfp8_small_m_gemv ULP exceeded 1 at M={m},N={n},K={k}: inline={ulp_inline}, preq={ulp_preq}"
                     )
-            print(f"[PASS] mxfp8_small_m_gemv K={k}, N={n}, M=1..4: max ULP <= 1")
+            print(f"[PASS] mxfp8_small_m_gemv K={k}, N={n}, M=1..8: max ULP <= 1")
 
     # 3. Y-Tree topk mask + hole-free compaction test
     repo_overlay = Path(__file__).resolve().parents[1] / "overlay"

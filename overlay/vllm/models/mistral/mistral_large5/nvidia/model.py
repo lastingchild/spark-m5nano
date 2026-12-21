@@ -356,7 +356,7 @@ class MistralLarge5DecoderLayer(nn.Module):
         self.routed_moe_overlap: RoutedMoEOverlap | None = None
         self._prefill_comm_ctx = prefill_comm_ctx
         self._prefill_comm_min_tokens = max(
-            512, int(os.environ.get("SPARK_M5_PREFILL_COMM_MIN_TOKENS", "512"))
+            512, int(os.environ.get("SPARK_M5_PREFILL_COMM_MIN_TOKENS", "4096"))
         )
         num_streams = config.num_residual_streams
         max_forget = config.wide_residual_max_forget
@@ -1178,7 +1178,7 @@ class MistralLarge5Model(nn.Module):
         self.sp_residual = make_sp_residual(vllm_config, self)
         self._prefill_comm_ctx = prefill_comm_ctx
         self._prefill_comm_min_tokens = max(
-            512, int(os.environ.get("SPARK_M5_PREFILL_COMM_MIN_TOKENS", "512"))
+            512, int(os.environ.get("SPARK_M5_PREFILL_COMM_MIN_TOKENS", "4096"))
         )
         self._compiled_once = False
 
@@ -1683,21 +1683,25 @@ class MistralLarge5ForCausalLM(
             return False
         local_v = int(si.num_org_elements)
         w_valid = w[:local_v]
+        self._lm_head_screen_max_m = max(
+            1, min(int(os.environ.get("SPARK_M5_LMHEAD_SCREEN_MAX_M", "8")), 8)
+        )
         self._lm_head_screen_buf = torch.ops.m5nano_sm121.lm_head_build_exact_screen(
             w_valid
         )
         self._lm_head_screen_max_val = torch.empty(
-            (4,), dtype=torch.float32, device=w.device
+            (8,), dtype=torch.float32, device=w.device
         )
         self._lm_head_screen_best_id = torch.empty(
-            (4,), dtype=torch.int64, device=w.device
+            (8,), dtype=torch.int64, device=w.device
         )
         logger.info_once(
             "Target BF16 lm_head 6-bit Cauchy-Schwarz exact argmax screen ready "
-            "(shard [%d, %d), %.1f MiB read-only screen, target BF16 weight untouched).",
+            "(shard [%d, %d), %.1f MiB read-only screen, M<=%d, target BF16 weight untouched).",
             int(si.org_vocab_start_index),
             int(si.org_vocab_end_index),
             float(self._lm_head_screen_buf.numel()) / (1024.0 * 1024.0),
+            self._lm_head_screen_max_m,
         )
         return True
 
@@ -1711,7 +1715,8 @@ class MistralLarge5ForCausalLM(
         assert self._lm_head_screen_best_id is not None
         hs2d = hidden_states.reshape(-1, hidden_states.shape[-1])
         m = int(hs2d.shape[0])
-        if m < 1 or m > 4 or hs2d.dtype != torch.bfloat16:
+        max_m = int(getattr(self, "_lm_head_screen_max_m", 8))
+        if m < 1 or m > max_m or hs2d.dtype != torch.bfloat16:
             return None
         if hs2d.stride(-1) != 1:
             hs2d = hs2d.contiguous()
