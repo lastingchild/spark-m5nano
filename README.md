@@ -90,9 +90,9 @@ Standard benchmark protocol and criteria follow [`spark-ernie55`](https://github
 
 | Metric | Result |
 | --- | --- |
-| TP=2 Lossless `quality_gate` (`top_logprobs=20`, Wave 5D + GLP) | `mean_ppl=1.1681`, `loops=0/10` |
+| TP=2 Lossless `quality_gate` (`top_logprobs=20`, vs Wave 5C Lossless) | `mean_ppl=1.1681` (`dPPL=+0.62%`), **`KL(mean/p50/p95)=0.00217/0.00000/0.01380`**, `loops=0/10` |
 | TP=2 Fast `quality_gate` (`top_logprobs=20`, vs TP=2 Lossless) | `mean_ppl=1.1636` (`dPPL=-0.39%`), **`KL(mean/p50/p95)=0.00506/0.00003/0.02731`**, `loops=0/10` |
-| TP=1 Lossless `quality_gate` (`top_logprobs=20`, Wave 5D + GLP) | `mean_ppl=1.1653`, `loops=0/10` |
+| TP=1 Lossless `quality_gate` (`top_logprobs=20`, vs TP=2 Lossless) | `mean_ppl=1.1653` (`dPPL=-0.24%`), **`KL(mean/p50/p95)=0.00196/0.00000/0.01301`**, `loops=0/10` |
 | TP=1 Fast `quality_gate` (`top_logprobs=20`, vs TP=1 Lossless) | `mean_ppl=1.1686` (`dPPL=+0.28%`), **`KL(mean/p50/p95)=0.00605/0.00001/0.03119`**, `loops=0/10` |
 | GLP Weightless Co-Serving (`C=8` mixed stock + steered, TP=2 & TP=1) | `24/24` kernel parity PASS; `C=8` mixed wave (`short + 2.4K SP-prefill + T=0/1.0`) 8/8 OK; stock 0-ULP pre/post match & KV prefix-cache isolation PASS |
 | SM121 Kernel & GPU Parity Gates (`verify_wave5d/5c/5b/5a_gpu_parity.py`) | **`227` SM121 kernels `STACK=0, LOCAL=0` (`max_reg=132`)**; `5/5` Wave 5D + `6/6` Wave 5C/TP1 + `5/5` Wave 5B + `5/5` Wave 5A GPU parity gates **PASSED** |
