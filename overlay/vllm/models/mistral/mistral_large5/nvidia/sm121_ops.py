@@ -529,8 +529,29 @@ def sm121_bf16_small_m_max_tokens() -> int:
         and hasattr(torch.ops.m5nano_sm121, "bf16_small_m_gemv")
     ):
         return 0
-    raw = int(os.environ.get("SPARK_M5_BF16_SMALL_M_MAX_M", "16"))
+    raw = int(os.environ.get("SPARK_M5_BF16_SMALL_M_MAX_M", "8"))
     return max(0, min(raw, 16))
+
+
+def sm121_bf16_effective_max_m(k: int, norm_mode: int, max_small_m: int) -> int:
+    """Shape-aware BF16 small-M threshold:
+    - Narrow K (K <= 1536, e.g., K=1024 routed_expert_up_proj with fused strided
+      RMSNorm): 16 * K * 2 + 64 <= 48 KiB default SMEM (100% 1-pass, >= 2 CTAs/SM),
+      so allow up to SPARK_M5_BF16_SMALL_M_NARROW_MAX_M (default 16) even when
+      SPARK_M5_BF16_SMALL_M_MAX_M=8.
+    - Wide K (K >= 2048, e.g., K=2048/3072/4096): cap at min(max_small_m, 8) so M>=9
+      hands off to cuBLASLt m16n8k16 Tensor Core GEMM (override with
+      SPARK_M5_BF16_SMALL_M_FORCE_WIDE=1 to force M=9..16 onto 99 KiB 1-pass GEMV).
+    """
+    if max_small_m <= 0 or k <= 0:
+        return 0
+    extra = 64 if norm_mode == 1 else 0
+    if 16 * 2 * k + extra <= 49152:
+        narrow_cap = int(os.environ.get("SPARK_M5_BF16_SMALL_M_NARROW_MAX_M", "16"))
+        return max(0, min(max(max_small_m, narrow_cap), 16))
+    if os.environ.get("SPARK_M5_BF16_SMALL_M_FORCE_WIDE", "0") == "1":
+        return max(0, min(max_small_m, 16))
+    return max(0, min(max_small_m, 8))
 
 
 def spark_zerocopy_packed_ar_enabled() -> bool:
@@ -555,8 +576,9 @@ def _sm121_bf16_gemv_dispatch(
     out_dtype = torch.float32 if out_fp32 else torch.bfloat16
     if m == 0:
         return torch.empty((0, n), dtype=out_dtype, device=weight.device)
+    eff_max_m = sm121_bf16_effective_max_m(k, 0, max_small_m)
     if (
-        1 <= m <= max_small_m
+        1 <= m <= eff_max_m
         and 128 <= k <= _BF16_SMALL_M_MAX_K
         and (k % 128) == 0
         and x.is_cuda
@@ -620,8 +642,9 @@ def _sm121_bf16_dual_gemv_dispatch(
             torch.empty((0, n0), dtype=dt0, device=w0.device),
             torch.empty((0, n1), dtype=torch.bfloat16, device=w1.device),
         )
+    eff_max_m = sm121_bf16_effective_max_m(k, 0, max_small_m)
     if (
-        1 <= m <= max_small_m
+        1 <= m <= eff_max_m
         and 128 <= k <= _BF16_SMALL_M_MAX_K
         and (k % 128) == 0
         and x.is_cuda
@@ -679,8 +702,9 @@ def _sm121_bf16_rmsnorm_gemv_dispatch(
     n = int(weight.shape[0])
     if m == 0:
         return torch.empty((0, n), dtype=torch.bfloat16, device=weight.device)
+    eff_max_m = sm121_bf16_effective_max_m(k, 1, max_small_m)
     if (
-        1 <= m <= max_small_m
+        1 <= m <= eff_max_m
         and 128 <= k <= _BF16_SMALL_M_MAX_K
         and (k % 128) == 0
         and x.is_cuda
@@ -755,8 +779,9 @@ def _sm121_bf16_gemv_into_packed(
     if m == 0 or num_cols == 0:
         return
     out_view = packed_buf.narrow(1, col_offset, num_cols)
+    eff_max_m = sm121_bf16_effective_max_m(k, 0, max_small_m)
     if (
-        1 <= m <= max_small_m
+        1 <= m <= eff_max_m
         and 128 <= k <= _BF16_SMALL_M_MAX_K
         and (k % 128) == 0
         and x.is_cuda
@@ -932,6 +957,16 @@ def spark_stoch_mtp_draft_enabled() -> bool:
 
 def spark_safeprefix_topp_enabled() -> bool:
     return os.environ.get("SPARK_M5_SAFE_PREFIX_TOPP", "1") not in (
+        "0",
+        "false",
+        "False",
+        "off",
+        "OFF",
+    )
+
+
+def spark_safeprefix_sync_tier2_enabled() -> bool:
+    return os.environ.get("SPARK_M5_SAFE_PREFIX_SYNC_TIER2", "1") not in (
         "0",
         "false",
         "False",

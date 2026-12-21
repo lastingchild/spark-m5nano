@@ -3135,10 +3135,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 assert output.num_rejected is not None
                 return output, output.num_sampled, output.num_rejected
             input_batch.ensure_expanded_idx_mapping(self.input_buffers)
+            batch_has_stoch_mtp = self._batch_has_stoch_mtp(input_batch)
             if (
                 not has_ytree
                 and no_empty_think_reqs is None
-                and not self._speculator_has_stoch_mtp()
+                and not batch_has_stoch_mtp
                 and getattr(self, "_verifies_from_shards", lambda ib, go, sf: False)(
                     input_batch, grammar_output, sink_flags
                 )
@@ -3186,7 +3187,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if (
                 not has_ytree
                 and no_empty_think_reqs is None
-                and not self._speculator_has_stoch_mtp()
+                and not batch_has_stoch_mtp
                 and getattr(
                     self, "_samples_split_from_shards", lambda ib, go, sf: False
                 )(input_batch, grammar_output, sink_flags)
@@ -3244,7 +3245,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         ):
             sampler_output = self._verify_tree_full_logits(logits, input_batch)
         elif (
-            self._speculator_has_stoch_mtp()
+            self._batch_has_stoch_mtp(input_batch)
+            and grammar_output is None
             and input_batch._ytree_batch is None
             and shard_metadata is None
             and self.sink is None
@@ -4606,6 +4608,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and getattr(self.speculator, "_stoch_has_q", None) is not None
         )
 
+    def _batch_has_stoch_mtp(self, input_batch: InputBatch) -> bool:
+        if (
+            input_batch.num_reqs <= 0
+            or not self._speculator_has_stoch_mtp()
+            or self._stoch_elig_np is None
+        ):
+            return False
+        return bool(np.any(self._stoch_elig_np[input_batch.idx_mapping_np] != 0))
+
     def _stage_req_stoch_mtp_eligibility(
         self, req_idx: int, sampling_params: Any | None
     ) -> None:
@@ -4847,21 +4858,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             int(self.vocab_size),
         )
 
-        # Tier 2: Zero-host-sync GPU-predicated 32-bit exact radix & shard Gumbel tail
-        # (1-instruction GPU exit when d_any_tail == 0; handles top_p==1.0 & flat tails exact!)
+        # Tier 2: Exact 32-bit IEEE-754 radix & shard-local Gumbel tail.
+        # Wave 4G-1: Read C2C pinned host-mapped tail_gen flag written by verify_merge
+        # (computed solely from AllGathered gathered_packed + identical SamplingParams/stoch_q,
+        # guaranteeing 100% deterministic Rank-0/Rank-1 branch lockstep) so >99.99% of
+        # top_p=0.95 steps launch ZERO Tier-2 RoCE AllGathers and ZERO Tier-2 kernels!
+        from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
+            spark_safeprefix_sync_tier2_enabled,
+        )
+
         fast_only = os.environ.get("SPARK_M5_SAFE_PREFIX_FAST_ONLY", "0") == "1"
         idx_np = input_batch.idx_mapping_np
         temps_np = states.temperature.np[idx_np]
         top_k_np = states.top_k.np[idx_np]
         top_p_np = states.top_p.np[idx_np]
         min_p_np = states.min_p.np[idx_np]
-        any_has_k = bool(
-            np.any((temps_np > 0.0) & (top_k_np > 0) & (top_k_np < self.vocab_size))
-            or np.any(temps_np <= 0.0)
-        )
-        any_has_p_or_minp = bool(
-            np.any((temps_np > 0.0) & ((top_p_np < 1.0) | (min_p_np > 0.0)))
-        )
         all_pure_temp = bool(
             np.all(
                 (temps_np > 0.0)
@@ -4870,8 +4881,27 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 & ((top_k_np <= 0) | (top_k_np >= self.vocab_size))
             )
         )
+        if all_pure_temp:
+            run_tier2 = True
+        elif fast_only:
+            run_tier2 = False
+        elif spark_safeprefix_sync_tier2_enabled() and hasattr(
+            torch.ops.m5nano_sm121, "safeprefix_need_tail_sync"
+        ):
+            run_tier2 = bool(
+                torch.ops.m5nano_sm121.safeprefix_need_tail_sync(device)
+            )
+        else:
+            run_tier2 = True
 
-        if not fast_only or all_pure_temp:
+        if run_tier2:
+            any_has_k = bool(
+                np.any((temps_np > 0.0) & (top_k_np > 0) & (top_k_np < self.vocab_size))
+                or np.any(temps_np <= 0.0)
+            )
+            any_has_p_or_minp = bool(
+                np.any((temps_np > 0.0) & ((top_p_np < 1.0) | (min_p_np > 0.0)))
+            )
             if all_pure_temp:
                 gathered_draft_p = torch.ops.m5nano_sm121.safeprefix_workspace_row_p_draft(
                     total_rows, device
@@ -4943,25 +4973,30 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                             rd,
                         )
                 padded_rows = ((total_rows + 3) // 4) * 4
-                draft_p_local = torch.zeros(
-                    (1, padded_rows), dtype=torch.float32, device=device
-                )
-                torch.ops.m5nano_sm121.safeprefix_tail_draft_prob(
-                    local_logits,
-                    draft_arg,
-                    input_batch.expanded_idx_mapping,
-                    states.temperature.gpu,
-                    states.top_k.gpu,
-                    int(shard.org_vocab_start_index),
-                    int(shard.num_org_elements),
-                    int(self.vocab_size),
-                    draft_p_local,
-                )
-                gathered_draft_p = (
-                    draft_p_local
-                    if tp_size == 1
-                    else tensor_model_parallel_all_gather(draft_p_local, dim=0)
-                )
+                if has_drafts:
+                    draft_p_local = torch.zeros(
+                        (1, padded_rows), dtype=torch.float32, device=device
+                    )
+                    torch.ops.m5nano_sm121.safeprefix_tail_draft_prob(
+                        local_logits,
+                        draft_arg,
+                        input_batch.expanded_idx_mapping,
+                        states.temperature.gpu,
+                        states.top_k.gpu,
+                        int(shard.org_vocab_start_index),
+                        int(shard.num_org_elements),
+                        int(self.vocab_size),
+                        draft_p_local,
+                    )
+                    gathered_draft_p = (
+                        draft_p_local
+                        if tp_size == 1
+                        else tensor_model_parallel_all_gather(draft_p_local, dim=0)
+                    )
+                else:
+                    gathered_draft_p = torch.zeros(
+                        (tp_size, padded_rows), dtype=torch.float32, device=device
+                    )
 
             gumbel_pairs = torch.empty(
                 (1, num_reqs, 4), dtype=torch.float32, device=device
@@ -4999,25 +5034,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         del local_logits
-        if has_drafts:
-            num_sampled, num_rejected = get_num_sampled_and_rejected(
-                num_sampled_raw,
-                input_batch.seq_lens,
-                input_batch.cu_num_logits,
-                input_batch.idx_mapping,
-                self.sampler.req_states.prefill_len.gpu,
-                dead_row_cut=dead_row_cut,
-            )
-            out_tokens = sampled
-        else:
-            num_sampled, num_rejected = get_num_sampled_and_rejected(
-                None,
-                input_batch.seq_lens,
-                input_batch.cu_num_logits,
-                input_batch.idx_mapping,
-                self.sampler.req_states.prefill_len.gpu,
-            )
-            out_tokens = sampled if self._sampler_out_2d else sampled.view(-1)
+        num_sampled, num_rejected = get_num_sampled_and_rejected(
+            num_sampled_raw,
+            input_batch.seq_lens,
+            input_batch.cu_num_logits,
+            input_batch.idx_mapping,
+            self.sampler.req_states.prefill_len.gpu,
+            dead_row_cut=dead_row_cut,
+        )
+        out_tokens = (
+            sampled
+            if (has_drafts or self._sampler_out_2d)
+            else sampled.view(-1)
+        )
         return SamplerOutput(
             sampled_token_ids=out_tokens,
             logprobs_tensors=None,

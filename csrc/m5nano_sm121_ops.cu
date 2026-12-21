@@ -2419,6 +2419,8 @@ DeviceMoeWorkspace& get_moe_workspace(
     return ws;
 }
 
+size_t ensure_bf16_gemv_99k_smem(int dev, cudaStream_t st);
+
 void moe_reserve_workspace_op(
     int64_t max_tokens,
     int64_t num_experts,
@@ -2429,6 +2431,8 @@ void moe_reserve_workspace_op(
 ) {
     const int dev = device.has_index() ? device.index() : c10::cuda::current_device();
     c10::cuda::CUDAGuard guard(dev);
+    cudaStream_t st = c10::cuda::getCurrentCUDAStream(dev).stream();
+    (void)ensure_bf16_gemv_99k_smem(dev, st);
     (void)get_moe_workspace(dev, max_tokens, num_experts, top_k, hidden_dim, inter_dim);
 }
 
@@ -8597,6 +8601,7 @@ torch::Tensor dsa_indexer_score_4h_prefill_op(
 
 constexpr int kBf16SmallMMax = 16;
 constexpr int kBf16SmallKMax = 8192;
+constexpr size_t kSm121Bf16OptInDynSmemMax = 101376ULL;  // 99 KiB max dynamic SMEM per CTA on SM121
 
 M5_DEVICE float4 m5_bf16x4_u64_to_f4(uint32_t lo, uint32_t hi) noexcept {
     return make_float4(
@@ -8935,6 +8940,39 @@ __global__ void __launch_bounds__(256, (TILE_M <= 4 ? 3 : (TILE_M <= 8 ? 2 : 1))
     }
 }
 
+size_t ensure_bf16_gemv_99k_smem(int dev, cudaStream_t st) {
+    static int optin_env = -1;
+    if (optin_env < 0) {
+        const char* raw = std::getenv("SPARK_M5_BF16_OPTIN_99K_SMEM");
+        optin_env = (raw == nullptr || std::string(raw) != "0") ? 1 : 0;
+    }
+    if (optin_env == 0 || dev < 0 || dev >= 16) {
+        return kSm121DefaultDynSmemMax;
+    }
+    static bool initialized[16] = {};
+    if (!initialized[dev]) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(st, &cap) != cudaSuccess || cap == cudaStreamCaptureStatusNone) {
+            constexpr int kMaxBytes = static_cast<int>(kSm121Bf16OptInDynSmemMax);
+            (void)cudaFuncSetAttribute(sm121_bf16_small_m_gemv_kernel<8, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize, kMaxBytes);
+            (void)cudaFuncSetAttribute(sm121_bf16_small_m_gemv_kernel<8, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, kMaxBytes);
+            (void)cudaFuncSetAttribute(sm121_bf16_small_m_gemv_kernel<8, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, kMaxBytes);
+            (void)cudaFuncSetAttribute(sm121_bf16_small_m_gemv_kernel<12, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize, kMaxBytes);
+            (void)cudaFuncSetAttribute(sm121_bf16_small_m_gemv_kernel<12, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, kMaxBytes);
+            (void)cudaFuncSetAttribute(sm121_bf16_small_m_gemv_kernel<12, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, kMaxBytes);
+            (void)cudaFuncSetAttribute(sm121_bf16_small_m_gemv_kernel<16, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize, kMaxBytes);
+            (void)cudaFuncSetAttribute(sm121_bf16_small_m_gemv_kernel<16, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, kMaxBytes);
+            (void)cudaFuncSetAttribute(sm121_bf16_small_m_gemv_kernel<16, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, kMaxBytes);
+            (void)cudaFuncSetAttribute(sm121_bf16_dual_gemv_kernel<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, kMaxBytes);
+            (void)cudaFuncSetAttribute(sm121_bf16_dual_gemv_kernel<12>, cudaFuncAttributeMaxDynamicSharedMemorySize, kMaxBytes);
+            (void)cudaFuncSetAttribute(sm121_bf16_dual_gemv_kernel<16>, cudaFuncAttributeMaxDynamicSharedMemorySize, kMaxBytes);
+            (void)cudaGetLastError();
+            initialized[dev] = true;
+        }
+    }
+    return initialized[dev] ? kSm121Bf16OptInDynSmemMax : kSm121DefaultDynSmemMax;
+}
+
 void bf16_small_m_gemv_op(
     torch::Tensor x_bf16,
     torch::Tensor weight,
@@ -9006,6 +9044,9 @@ void bf16_small_m_gemv_op(
     const uint32_t grid_n = static_cast<uint32_t>((N + 7) / 8);
     const size_t row_smem = static_cast<size_t>(K) * sizeof(uint16_t);
     const size_t extra_smem = (norm_mode == 1) ? 64ULL : 0ULL;
+    const size_t max_dyn_smem = (M > 4 && static_cast<size_t>(M) * row_smem + extra_smem > kSm121DefaultDynSmemMax)
+        ? ensure_bf16_gemv_99k_smem(dev, st)
+        : kSm121DefaultDynSmemMax;
 
     auto launch_slice = [&](auto tm_tag, auto nm_tag, int64_t m_off, int64_t m_cnt) {
         constexpr int kTM = decltype(tm_tag)::value;
@@ -9041,13 +9082,13 @@ void bf16_small_m_gemv_op(
             launch_slice(std::integral_constant<int, 4>{}, nm_tag, 0, M);
         } else if (allow_tm6 && M <= 6 && 6ULL * row_smem + extra_smem <= kSm121DefaultDynSmemMax) {
             launch_slice(std::integral_constant<int, 6>{}, nm_tag, 0, M);
-        } else if (M <= 8 && 8ULL * row_smem + extra_smem <= kSm121DefaultDynSmemMax) {
+        } else if (M <= 8 && 8ULL * row_smem + extra_smem <= max_dyn_smem) {
             launch_slice(std::integral_constant<int, 8>{}, nm_tag, 0, M);
-        } else if (M <= 12 && 12ULL * row_smem + extra_smem <= kSm121DefaultDynSmemMax) {
+        } else if (M <= 12 && 12ULL * row_smem + extra_smem <= max_dyn_smem) {
             launch_slice(std::integral_constant<int, 12>{}, nm_tag, 0, M);
-        } else if (M <= 16 && 16ULL * row_smem + extra_smem <= kSm121DefaultDynSmemMax) {
+        } else if (M <= 16 && 16ULL * row_smem + extra_smem <= max_dyn_smem) {
             launch_slice(std::integral_constant<int, 16>{}, nm_tag, 0, M);
-        } else if (8ULL * row_smem + extra_smem <= kSm121DefaultDynSmemMax) {
+        } else if (8ULL * row_smem + extra_smem <= max_dyn_smem) {
             for (int64_t off = 0; off < M; off += 8) {
                 launch_slice(std::integral_constant<int, 8>{}, nm_tag, off, std::min<int64_t>(8, M - off));
             }
@@ -9120,6 +9161,9 @@ void bf16_dual_gemv_op(
     const uint32_t grid1 = static_cast<uint32_t>((N1 + 7) / 8);
     const uint32_t grid_total = grid0 + grid1;
     const size_t row_smem = static_cast<size_t>(K) * sizeof(uint16_t);
+    const size_t max_dyn_smem = (M > 4 && static_cast<size_t>(M) * row_smem > kSm121DefaultDynSmemMax)
+        ? ensure_bf16_gemv_99k_smem(dev, st)
+        : kSm121DefaultDynSmemMax;
 
     auto launch_slice = [&](auto tm_tag, int64_t m_off, int64_t m_cnt) {
         constexpr int kTM = decltype(tm_tag)::value;
@@ -9149,13 +9193,13 @@ void bf16_dual_gemv_op(
         launch_slice(std::integral_constant<int, 4>{}, 0, M);
     } else if (M <= 6 && 6ULL * row_smem <= kSm121DefaultDynSmemMax) {
         launch_slice(std::integral_constant<int, 6>{}, 0, M);
-    } else if (M <= 8 && 8ULL * row_smem <= kSm121DefaultDynSmemMax) {
+    } else if (M <= 8 && 8ULL * row_smem <= max_dyn_smem) {
         launch_slice(std::integral_constant<int, 8>{}, 0, M);
-    } else if (M <= 12 && 12ULL * row_smem <= kSm121DefaultDynSmemMax) {
+    } else if (M <= 12 && 12ULL * row_smem <= max_dyn_smem) {
         launch_slice(std::integral_constant<int, 12>{}, 0, M);
-    } else if (M <= 16 && 16ULL * row_smem <= kSm121DefaultDynSmemMax) {
+    } else if (M <= 16 && 16ULL * row_smem <= max_dyn_smem) {
         launch_slice(std::integral_constant<int, 16>{}, 0, M);
-    } else if (8ULL * row_smem <= kSm121DefaultDynSmemMax) {
+    } else if (8ULL * row_smem <= max_dyn_smem) {
         for (int64_t off = 0; off < M; off += 8) {
             launch_slice(std::integral_constant<int, 8>{}, off, std::min<int64_t>(8, M - off));
         }
@@ -9988,7 +10032,7 @@ struct DeviceSafePrefixWorkspace {
     int64_t cap_rows = 0;
     int64_t cap_reqs = 0;
 
-    torch::Tensor any_tail;         // int32[1]
+    torch::Tensor any_tail;         // int32[1] (holds generation tag when Tier-2 needed)
     torch::Tensor req_tail_flag;    // int32[cap_reqs]
     torch::Tensor row_tail_flag;    // int32[cap_rows]
     torch::Tensor row_glob_max;     // float32[cap_rows]
@@ -10008,6 +10052,18 @@ struct DeviceSafePrefixWorkspace {
     torch::Tensor row_min_skey;     // int32 [cap_rows]
     torch::Tensor row_max_skey;     // int32 [cap_rows]
 
+    // Wave 4G-1: Coherent Grace-Blackwell C2C pinned host-mapped generation flag + non-timing event
+    // Eliminates both per-step cudaMemsetAsync AND 6x unconditional Tier-2 RoCE AllGathers when Tier-1 certifies.
+    volatile uint32_t* host_any_tail = nullptr;
+    uint32_t* dev_host_any_tail = nullptr;
+    cudaEvent_t merge_done_event = nullptr;
+    bool merge_event_recorded = false;
+    bool last_launch_empty = true;
+    uint32_t launch_gen = 0U;
+    uint32_t last_tail_gen = 1U;
+    int64_t tier1_fast_steps = 0;
+    int64_t tier2_tail_steps = 0;
+
     void ensure(int dev, int64_t rows, int64_t reqs) {
         const int64_t req_r = std::max<int64_t>(rows, 256);
         const int64_t req_b = std::max<int64_t>(reqs, 128);
@@ -10023,7 +10079,46 @@ struct DeviceSafePrefixWorkspace {
         const auto f32_opts = torch::TensorOptions().device(torch::kCUDA, dev).dtype(torch::kFloat32);
         const auto f64_opts = torch::TensorOptions().device(torch::kCUDA, dev).dtype(torch::kFloat64);
 
-        any_tail = torch::zeros({1}, i32_opts);
+        const bool dev_changed = (device_idx != dev);
+        if (dev_changed || !any_tail.defined()) {
+            any_tail = torch::zeros({1}, i32_opts);
+            launch_gen = 0U;
+            last_tail_gen = 1U;
+            last_launch_empty = true;
+        }
+        if (dev_changed && merge_done_event != nullptr) {
+            (void)cudaEventDestroy(merge_done_event);
+            merge_done_event = nullptr;
+        }
+        if (merge_done_event == nullptr) {
+            TORCH_CHECK(cudaEventCreateWithFlags(&merge_done_event, cudaEventDisableTiming) == cudaSuccess, "safeprefix: cudaEventCreateWithFlags failed");
+            merge_event_recorded = false;
+        }
+        if (dev_changed && host_any_tail != nullptr) {
+            (void)cudaFreeHost(const_cast<uint32_t*>(host_any_tail));
+            host_any_tail = nullptr;
+            dev_host_any_tail = nullptr;
+        }
+        if (host_any_tail == nullptr) {
+            void* h_raw = nullptr;
+            if (cudaHostAlloc(&h_raw, 64, cudaHostAllocMapped) == cudaSuccess && h_raw != nullptr) {
+                uint32_t* d_raw = nullptr;
+                if (cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_raw), h_raw, 0) == cudaSuccess &&
+                    d_raw != nullptr) {
+                    host_any_tail = reinterpret_cast<volatile uint32_t*>(h_raw);
+                    dev_host_any_tail = d_raw;
+                    *host_any_tail = 0U;
+                } else {
+                    (void)cudaGetLastError();
+                    (void)cudaFreeHost(h_raw);
+                }
+            } else {
+                (void)cudaGetLastError();
+            }
+        } else if (dev_changed) {
+            *host_any_tail = 0U;
+        }
+
         req_tail_flag = torch::zeros({req_b}, i32_opts);
         row_tail_flag = torch::zeros({req_r}, i32_opts);
         row_glob_max = torch::empty({req_r}, f32_opts);
@@ -10064,7 +10159,61 @@ DeviceSafePrefixWorkspace& get_safeprefix_workspace(int dev, int64_t rows, int64
 void safeprefix_reserve_workspace_op(int64_t max_rows, int64_t max_reqs, c10::Device device) {
     const int dev = device.has_index() ? device.index() : c10::cuda::current_device();
     c10::cuda::CUDAGuard guard(dev);
+    cudaStream_t st = c10::cuda::getCurrentCUDAStream(dev).stream();
+    (void)ensure_bf16_gemv_99k_smem(dev, st);
     (void)get_safeprefix_workspace(dev, max_rows, max_reqs);
+}
+
+bool safeprefix_need_tail_sync_op(c10::Device device) {
+    const int dev = device.has_index() ? device.index() : c10::cuda::current_device();
+    c10::cuda::CUDAGuard guard(dev);
+    DeviceSafePrefixWorkspace& ws = get_safeprefix_workspace(dev, 1, 1);
+    if (ws.last_launch_empty) {
+        ++ws.tier1_fast_steps;
+        return false;
+    }
+    bool need = false;
+    if (ws.host_any_tail != nullptr && ws.dev_host_any_tail != nullptr) {
+        if (ws.merge_event_recorded && ws.merge_done_event != nullptr) {
+            TORCH_CHECK(cudaEventSynchronize(ws.merge_done_event) == cudaSuccess, "safeprefix: cudaEventSynchronize failed");
+            ws.merge_event_recorded = false;
+        } else {
+            cudaStream_t st = c10::cuda::getCurrentCUDAStream(dev).stream();
+            TORCH_CHECK(cudaStreamSynchronize(st) == cudaSuccess, "safeprefix: cudaStreamSynchronize failed");
+        }
+        const uint32_t obs = __atomic_load_n(
+            const_cast<const uint32_t*>(ws.host_any_tail), __ATOMIC_ACQUIRE
+        );
+        need = (obs == ws.last_tail_gen);
+    } else {
+        cudaStream_t st = c10::cuda::getCurrentCUDAStream(dev).stream();
+        int32_t h_val = 0;
+        TORCH_CHECK(
+            cudaMemcpyAsync(&h_val, ws.any_tail.data_ptr(), sizeof(int32_t), cudaMemcpyDeviceToHost, st) == cudaSuccess,
+            "safeprefix: cudaMemcpyAsync(any_tail) failed"
+        );
+        TORCH_CHECK(cudaStreamSynchronize(st) == cudaSuccess, "safeprefix: cudaStreamSynchronize failed");
+        need = (static_cast<uint32_t>(h_val) == ws.last_tail_gen);
+    }
+    if (need) {
+        ++ws.tier2_tail_steps;
+    } else {
+        ++ws.tier1_fast_steps;
+    }
+    return need;
+}
+
+std::tuple<int64_t, int64_t> safeprefix_sync_stats_op(c10::Device device, bool reset) {
+    const int dev = device.has_index() ? device.index() : c10::cuda::current_device();
+    c10::cuda::CUDAGuard guard(dev);
+    DeviceSafePrefixWorkspace& ws = get_safeprefix_workspace(dev, 1, 1);
+    const int64_t fast_s = ws.tier1_fast_steps;
+    const int64_t tail_s = ws.tier2_tail_steps;
+    if (reset) {
+        ws.tier1_fast_steps = 0;
+        ws.tier2_tail_steps = 0;
+    }
+    return std::make_tuple(fast_s, tail_s);
 }
 
 torch::Tensor safeprefix_workspace_row_p_draft_op(int64_t num_rows, c10::Device device) {
@@ -10321,6 +10470,8 @@ __global__ void __launch_bounds__(256, 2) sm121_safeprefix_topp_verify_merge_ker
     int64_t sampled_stride,
     int32_t* __restrict__ num_sampled_out,
     int32_t* __restrict__ d_any_tail,
+    uint32_t* __restrict__ d_host_any_tail,
+    uint32_t tail_gen,
     int32_t* __restrict__ d_req_tail_flag,
     int32_t* __restrict__ d_row_tail_flag,
     float* __restrict__ d_row_glob_max,
@@ -10382,6 +10533,7 @@ __global__ void __launch_bounds__(256, 2) sm121_safeprefix_topp_verify_merge_ker
     const int n_rows = row_end - row_start;
     if (n_rows <= 0) {
         if (tid == 0) {
+            m5_write_any_int(sampled_out, sampled_i64, req * sampled_stride, 0);
             num_sampled_out[req] = 0;
             d_req_tail_flag[req] = 0;
         }
@@ -10858,7 +11010,12 @@ __global__ void __launch_bounds__(256, 2) sm121_safeprefix_topp_verify_merge_ker
                 ? static_cast<float>(exp(static_cast<double>(d_sc - gmax)) / zt)
                 : 0.0f;
         }
-        atomicAdd(d_any_tail, 1);
+        atomicExch(reinterpret_cast<uint32_t*>(d_any_tail), tail_gen);
+        if (d_host_any_tail != nullptr) {
+            __threadfence_system();
+            atomicExch(d_host_any_tail, tail_gen);
+            __threadfence_system();
+        }
     }
 }
 
@@ -10867,6 +11024,7 @@ template <typename LogitT>
 __global__ void __launch_bounds__(256, 4) sm121_safeprefix_tail_radix_hist_kernel(
     uint32_t* __restrict__ hist_out,  // [1, M, 772]
     const int32_t* __restrict__ d_any_tail,
+    uint32_t expected_tail_gen,
     const int32_t* __restrict__ d_row_tail_flag,
     const float* __restrict__ d_row_glob_max,
     const int32_t* __restrict__ d_row_minp_key,
@@ -10894,7 +11052,7 @@ __global__ void __launch_bounds__(256, 4) sm121_safeprefix_tail_radix_hist_kerne
     int pass_kind,  // 0 = Pass K (top_k), 1 = Pass P (top_p)
     int round_idx   // 0..3
 ) {
-    if (d_any_tail[0] == 0) return;
+    if (static_cast<uint32_t>(d_any_tail[0]) != expected_tail_gen) return;
 
     __shared__ uint32_t s_cnt[256];
     __shared__ unsigned long long s_mass_bits[256];
@@ -11054,6 +11212,7 @@ __global__ void __launch_bounds__(256, 4) sm121_safeprefix_tail_radix_hist_kerne
 __global__ void __launch_bounds__(32, 4) sm121_safeprefix_tail_radix_update_kernel(
     const uint32_t* __restrict__ gathered_hist,  // [tp_size, M, 772]
     const int32_t* __restrict__ d_any_tail,
+    uint32_t expected_tail_gen,
     const int32_t* __restrict__ d_row_tail_flag,
     const float* __restrict__ d_row_glob_max,
     double* __restrict__ d_row_z_total,
@@ -11081,7 +11240,7 @@ __global__ void __launch_bounds__(32, 4) sm121_safeprefix_tail_radix_update_kern
     int pass_kind,
     int round_idx
 ) {
-    if (d_any_tail[0] == 0) return;
+    if (static_cast<uint32_t>(d_any_tail[0]) != expected_tail_gen) return;
     const int row = static_cast<int>(blockIdx.x);
     if (threadIdx.x != 0 || d_row_tail_flag[row] == 0) return;
 
@@ -11282,6 +11441,7 @@ template <typename LogitT>
 __global__ void __launch_bounds__(256, 4) sm121_safeprefix_tail_draft_prob_kernel(
     float* __restrict__ draft_p_local,  // [1, M]
     const int32_t* __restrict__ d_any_tail,
+    uint32_t expected_tail_gen,
     const int32_t* __restrict__ d_row_tail_flag,
     const float* __restrict__ d_row_glob_max,
     const int32_t* __restrict__ d_row_minp_key,
@@ -11305,7 +11465,7 @@ __global__ void __launch_bounds__(256, 4) sm121_safeprefix_tail_draft_prob_kerne
     int local_vocab,
     int vocab_size
 ) {
-    if (d_any_tail[0] == 0) return;
+    if (static_cast<uint32_t>(d_any_tail[0]) != expected_tail_gen) return;
     const int row = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     if (d_row_tail_flag[row] == 0 || !has_draft) {
@@ -11388,6 +11548,7 @@ __global__ void __launch_bounds__(256, 2) sm121_safeprefix_tail_verify_gumbel_ke
     int32_t* __restrict__ num_sampled_out,
     float* __restrict__ gumbel_pair_out,  // [1, num_reqs, 4] -> 16B PACK_BYTES aligned (score_lo, score_hi, id_u32, pad0)
     const int32_t* __restrict__ d_any_tail,
+    uint32_t expected_tail_gen,
     const int32_t* __restrict__ d_req_tail_flag,
     const float* __restrict__ gathered_draft_p,  // [tp_size, draft_p_stride] (16B PACK_BYTES aligned)
     const float* __restrict__ d_row_glob_max,
@@ -11429,7 +11590,7 @@ __global__ void __launch_bounds__(256, 2) sm121_safeprefix_tail_verify_gumbel_ke
     const int tid = static_cast<int>(threadIdx.x);
     float* g_out = gumbel_pair_out + req * 4;
 
-    if (d_any_tail[0] == 0 || d_req_tail_flag[req] == 0) {
+    if (static_cast<uint32_t>(d_any_tail[0]) != expected_tail_gen || d_req_tail_flag[req] == 0) {
         if (tid == 0) {
             uint64_t neg_inf_bits = 0ULL;
             const double neg_inf = -INFINITY;
@@ -11712,12 +11873,13 @@ __global__ void __launch_bounds__(32, 4) sm121_safeprefix_tail_commit_kernel(
     int64_t sampled_stride,
     const int32_t* __restrict__ num_sampled_out,
     const int32_t* __restrict__ d_any_tail,
+    uint32_t expected_tail_gen,
     const int32_t* __restrict__ d_req_tail_flag,
     const float* __restrict__ gathered_gumbel,  // [tp_size, num_reqs, 4] (16B PACK_BYTES aligned)
     int num_reqs,
     int tp_size
 ) {
-    if (d_any_tail[0] == 0) return;
+    if (static_cast<uint32_t>(d_any_tail[0]) != expected_tail_gen) return;
     const int req = static_cast<int>(blockIdx.x);
     if (threadIdx.x != 0 || d_req_tail_flag[req] == 0) return;
 
@@ -11815,18 +11977,30 @@ void safeprefix_topp_verify_merge_op(
     std::optional<torch::Tensor> stoch_q_probs,
     int64_t vocab_size
 ) {
-    const int64_t num_reqs = sampled_out.size(0);
-    if (num_reqs == 0) return;
-    const int64_t tp_size = gathered_packed.size(0);
-    const int64_t total_rows = gathered_packed.size(1);
-
     const int dev = sampled_out.get_device();
     c10::cuda::CUDAGuard guard(dev);
     cudaStream_t st = c10::cuda::getCurrentCUDAStream(dev).stream();
-    DeviceSafePrefixWorkspace& ws = get_safeprefix_workspace(dev, total_rows, num_reqs);
-    TORCH_CHECK(
-        cudaMemsetAsync(ws.any_tail.data_ptr(), 0, sizeof(int32_t), st) == cudaSuccess,
-        "safeprefix_topp_verify_merge: cudaMemsetAsync(any_tail) failed");
+    const int64_t num_reqs = sampled_out.size(0);
+    const int64_t tp_size = gathered_packed.size(0);
+    const int64_t total_rows = gathered_packed.size(1);
+    DeviceSafePrefixWorkspace& ws = get_safeprefix_workspace(
+        dev, std::max<int64_t>(total_rows, 1), std::max<int64_t>(num_reqs, 1)
+    );
+    uint32_t tail_gen = ++ws.launch_gen;
+    if (tail_gen == 0U) {
+        tail_gen = ++ws.launch_gen;
+        if (ws.host_any_tail != nullptr) {
+            *ws.host_any_tail = 0U;
+        }
+        TORCH_CHECK(cudaMemsetAsync(ws.any_tail.data_ptr(), 0, sizeof(int32_t), st) == cudaSuccess, "safeprefix: cudaMemsetAsync(any_tail) failed");
+    }
+    ws.last_tail_gen = tail_gen;
+    if (num_reqs == 0) {
+        ws.last_launch_empty = true;
+        ws.merge_event_recorded = false;
+        return;
+    }
+    ws.last_launch_empty = false;
 
     const bool has_draft = draft_sampled.has_value();
     const bool has_stoch = stoch_has_q.has_value() && stoch_draft_tok.has_value() &&
@@ -11839,6 +12013,8 @@ void safeprefix_topp_verify_merge_op(
         sampled_out.dim() >= 2 ? sampled_out.stride(0) : 1,
         num_sampled_out.data_ptr<int32_t>(),
         ws.any_tail.data_ptr<int32_t>(),
+        ws.dev_host_any_tail,
+        tail_gen,
         ws.req_tail_flag.data_ptr<int32_t>(),
         ws.row_tail_flag.data_ptr<int32_t>(),
         ws.row_glob_max.data_ptr<float>(),
@@ -11877,6 +12053,12 @@ void safeprefix_topp_verify_merge_op(
         has_stoch ? static_cast<int>(stoch_has_q->size(1)) : 0,
         static_cast<int>(vocab_size)
     );
+    if (ws.merge_done_event != nullptr && !is_stream_capturing(st)) {
+        TORCH_CHECK(cudaEventRecord(ws.merge_done_event, st) == cudaSuccess, "safeprefix: cudaEventRecord failed");
+        ws.merge_event_recorded = true;
+    } else {
+        ws.merge_event_recorded = false;
+    }
 }
 
 void safeprefix_tail_radix_hist_op(
@@ -11906,6 +12088,7 @@ void safeprefix_tail_radix_hist_op(
         sm121_safeprefix_tail_radix_hist_kernel<float><<<static_cast<uint32_t>(M), 256, 0, st>>>(
             reinterpret_cast<uint32_t*>(hist_out.data_ptr<float>()),
             ws.any_tail.data_ptr<int32_t>(),
+            ws.last_tail_gen,
             ws.row_tail_flag.data_ptr<int32_t>(),
             ws.row_glob_max.data_ptr<float>(),
             ws.row_minp_key.data_ptr<int32_t>(),
@@ -11937,6 +12120,7 @@ void safeprefix_tail_radix_hist_op(
         sm121_safeprefix_tail_radix_hist_kernel<uint16_t><<<static_cast<uint32_t>(M), 256, 0, st>>>(
             reinterpret_cast<uint32_t*>(hist_out.data_ptr<float>()),
             ws.any_tail.data_ptr<int32_t>(),
+            ws.last_tail_gen,
             ws.row_tail_flag.data_ptr<int32_t>(),
             ws.row_glob_max.data_ptr<float>(),
             ws.row_minp_key.data_ptr<int32_t>(),
@@ -11990,6 +12174,7 @@ void safeprefix_tail_radix_update_op(
     sm121_safeprefix_tail_radix_update_kernel<<<static_cast<uint32_t>(M), 32, 0, st>>>(
         reinterpret_cast<const uint32_t*>(gathered_hist.data_ptr<float>()),
         ws.any_tail.data_ptr<int32_t>(),
+        ws.last_tail_gen,
         ws.row_tail_flag.data_ptr<int32_t>(),
         ws.row_glob_max.data_ptr<float>(),
         ws.row_z_total.data_ptr<double>(),
@@ -12042,6 +12227,7 @@ void safeprefix_tail_draft_prob_op(
         sm121_safeprefix_tail_draft_prob_kernel<float><<<static_cast<uint32_t>(M), 256, 0, st>>>(
             draft_p_local.data_ptr<float>(),
             ws.any_tail.data_ptr<int32_t>(),
+            ws.last_tail_gen,
             ws.row_tail_flag.data_ptr<int32_t>(),
             ws.row_glob_max.data_ptr<float>(),
             ws.row_minp_key.data_ptr<int32_t>(),
@@ -12069,6 +12255,7 @@ void safeprefix_tail_draft_prob_op(
         sm121_safeprefix_tail_draft_prob_kernel<uint16_t><<<static_cast<uint32_t>(M), 256, 0, st>>>(
             draft_p_local.data_ptr<float>(),
             ws.any_tail.data_ptr<int32_t>(),
+            ws.last_tail_gen,
             ws.row_tail_flag.data_ptr<int32_t>(),
             ws.row_glob_max.data_ptr<float>(),
             ws.row_minp_key.data_ptr<int32_t>(),
@@ -12144,6 +12331,7 @@ void safeprefix_tail_verify_gumbel_op(
             num_sampled_out.data_ptr<int32_t>(),
             gumbel_pair_out.data_ptr<float>(),
             ws.any_tail.data_ptr<int32_t>(),
+            ws.last_tail_gen,
             ws.req_tail_flag.data_ptr<int32_t>(),
             gathered_draft_p.data_ptr<float>(),
             ws.row_glob_max.data_ptr<float>(),
@@ -12189,6 +12377,7 @@ void safeprefix_tail_verify_gumbel_op(
             num_sampled_out.data_ptr<int32_t>(),
             gumbel_pair_out.data_ptr<float>(),
             ws.any_tail.data_ptr<int32_t>(),
+            ws.last_tail_gen,
             ws.req_tail_flag.data_ptr<int32_t>(),
             gathered_draft_p.data_ptr<float>(),
             ws.row_glob_max.data_ptr<float>(),
@@ -12250,6 +12439,7 @@ void safeprefix_tail_commit_op(
         sampled_out.dim() >= 2 ? sampled_out.stride(0) : 1,
         num_sampled_out.data_ptr<int32_t>(),
         ws.any_tail.data_ptr<int32_t>(),
+        ws.last_tail_gen,
         ws.req_tail_flag.data_ptr<int32_t>(),
         gathered_gumbel.data_ptr<float>(),
         static_cast<int>(num_reqs),
@@ -12341,6 +12531,14 @@ TORCH_LIBRARY(m5nano_sm121, m) {
     m.def(
         "safeprefix_workspace_row_p_draft(int num_rows, Device device) -> Tensor",
         &spark_m5nano::safeprefix_workspace_row_p_draft_op
+    );
+    m.def(
+        "safeprefix_need_tail_sync(Device device) -> bool",
+        &spark_m5nano::safeprefix_need_tail_sync_op
+    );
+    m.def(
+        "safeprefix_sync_stats(Device device, bool reset=False) -> (int, int)",
+        &spark_m5nano::safeprefix_sync_stats_op
     );
     m.def(
         "safeprefix_topp_pack(Tensor local_logits, Tensor? draft_sampled, Tensor expanded_idx_mapping, Tensor temperature, int vocab_start, int local_vocab, Tensor(a!) packed_out) -> ()"

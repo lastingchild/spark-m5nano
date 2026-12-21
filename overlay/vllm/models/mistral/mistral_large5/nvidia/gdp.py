@@ -49,6 +49,7 @@ from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import ensure_sm121_ops
 from vllm.models.mistral.mistral_large5.nvidia.ytree import get_ml5_ytree_ctrl
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
+    sm121_bf16_effective_max_m,
     sm121_bf16_small_m_max_tokens,
 )
 from vllm.models.mistral.mistral_large5.nvidia.sp_residual import (
@@ -1515,8 +1516,9 @@ def mistral_large5_gdp_o_norm_proj(
     w = layer.o_proj.weight
     if m == 0:
         return output.new_empty((0, num_outputs))
+    eff_max_m = sm121_bf16_effective_max_m(k, 2, max_small_m)
     if (
-        1 <= m <= max_small_m
+        1 <= m <= eff_max_m
         and 128 <= k <= 8192
         and (k % 128) == 0
         and output.is_cuda
@@ -1586,8 +1588,9 @@ def mistral_large5_gdp_o_norm_proj_into_packed(
         return
     w = layer.o_proj.weight
     out_view = packed_buf.narrow(1, col_offset, num_outputs)
+    eff_max_m = sm121_bf16_effective_max_m(k, 2, max_small_m)
     if (
-        1 <= m <= max_small_m
+        1 <= m <= eff_max_m
         and 128 <= k <= 8192
         and (k % 128) == 0
         and output.is_cuda

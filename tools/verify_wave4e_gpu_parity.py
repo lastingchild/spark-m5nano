@@ -81,8 +81,8 @@ def _check_2_m16_and_strided_packed_ar(dev: torch.device) -> None:
     )
 
     assert ensure_sm121_ops_loaded()
-    assert sm121_bf16_small_m_max_tokens() == 16, (
-        f"Expected default max_small_m=16, got {sm121_bf16_small_m_max_tokens()}"
+    assert sm121_bf16_small_m_max_tokens() == 8, (
+        f"Expected default max_small_m=8, got {sm121_bf16_small_m_max_tokens()}"
     )
 
     gen = torch.Generator(device=dev)
