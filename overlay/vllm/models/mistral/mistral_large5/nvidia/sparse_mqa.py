@@ -894,3 +894,31 @@ class MistralSparseMQAAttention(nn.Module):
             attn_output = attn_output.index_select(0, output_indices)
         output, _ = call_row_parallel(self.o_proj, attn_output)
         return output
+
+    def forward_pre_oproj(
+        self,
+        hidden_states: torch.Tensor | QuantizedActivation,
+        normed_hidden_states: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Run QKV projection, lightning indexer, and Sparse-MQA up to `attn_output`."""
+        qkv, _ = self.qkv_proj(hidden_states)
+        query, key, value = qkv.split([self.q_size, self.kv_size, self.v_size], dim=-1)
+        if self.indexer is not None:
+            indexer_input = (
+                normed_hidden_states
+                if normed_hidden_states is not None
+                else hidden_states
+            )
+            assert isinstance(indexer_input, torch.Tensor)
+            self.indexer(indexer_input)
+        return self.attn(query, key, value)
+
+    def apply_oproj_slice(
+        self,
+        attn_output: torch.Tensor,
+        start: int,
+        end: int,
+    ) -> torch.Tensor:
+        """Apply `o_proj` on token slice `[start:end]`."""
+        proj, _ = call_row_parallel(self.o_proj, attn_output[start:end])
+        return proj

@@ -57,7 +57,7 @@ inline bool moe_hybrid_csr_enabled() noexcept {
 
 inline uint32_t moe_csr_batches() noexcept {
     const char* env = std::getenv("SPARK_M5_MOE_CSR_BATCHES");
-    if (env == nullptr || env[0] == '\0') return 4U;
+    if (env == nullptr || env[0] == '\0') return 1U;
     const long v = std::strtol(env, nullptr, 10);
     if (v <= 1L) return 1U;
     if (v >= static_cast<long>(kMoeMaxCsrBatches)) return kMoeMaxCsrBatches;
@@ -2594,7 +2594,10 @@ void launch_moe_mxfp4_typed(
                 const uint32_t max_b_for_e = std::max<uint32_t>(1U, (E + 31U) / 32U);
                 const uint32_t num_batches = std::min<uint32_t>(req_batches, max_b_for_e);
                 const uint32_t e_per_batch = (E + num_batches - 1U) / num_batches;
-                const uint32_t max_128_per_batch = (total_routes / 65U) + 1U;
+                const uint32_t max_128_per_batch = std::min<uint32_t>(
+                    (total_routes / 65U) + 1U,
+                    (total_routes / 128U) + e_per_batch + 1U
+                );
                 MoeCsrWorkTile* tiles128_base = tiles_ptr;
                 MoeCsrWorkTile* tiles64_base = tiles_ptr + static_cast<size_t>(num_batches) * max_128_per_batch;
                 auto* batch_cnt_ptr = reinterpret_cast<uint32_t*>(ws.batch_num_tiles.data_ptr<int32_t>());

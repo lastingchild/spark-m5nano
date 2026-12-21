@@ -1244,6 +1244,57 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         output, _ = call_row_parallel(self.o_proj, self.o_norm(output, gate))
         return output
 
+    def forward_pre_oproj(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        qkv_gate_input: torch.Tensor | QuantizedActivation,
+        *,
+        precomputed_decay_beta: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run GDP projections and state recurrence up to `(core_output, gate)`."""
+        del positions
+        qkv_gate, _ = self.wqkv_gate(qkv_gate_input)
+        mixed_qkv, gate = qkv_gate.split(
+            [
+                (self.q_dim + self.k_dim + self.v_dim) // self.tp_size,
+                self.output_dim // self.tp_size,
+            ],
+            dim=-1,
+        )
+        layer_name = _encode_layer_name(self.prefix)
+        if precomputed_decay_beta is not None:
+            decay_beta = precomputed_decay_beta
+        else:
+            decay_beta = self._decay_beta(hidden_states)
+        decay, beta = decay_beta.split(
+            [self.local_v_heads, self.local_v_heads * self.num_householder], dim=-1
+        )
+        output = hidden_states.new_empty(
+            hidden_states.shape[0], self.output_dim // self.tp_size
+        )
+        torch.ops.vllm.mistral_large5_gdp_attention(
+            mixed_qkv,
+            decay,
+            beta,
+            hidden_states,
+            output,
+            layer_name=layer_name,
+        )
+        return output, gate
+
+    def apply_oproj_slice(
+        self,
+        output: torch.Tensor,
+        gate: torch.Tensor,
+        start: int,
+        end: int,
+    ) -> torch.Tensor:
+        """Apply gated `o_norm` + `o_proj` on token slice `[start:end]`."""
+        normed = self.o_norm(output[start:end], gate[start:end])
+        proj, _ = call_row_parallel(self.o_proj, normed)
+        return proj
+
 
 def mistral_large5_gdp_decay_beta(
     hidden_states: torch.Tensor, layer_name: LayerNameType, num_outputs: int

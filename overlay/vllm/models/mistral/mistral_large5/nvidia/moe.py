@@ -40,6 +40,9 @@ from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
+from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
+    ML5_MXFP4_MOE_METHODS,
+)
 from vllm.models.mistral.mistral_large5.nvidia.sp_residual import local_router_logits
 from vllm.models.mistral.mistral_large5.nvidia.wide_residual import WideResidualReadout
 from vllm.platforms import current_platform
@@ -391,6 +394,8 @@ class MistralLatentMoE(nn.Module):
             routed_experts_cls=ClampedReLU2RoutedExperts,
             reduce_results=True,
         )
+        self._routing_function = routing_function
+        self._top_k = int(config.num_experts_per_tok)
         self.latent_size = latent_size
         self.hidden_size = hidden_size
         self.shared_experts = ClampedReLU2FeedForward(
@@ -423,6 +428,59 @@ class MistralLatentMoE(nn.Module):
             down_in = shortcut
         routed_input, _ = self.routed_expert_down_proj(down_in)
         return routed_input, router_logits
+
+    def can_run_sp_local_routing(self) -> bool:
+        """Return True when `route_tokens_local` + `apply_routed_experts_precomputed` is valid."""
+        routed_experts = getattr(self.experts, "routed_experts", None)
+        qm = getattr(routed_experts, "quant_method", None)
+        return (
+            self._routing_function is not None
+            and routed_experts is not None
+            and isinstance(qm, ML5_MXFP4_MOE_METHODS)
+            and hasattr(qm, "apply")
+            and not getattr(self.experts, "enable_eplb", False)
+            and getattr(self.experts, "shared_experts", None) is None
+        )
+
+    def route_tokens_local(
+        self,
+        local_router_logits: torch.Tensor,
+        r_start: int,
+        r_end: int,
+        total_tokens: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run ML5 sigmoid+bias top-k routing purely on this rank's `[r_start:r_end]` rows."""
+        assert self._routing_function is not None
+        is_padding = _get_moe_padding_mask(total_tokens)
+        local_padding = is_padding[r_start:r_end] if is_padding is not None else None
+        return self._routing_function(
+            local_router_logits,
+            local_router_logits,
+            self._top_k,
+            True,
+            is_padding=local_padding,
+        )
+
+    def apply_routed_experts_precomputed(
+        self,
+        routed_input: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """Execute SM121 MXFP4 routed experts from gathered `(routed_input, topk_w, topk_id)`."""
+        routed_experts = self.experts.routed_experts
+        out = routed_experts.quant_method.apply(
+            routed_experts,
+            routed_input,
+            topk_weights,
+            topk_ids,
+            None,
+            None,
+        )
+        scale = float(getattr(self.experts, "routed_scaling_factor", 1.0))
+        if scale != 1.0:
+            out = out * scale
+        return out
 
     def sp_routed_prologue(
         self,

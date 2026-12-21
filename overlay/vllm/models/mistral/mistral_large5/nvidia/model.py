@@ -97,6 +97,11 @@ from vllm.models.mistral.mistral_large5.nvidia.routed_moe_overlap import (
     make_routed_moe_stream,
 )
 from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import ensure_sm121_ops_loaded
+from vllm.models.mistral.mistral_large5.nvidia.sp_prefill_overlap import (
+    SPPrefillCommRuntime,
+    can_run_sp_prefill_overlap,
+    forward_sp_prefill_overlap,
+)
 from vllm.models.mistral.mistral_large5.nvidia.sp_residual import (
     LocalPrologue,
     SPResidual,
@@ -1287,6 +1292,14 @@ class MistralLarge5Model(nn.Module):
 
         self.sp_residual = make_sp_residual(vllm_config, self)
         self._prefill_comm_ctx = prefill_comm_ctx
+        self._sp_prefill_runtime: SPPrefillCommRuntime | None = (
+            SPPrefillCommRuntime(prefill_comm_ctx[0])
+            if (
+                prefill_comm_ctx is not None
+                and parallel_config.tensor_parallel_size == 2
+            )
+            else None
+        )
         self._prefill_comm_min_tokens = max(
             512, int(os.environ.get("SPARK_M5_PREFILL_COMM_MIN_TOKENS", "2048"))
         )
@@ -1340,6 +1353,7 @@ class MistralLarge5Model(nn.Module):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
+        num_tokens = int(positions.shape[-1])
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
@@ -1348,12 +1362,16 @@ class MistralLarge5Model(nn.Module):
                 hidden_states = self.embed_input_ids(input_ids)
             if self.residual_in_fp32:
                 hidden_states = hidden_states.float()
+            if (
+                not self.residual_in_fp32
+                and hidden_states.dtype == torch.bfloat16
+                and can_run_sp_prefill_overlap(self, num_tokens)
+            ):
+                return forward_sp_prefill_overlap(self, positions, hidden_states)
             residual_streams = hidden_states.repeat(1, self.num_residual_streams)
         else:
             assert intermediate_tensors is not None
             residual_streams = intermediate_tensors["hidden_states"]
-
-        num_tokens = positions.shape[-1]
         if self.sp_residual is not None and self.sp_residual.applies(num_tokens):
             residual_streams = sp_shard(residual_streams)
             with self.sp_residual.active():
