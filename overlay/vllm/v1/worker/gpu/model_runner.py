@@ -4762,6 +4762,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if not np.any(states.temperature.np[idx_mapping_np] > 0.0):
             return False
         if input_batch.num_draft_tokens == 0:
+            if (
+                get_tensor_model_parallel_world_size() <= 1
+                and os.environ.get("SPARK_M5_SAFE_PREFIX_TP1_NODRAFT", "0") != "1"
+            ):
+                return False
             # Pure-temperature 1-token steps already took _sample_from_shards above;
             # here we intercept non-temperature (top_p / top_k / min_p) 1-token steps!
             return bool(self.sampler.any_non_temperature_logits_processing(idx_mapping_np))

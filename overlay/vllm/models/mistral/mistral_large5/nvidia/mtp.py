@@ -5,7 +5,7 @@
 import copy
 import os
 from collections.abc import Iterable
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import regex as re
 import torch
@@ -242,6 +242,10 @@ def _shard_eagle_inputs(
 
 class MistralLarge5MTPInputProjection(RowParallelLinear):
     """Project `[inputs_embeds, hidden_states]` -> `hidden_size`."""
+
+    def forward_prepared(self, proj_in: Any) -> torch.Tensor:
+        out, _ = super().forward(proj_in)
+        return out
 
     def forward(  # type: ignore[override]
         self, inputs_embeds: torch.Tensor, hidden_states: torch.Tensor
@@ -606,17 +610,49 @@ class MistralLarge5MTPModel(nn.Module):
         mode = self._tp2_local_embed_mode
         if inputs_embeds is None:
             inputs_embeds = self.embed_input_ids(input_ids)
-        if self.norm_e is not None:
-            assert self.norm_h is not None
-            if mode == 0:
-                inputs_embeds = self.norm_e(inputs_embeds)
-            elif mode == 1:
-                hidden_states = self.norm_h(hidden_states)
-            else:
-                inputs_embeds = self.norm_e(inputs_embeds)
-                hidden_states = self.norm_h(hidden_states)
+        x_proj: torch.Tensor | None = None
+        if (
+            mode is None
+            and self.eagle_linear.tp_size == 1
+            and self.eagle_linear.input_is_parallel
+        ):
+            from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+                linear_uses_mxfp8_dynamic_input,
+            )
+            from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
+                sm121_mtp_dual_rmsnorm_cat_mxfp8,
+            )
 
-        x = self.eagle_linear(inputs_embeds, hidden_states)
+            norm_e_w = self.norm_e.weight if self.norm_e is not None else None
+            norm_h_w = self.norm_h.weight if self.norm_h is not None else None
+            norm_eps = (
+                float(self.norm_e.variance_epsilon)
+                if self.norm_e is not None
+                else float(self.config.rms_norm_eps)
+            )
+            fused_cat = sm121_mtp_dual_rmsnorm_cat_mxfp8(
+                inputs_embeds,
+                hidden_states,
+                norm_e_w,
+                norm_h_w,
+                norm_eps,
+                quantize=linear_uses_mxfp8_dynamic_input(self.eagle_linear),
+            )
+            if fused_cat is not None:
+                x_proj = self.eagle_linear.forward_prepared(fused_cat)
+
+        if x_proj is None:
+            if self.norm_e is not None:
+                assert self.norm_h is not None
+                if mode == 0:
+                    inputs_embeds = self.norm_e(inputs_embeds)
+                elif mode == 1:
+                    hidden_states = self.norm_h(hidden_states)
+                else:
+                    inputs_embeds = self.norm_e(inputs_embeds)
+                    hidden_states = self.norm_h(hidden_states)
+            x_proj = self.eagle_linear(inputs_embeds, hidden_states)
+        x = x_proj
         residual: torch.Tensor | None = None
         num_layers = self.config.num_hidden_layers
         for i in range(num_layers):

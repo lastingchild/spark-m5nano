@@ -115,7 +115,7 @@ class ClampedReLU2FeedForward(nn.Module):
     ) -> torch.Tensor:
         x, _ = self.w1(hidden_states)
         act_in: torch.Tensor | QuantizedActivation | None = None
-        if x.ndim == 2 and int(x.shape[0]) > 8:
+        if x.ndim == 2 and not torch.compiler.is_compiling() and int(x.shape[0]) > 8:
             from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
                 _sm121_small_m_gemv_max_tokens,
                 linear_uses_mxfp8_dynamic_input,

@@ -394,6 +394,7 @@ def _check_1_zero_spills_smem_and_symbols(so_path: Path) -> None:
     for op_name in (
         "gdp_rmsnorm_gated_mxfp8",
         "clamped_relu2_mxfp8",
+        "mtp_dual_rmsnorm_cat_mxfp8",
         "sparse_mqa_fp8_prefill",
     ):
         assert hasattr(torch.ops.m5nano_sm121, op_name), f"Missing op {op_name}"
@@ -406,6 +407,7 @@ def _check_1_zero_spills_smem_and_symbols(so_path: Path) -> None:
     )
     gdp_checked = 0
     relu_checked = 0
+    mtp_cat_checked = 0
     smqa_checked = 0
     smqa_smem = 0
     cur_fn = ""
@@ -429,15 +431,21 @@ def _check_1_zero_spills_smem_and_symbols(so_path: Path) -> None:
                     f"Expected 0 user SHARED (<=1024 B driver SMEM) on {cur_fn}, got {sh}"
                 )
                 relu_checked += 1
+            elif "sm121_mtp_dual_rmsnorm_cat_mxfp8_kernel" in cur_fn:
+                assert sh <= 2048 and (sh % 128) == 0, (
+                    f"Expected <= 32 B user SHARED (<=2048 B total) on {cur_fn}, got {sh}"
+                )
+                mtp_cat_checked += 1
             elif "sm121_sparse_mqa_fp8_tc_prefill_kernel" in cur_fn:
                 assert sh <= 49152, (
                     f"Expected SMQA prefill SHARED <= 49152 B (2 CTAs/SM: 41888 + 1024 driver), got {sh}"
                 )
                 smqa_smem = max(smqa_smem, sh)
                 smqa_checked += 1
-    assert gdp_checked >= 4 and relu_checked >= 1 and smqa_checked >= 2, (
+    assert gdp_checked >= 4 and relu_checked >= 1 and mtp_cat_checked >= 4 and smqa_checked >= 2, (
         gdp_checked,
         relu_checked,
+        mtp_cat_checked,
         smqa_checked,
     )
     max_reg = max((int(k.get("reg", k.get("registers", 0))) for k in kernels), default=0)
@@ -992,6 +1000,95 @@ def _check_5_sparse_mqa_register_q_and_fp8_qk(dev: torch.device) -> None:
             os.environ["SPARK_M5_SPARSE_MQA_FP8_QK"] = prev_env
 
 
+
+def _check_6_tp1_mtp_dual_rmsnorm_cat_mxfp8(dev: torch.device) -> None:
+    print("[6/6] Verifying TP=1 fused mtp_dual_rmsnorm_cat_mxfp8 (BF16 & F8_128x4 MXFP8) ...")
+    from vllm.model_executor.layers.layernorm import RMSNorm
+    from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
+        sm121_mtp_dual_rmsnorm_cat_mxfp8,
+    )
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        mxfp8_e4m3_quantize,
+    )
+
+    torch.manual_seed(20261222)
+    half_cols = 3072
+    eps = 1e-5
+    norm_e = RMSNorm(half_cols, eps=eps).to(device=dev, dtype=torch.bfloat16)
+    norm_h = RMSNorm(half_cols, eps=eps).to(device=dev, dtype=torch.bfloat16)
+    norm_e.weight.data.uniform_(0.5, 1.5)
+    norm_h.weight.data.uniform_(0.5, 1.5)
+
+    for rows in (1, 4, 8, 257, 8448):
+        packed_in = torch.randn((rows, half_cols * 2), device=dev, dtype=torch.bfloat16)
+        e_in = packed_in[:, :half_cols]
+        h_in = packed_in[:, half_cols:]
+
+        ref_cat = torch.cat((norm_e(e_in.contiguous()), norm_h(h_in.contiguous())), dim=-1)
+        out_bf16 = sm121_mtp_dual_rmsnorm_cat_mxfp8(
+            e_in, h_in, norm_e.weight, norm_h.weight, eps, quantize=False
+        )
+        assert isinstance(out_bf16, torch.Tensor)
+        max_ulp = int(
+            (
+                out_bf16.detach().view(torch.uint16).int()
+                - ref_cat.detach().view(torch.uint16).int()
+            )
+            .abs()
+            .max()
+            .item()
+        )
+        assert max_ulp <= 1, f"BF16 mismatch at rows={rows}: max_ulp={max_ulp}"
+
+        qa = sm121_mtp_dual_rmsnorm_cat_mxfp8(
+            e_in, h_in, norm_e.weight, norm_h.weight, eps, quantize=True
+        )
+        assert qa is not None and hasattr(qa, "data") and hasattr(qa, "scale")
+        ref_fp8, ref_sc = mxfp8_e4m3_quantize(out_bf16, is_sf_swizzled_layout=True)
+        assert torch.equal(qa.data.view(torch.uint8), ref_fp8.view(torch.uint8)), (
+            f"FP8 data byte mismatch at rows={rows}"
+        )
+        assert torch.equal(qa.scale.view(-1), ref_sc.view(-1)), (
+            f"F8_128x4 scale byte mismatch at rows={rows}"
+        )
+
+    rows_b = 8448
+    e_b = torch.randn((rows_b, half_cols), device=dev, dtype=torch.bfloat16)
+    h_b = torch.randn((rows_b, half_cols), device=dev, dtype=torch.bfloat16)
+    for _ in range(4):
+        _ = mxfp8_e4m3_quantize(
+            torch.cat((norm_e(e_b), norm_h(h_b)), dim=-1), is_sf_swizzled_layout=True
+        )
+        _ = sm121_mtp_dual_rmsnorm_cat_mxfp8(
+            e_b, h_b, norm_e.weight, norm_h.weight, eps, quantize=True
+        )
+    torch.cuda.synchronize()
+    ev0, ev1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    iters = 20
+    ev0.record()
+    for _ in range(iters):
+        _ = mxfp8_e4m3_quantize(
+            torch.cat((norm_e(e_b), norm_h(h_b)), dim=-1), is_sf_swizzled_layout=True
+        )
+    ev1.record()
+    torch.cuda.synchronize()
+    ms_ref = ev0.elapsed_time(ev1) / float(iters)
+
+    ev0.record()
+    for _ in range(iters):
+        _ = sm121_mtp_dual_rmsnorm_cat_mxfp8(
+            e_b, h_b, norm_e.weight, norm_h.weight, eps, quantize=True
+        )
+    ev1.record()
+    torch.cuda.synchronize()
+    ms_fused = ev0.elapsed_time(ev1) / float(iters)
+    print(
+        f"  [PASS] Check 6: TP=1 mtp_dual_rmsnorm_cat_mxfp8 0-byte-diff F8_128x4 parity "
+        f"(M=1..8448, D=3072->6144); M=8448: {ms_ref:.3f} ms -> {ms_fused:.3f} ms "
+        f"({ms_ref / max(ms_fused, 1e-6):.2f}x)."
+    )
+
+
 def main() -> None:
     assert torch.cuda.is_available(), "CUDA GPU required for verify_wave5c_gpu_parity.py"
     dev = torch.device("cuda", torch.cuda.current_device())
@@ -1012,7 +1109,8 @@ def main() -> None:
         _check_3_clamped_relu2_mxfp8(dev)
         _check_4_all40_zerocopy_peer_first_mixer_and_4slot_ffn(dev)
         _check_5_sparse_mqa_register_q_and_fp8_qk(dev)
-    print("\nALL 5 WAVE 5C GPU PARITY & THROUGHPUT GATES PASSED.")
+        _check_6_tp1_mtp_dual_rmsnorm_cat_mxfp8(dev)
+    print("\nALL 6 WAVE 5C + TP=1 GPU PARITY & THROUGHPUT GATES PASSED.")
 
 
 if __name__ == "__main__":

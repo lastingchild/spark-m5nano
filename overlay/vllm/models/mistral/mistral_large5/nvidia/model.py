@@ -1375,7 +1375,11 @@ class MistralLarge5Model(nn.Module):
         """
         if (
             not self._compiled_once
-            or self._prefill_comm_ctx is None
+            or (
+                self._prefill_comm_ctx is None
+                and os.environ.get("SPARK_M5_EAGER_PREFILL", "1")
+                in ("0", "false", "False", "off", "OFF")
+            )
             or torch.compiler.is_compiling()
             or torch.cuda.is_current_stream_capturing()
         ):

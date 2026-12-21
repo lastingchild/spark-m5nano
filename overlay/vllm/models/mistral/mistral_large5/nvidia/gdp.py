@@ -1344,20 +1344,34 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                     _sm121_small_m_gemv_max_tokens,
                 )
 
-                normed = self.o_norm(output, gate)
+                normed_any = self._apply_prefill_o_norm(output, gate, max_small_m)
                 num_out = int(o_w.shape[0])
-                torch.ops.vllm.sm121_mxfp8_linear_into_packed(
-                    packed_buf,
-                    col_offset,
-                    num_out,
-                    normed,
-                    None,
-                    None,
-                    o_w,
-                    o_ws,
-                    getattr(self.o_proj, "bias", None),
-                    _sm121_small_m_gemv_max_tokens(),
-                )
+                if isinstance(normed_any, QuantizedActivation):
+                    torch.ops.vllm.sm121_mxfp8_linear_into_packed(
+                        packed_buf,
+                        col_offset,
+                        num_out,
+                        None,
+                        normed_any.data,
+                        normed_any.scale,
+                        o_w,
+                        o_ws,
+                        getattr(self.o_proj, "bias", None),
+                        _sm121_small_m_gemv_max_tokens(),
+                    )
+                else:
+                    torch.ops.vllm.sm121_mxfp8_linear_into_packed(
+                        packed_buf,
+                        col_offset,
+                        num_out,
+                        normed_any,
+                        None,
+                        None,
+                        o_w,
+                        o_ws,
+                        getattr(self.o_proj, "bias", None),
+                        _sm121_small_m_gemv_max_tokens(),
+                    )
                 return packed_buf.narrow(1, col_offset, num_out)
 
         if (
@@ -1438,14 +1452,18 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         max_small_m: int | None = None,
     ) -> torch.Tensor | QuantizedActivation:
         """Run Wave 5C zero-SMEM fused strided GDP ``o_norm`` (+ Track B MXFP8)."""
-        rows = int(output_slice.shape[0])
+        from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+            linear_uses_mxfp8_dynamic_input,
+        )
+
+        use_mxfp8 = linear_uses_mxfp8_dynamic_input(self.o_proj)
         small_m = (
             sm121_bf16_small_m_max_tokens() if max_small_m is None else int(max_small_m)
         )
-        if rows > max(8, small_m):
-            from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
-                linear_uses_mxfp8_dynamic_input,
-            )
+        if use_mxfp8 or (
+            not torch.compiler.is_compiling()
+            and int(output_slice.shape[0]) > max(8, small_m)
+        ):
             from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
                 sm121_gdp_rmsnorm_gated_mxfp8,
             )
@@ -1469,7 +1487,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                     eps,
                     gs,
                     nbg,
-                    quantize=linear_uses_mxfp8_dynamic_input(self.o_proj),
+                    quantize=use_mxfp8,
                 )
                 if fused is not None:
                     return fused
@@ -1628,8 +1646,9 @@ def mistral_large5_gdp_o_norm_proj(
             normed, w, None, None, None, 0.0, 0, 0, proj_out
         )
         return proj_out
-    normed = layer.o_norm(output, gate)
-    return torch.mm(normed, w.t())
+    normed_any = layer._apply_prefill_o_norm(output, gate, max_small_m)
+    assert isinstance(normed_any, torch.Tensor)
+    return torch.mm(normed_any, w.t())
 
 
 def _mistral_large5_gdp_o_norm_proj_fake(
@@ -1707,11 +1726,12 @@ def mistral_large5_gdp_o_norm_proj_into_packed(
             normed, w, None, None, None, 0.0, 0, 0, out_view
         )
         return
-    normed = layer.o_norm(output, gate)
+    normed_any = layer._apply_prefill_o_norm(output, gate, max_small_m)
+    assert isinstance(normed_any, torch.Tensor)
     if out_view.stride(1) == 1:
-        torch.mm(normed, w.t(), out=out_view)
+        torch.mm(normed_any, w.t(), out=out_view)
     else:
-        out_view.copy_(torch.mm(normed, w.t()))
+        out_view.copy_(torch.mm(normed_any, w.t()))
 
 
 def _mistral_large5_gdp_o_norm_proj_into_packed_fake(
