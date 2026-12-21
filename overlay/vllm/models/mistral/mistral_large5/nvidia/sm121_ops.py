@@ -489,6 +489,70 @@ def ensure_sm121_ops_loaded() -> bool:
         ) -> None:
             return None
 
+    if hasattr(torch.ops.m5nano_sm121, "moe_mxfp4_banded_prep_w1"):
+        @torch.library.register_fake("m5nano_sm121::moe_mxfp4_banded_prep_w1")
+        def _moe_mxfp4_banded_prep_w1_fake(
+            hidden_states: torch.Tensor,
+            a1q_scale: torch.Tensor | None,
+            w1: torch.Tensor,
+            w1_scale: torch.Tensor,
+            w2: torch.Tensor,
+            topk_weights: torch.Tensor,
+            topk_ids: torch.Tensor,
+            clamp_scale: float,
+        ) -> bool:
+            del (
+                hidden_states,
+                a1q_scale,
+                w1,
+                w1_scale,
+                w2,
+                topk_weights,
+                topk_ids,
+                clamp_scale,
+            )
+            return False
+
+    if hasattr(torch.ops.m5nano_sm121, "moe_mxfp4_banded_w2"):
+        @torch.library.register_fake("m5nano_sm121::moe_mxfp4_banded_w2")
+        def _moe_mxfp4_banded_w2_fake(
+            own_band: torch.Tensor,
+            peer_band: torch.Tensor,
+            w2_scale: torch.Tensor,
+            band_idx: int,
+            own_start: int,
+            own_end: int,
+            peer_start: int,
+            peer_end: int,
+        ) -> None:
+            return None
+
+    if hasattr(torch.ops.m5nano_sm121, "tp2_3band_sum_rmsnorm_bf16"):
+        @torch.library.register_fake("m5nano_sm121::tp2_3band_sum_rmsnorm_bf16")
+        def _tp2_3band_sum_rmsnorm_bf16_fake(
+            s0_b0: torch.Tensor,
+            s0_b1: torch.Tensor,
+            s0_b2: torch.Tensor,
+            s1_b0: torch.Tensor,
+            s1_b1: torch.Tensor,
+            s1_b2: torch.Tensor,
+            norm_weight: torch.Tensor,
+            dst: torch.Tensor,
+            eps: float,
+        ) -> None:
+            return None
+
+    if hasattr(torch.ops.m5nano_sm121, "write_fp8_kv_rows"):
+        @torch.library.register_fake("m5nano_sm121::write_fp8_kv_rows")
+        def _write_fp8_kv_rows_fake(
+            key: torch.Tensor,
+            value: torch.Tensor,
+            cache: torch.Tensor,
+            slot_mapping: torch.Tensor,
+            scale_floor: float = 0.0,
+        ) -> None:
+            return None
+
     _LOADED = True
     return True
 
@@ -1082,3 +1146,203 @@ def sm121_tp2_rank_order_sum_bf16(
         dst[:, cols : 2 * cols].copy_(summed)
         dst[:, 2 * cols : 3 * cols].copy_(summed)
     return dst
+
+def spark_moe_tma_prefill_enabled() -> bool:
+    return os.environ.get("SPARK_M5_MOE_TMA_PREFILL", "1") not in (
+        "0",
+        "false",
+        "False",
+        "off",
+        "OFF",
+    )
+
+
+def spark_prefill_banded_moe_rs_enabled() -> bool:
+    return os.environ.get("SPARK_M5_PREFILL_BANDED_MOE_RS", "1") not in (
+        "0",
+        "false",
+        "False",
+        "off",
+        "OFF",
+    )
+
+
+def spark_native_kv_fp8_write_enabled() -> bool:
+    return os.environ.get("SPARK_M5_NATIVE_KV_FP8_WRITE", "1") not in (
+        "0",
+        "false",
+        "False",
+        "off",
+        "OFF",
+    )
+
+
+def sm121_moe_banded_prep_w1(
+    hidden_states: torch.Tensor,
+    a1q_scale: torch.Tensor | None,
+    w1: torch.Tensor,
+    w1_scale: torch.Tensor,
+    w2: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    clamp_scale: float,
+) -> bool:
+    """Run Wave 5B TMA 128x256 MoE prep + W1 on ``main_stream``, staging 3-band W2."""
+    if not (
+        spark_moe_tma_prefill_enabled()
+        and spark_prefill_banded_moe_rs_enabled()
+        and ensure_sm121_ops_loaded()
+        and hasattr(torch.ops.m5nano_sm121, "moe_mxfp4_banded_prep_w1")
+        and hasattr(torch.ops.m5nano_sm121, "moe_mxfp4_banded_w2")
+        and hidden_states.is_cuda
+        and not torch.cuda.is_current_stream_capturing()
+        and not torch.compiler.is_compiling()
+    ):
+        return False
+    if (
+        hidden_states.dim() != 2
+        or int(hidden_states.shape[0]) < 512
+        or int(hidden_states.shape[1]) != 768
+        or w1.dim() != 3
+        or (int(w1.shape[1]) % 256) != 0
+    ):
+        return False
+    hs = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
+    tw = (
+        topk_weights
+        if (topk_weights.dtype == torch.float32 and topk_weights.is_contiguous())
+        else topk_weights.to(torch.float32).contiguous()
+    )
+    ti = topk_ids if topk_ids.is_contiguous() else topk_ids.contiguous()
+    if ti.dtype not in (torch.int32, torch.int64):
+        ti = ti.to(torch.int32)
+    return bool(
+        torch.ops.m5nano_sm121.moe_mxfp4_banded_prep_w1(
+            hs, a1q_scale, w1, w1_scale, w2, tw, ti, float(clamp_scale)
+        )
+    )
+
+
+def sm121_moe_banded_w2(
+    own_band: torch.Tensor,
+    peer_band: torch.Tensor,
+    w2_scale: torch.Tensor,
+    band_idx: int,
+    own_start: int,
+    own_end: int,
+    peer_start: int,
+    peer_end: int,
+) -> None:
+    """Execute one 256-col L2-resident FP32 ticket-combined W2 band into ``(own, peer)``."""
+    torch.ops.m5nano_sm121.moe_mxfp4_banded_w2(
+        own_band,
+        peer_band,
+        w2_scale,
+        int(band_idx),
+        int(own_start),
+        int(own_end),
+        int(peer_start),
+        int(peer_end),
+    )
+
+
+def sm121_tp2_3band_sum_rmsnorm_bf16(
+    s0_bands: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    s1_bands: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    norm_weight: torch.Tensor,
+    eps: float,
+    dst: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """1-launch strict rank-order BF16 sum across 3x256 bands + exact RMSNorm(768)."""
+    rows = int(s0_bands[0].shape[0])
+    if dst is None:
+        dst = torch.empty((rows, 768), dtype=torch.bfloat16, device=norm_weight.device)
+    if rows == 0:
+        return dst
+    if (
+        ensure_sm121_ops_loaded()
+        and hasattr(torch.ops.m5nano_sm121, "tp2_3band_sum_rmsnorm_bf16")
+        and dst.is_cuda
+        and dst.dtype == torch.bfloat16
+        and dst.dim() == 2
+        and int(dst.shape[1]) == 768
+        and dst.stride(1) == 1
+        and norm_weight.is_cuda
+        and norm_weight.dtype == torch.bfloat16
+        and norm_weight.is_contiguous()
+        and norm_weight.numel() == 768
+        and all(
+            b.is_cuda
+            and b.dtype == torch.bfloat16
+            and b.dim() == 2
+            and int(b.shape[0]) == rows
+            and int(b.shape[1]) == 256
+            and b.stride(1) == 1
+            for b in (*s0_bands, *s1_bands)
+        )
+    ):
+        torch.ops.m5nano_sm121.tp2_3band_sum_rmsnorm_bf16(
+            s0_bands[0],
+            s0_bands[1],
+            s0_bands[2],
+            s1_bands[0],
+            s1_bands[1],
+            s1_bands[2],
+            norm_weight,
+            dst,
+            float(eps),
+        )
+        return dst
+
+    summed = torch.empty((rows, 768), dtype=torch.bfloat16, device=norm_weight.device)
+    for b_idx in range(3):
+        c0 = b_idx * 256
+        summed[:, c0 : c0 + 256].copy_(
+            (s0_bands[b_idx].to(torch.float32) + s1_bands[b_idx].to(torch.float32)).to(
+                torch.bfloat16
+            )
+        )
+    if (
+        summed.is_cuda
+        and dst.is_contiguous()
+        and hasattr(torch.ops, "_C")
+        and hasattr(torch.ops._C, "rms_norm")
+    ):
+        torch.ops._C.rms_norm(dst, summed, norm_weight, float(eps))
+        return dst
+    xf = summed.to(torch.float32)
+    rstd = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+    dst.copy_((xf * rstd * norm_weight.to(torch.float32)).to(torch.bfloat16))
+    return dst
+
+
+def sm121_write_fp8_kv_rows(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    *,
+    scale_floor: float = 0.0,
+) -> bool:
+    """Dispatch 4-warp/token SM121 native 528-byte ``fp8_ds_mla`` KV cache writer."""
+    if not (
+        spark_native_kv_fp8_write_enabled()
+        and ensure_sm121_ops_loaded()
+        and hasattr(torch.ops.m5nano_sm121, "write_fp8_kv_rows")
+        and key.is_cuda
+        and value.is_cuda
+        and cache.is_cuda
+        and slot_mapping.is_cuda
+        and key.dtype in (torch.bfloat16, torch.float16)
+        and key.dtype == value.dtype
+        and cache.dtype == torch.uint8
+        and cache.dim() == 3
+        and slot_mapping.dim() == 1
+        and slot_mapping.dtype in (torch.int32, torch.int64)
+    ):
+        return False
+    sm = slot_mapping if slot_mapping.is_contiguous() else slot_mapping.contiguous()
+    torch.ops.m5nano_sm121.write_fp8_kv_rows(
+        key, value, cache, sm, float(scale_floor)
+    )
+    return True

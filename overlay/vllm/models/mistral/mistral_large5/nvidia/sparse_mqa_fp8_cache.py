@@ -11,6 +11,9 @@ import math
 
 import torch
 
+from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
+    sm121_write_fp8_kv_rows,
+)
 from vllm.triton_utils import tl, triton
 
 FP8_ROW_BYTES = 528
@@ -95,6 +98,10 @@ def write_fp8_rows(
     )
     num_tokens = slot_mapping.shape[0]
     if num_tokens == 0:
+        return
+    if sm121_write_fp8_kv_rows(
+        key, value, cache, slot_mapping, scale_floor=scale_floor
+    ):
         return
     _write_fp8_rows_kernel[(num_tokens,)](
         key,

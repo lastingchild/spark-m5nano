@@ -43,6 +43,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dyna
 from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
     ML5_MXFP4_MOE_METHODS,
+    MistralMxfp4Mxfp8BF16MoEMethod,
 )
 from vllm.models.mistral.mistral_large5.nvidia.sp_residual import local_router_logits
 from vllm.models.mistral.mistral_large5.nvidia.wide_residual import WideResidualReadout
@@ -473,6 +474,39 @@ class MistralLatentMoE(nn.Module):
             True,
             is_padding=local_padding,
         )
+
+    def get_mxfp4_routed_expert_tensors(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, float] | None:
+        """Return packed SM121 MXFP4 ``(w1, w1_scale, w2, w2_scale, clamp_scale)``."""
+        if not self.can_run_sp_local_routing():
+            return None
+        routed_experts = getattr(self.experts, "routed_experts", None)
+        qm = getattr(routed_experts, "quant_method", None)
+        if not isinstance(qm, MistralMxfp4Mxfp8BF16MoEMethod):
+            return None
+        if float(getattr(self.experts, "routed_scaling_factor", 1.0)) != 1.0:
+            return None
+        w1 = getattr(routed_experts, "w13_weight", None)
+        w1_scale = getattr(routed_experts, "w13_weight_scale", None)
+        w2 = getattr(routed_experts, "w2_weight", None)
+        w2_scale = getattr(routed_experts, "w2_weight_scale", None)
+        clamp_scale = getattr(qm, "_clamp_scale", None)
+        if not (
+            isinstance(w1, torch.Tensor)
+            and isinstance(w1_scale, torch.Tensor)
+            and isinstance(w2, torch.Tensor)
+            and isinstance(w2_scale, torch.Tensor)
+            and w1.is_cuda
+            and w2.is_cuda
+            and w1.dtype == torch.uint8
+            and w1_scale.dtype == torch.uint8
+            and w2.dtype == torch.uint8
+            and w2_scale.dtype == torch.uint8
+            and clamp_scale is not None
+        ):
+            return None
+        return (w1, w1_scale, w2, w2_scale, float(clamp_scale))
 
     def apply_routed_experts_precomputed(
         self,

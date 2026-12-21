@@ -803,7 +803,7 @@ index 11747b1..93931b4 100644
                  rc = roce_mesh_allgather_ring(
                      m,
 diff --git a/sparknet/oneshot/mesh.py b/sparknet/oneshot/mesh.py
-index 98107f0..89c2a03 100644
+index 98107f0..5b49abc 100644
 --- a/sparknet/oneshot/mesh.py
 +++ b/sparknet/oneshot/mesh.py
 @@ -26,6 +26,11 @@ from .runtime import (
@@ -822,7 +822,7 @@ index 98107f0..89c2a03 100644
          self._ex_base = self._ag_end
          self._ex_bytes = self.usable_bytes - self._ex_base
          self._ex_parity = 0
-+        self._ex_p2p_slot = 0
++        self._ex_p2p_cursor = 0
          self._closed = False
  
      def view(
@@ -893,7 +893,7 @@ index 98107f0..89c2a03 100644
          """
          st = stream if stream is not None else torch.cuda.current_stream(self.device)
          segs: list[tuple[int, int, int, int]] = []
-@@ -585,32 +615,158 @@ class DirectMesh:
+@@ -585,32 +615,242 @@ class DirectMesh:
          for idx, t in enumerate(tensors):
              inp = t.contiguous()
              local_rows = int(inp.shape[0])
@@ -962,12 +962,27 @@ index 98107f0..89c2a03 100644
          wait = self.allgather_async(segs, stream=st)
          return tuple(outs), wait
  
++    def _p2p_arena_half_cap(self) -> int:
++        return (self._ex_bytes // 2) & ~4095
++
++    def _alloc_p2p_block(self, need_bytes: int) -> int:
++        aligned = (int(need_bytes) + 4095) & ~4095
++        if aligned > self._ex_bytes:
++            raise ValueError(
++                f"DirectMesh P2P block {aligned} B exceeds exchange arena {self._ex_bytes} B"
++            )
++        if self._ex_p2p_cursor + aligned > self._ex_bytes:
++            self._ex_p2p_cursor = 0
++        off = self._ex_p2p_cursor
++        self._ex_p2p_cursor += aligned
++        return self._ex_base + off
++
 +    def can_p2p_exchange_many(
 +        self,
 +        send_tensors: Sequence[torch.Tensor],
 +        stride_rows: Sequence[int],
 +    ) -> bool:
-+        """Whether a TP=2 multi-segment Zero-SM P2P exchange fits one ping-pong half."""
++        """Whether a TP=2 multi-segment Zero-SM P2P exchange fits half the cyclic P2P arena."""
 +        if (
 +            self._closed
 +            or self.world_size != 2
@@ -977,7 +992,7 @@ index 98107f0..89c2a03 100644
 +            or self._lib.roce_mesh_worker_active(self._mesh) == 0
 +        ):
 +            return False
-+        slot_bytes = (self._ex_bytes // 4) & ~4095
++        half_cap = self._p2p_arena_half_cap()
 +        cur = 0
 +        for t, s_rows_raw in zip(send_tensors, stride_rows):
 +            if not t.is_cuda:
@@ -993,7 +1008,107 @@ index 98107f0..89c2a03 100644
 +            span = (peer_stride + 4095) & ~4095
 +            r_off = cur + span + L2_ALIAS_OFFSET_BYTES
 +            cur = (r_off + peer_stride + 4095) & ~4095
-+        return cur <= slot_bytes
++        return cur <= half_cap
++
++    def can_reserve_p2p_exchange(
++        self,
++        stride_rows: Sequence[int],
++        row_tails: Sequence[tuple[int, ...]],
++        dtypes: Sequence[torch.dtype],
++    ) -> bool:
++        """Whether pre-reserved zero-copy TX/RX views fit half the cyclic P2P arena."""
++        if (
++            self._closed
++            or self.world_size != 2
++            or not stride_rows
++            or not (len(stride_rows) == len(row_tails) == len(dtypes))
++            or len(stride_rows) > ROCE_MESH_MAX_SEGS
++            or self._lib.roce_mesh_worker_active(self._mesh) == 0
++        ):
++            return False
++        half_cap = self._p2p_arena_half_cap()
++        cur = 0
++        for s_rows_raw, tail, dt in zip(stride_rows, row_tails, dtypes):
++            s_rows = int(s_rows_raw)
++            if s_rows <= 0:
++                return False
++            row_elems = 1
++            for d in tail:
++                row_elems *= int(d)
++            row_bytes = row_elems * dt.itemsize
++            peer_stride = ((s_rows * row_bytes + 63) & ~63) + L2_ALIAS_OFFSET_BYTES
++            span = (peer_stride + 4095) & ~4095
++            r_off = cur + span + L2_ALIAS_OFFSET_BYTES
++            cur = (r_off + peer_stride + 4095) & ~4095
++        return cur <= half_cap
++
++    def reserve_p2p_exchange_views(
++        self,
++        *,
++        send_rows: Sequence[int],
++        recv_rows: Sequence[int],
++        stride_rows: Sequence[int],
++        row_tails: Sequence[tuple[int, ...]],
++        dtypes: Sequence[torch.dtype],
++    ) -> tuple[
++        tuple[torch.Tensor, ...],
++        tuple[torch.Tensor, ...],
++        list[tuple[int, int, int, int]],
++    ]:
++        """Reserve symmetric cyclic TX/RX UMA views so producer kernels write TX in-place."""
++        if self.world_size != 2:
++            raise ValueError("reserve_p2p_exchange_views requires world_size == 2")
++        if not (
++            len(send_rows) == len(recv_rows) == len(stride_rows) == len(row_tails) == len(dtypes)
++        ):
++            raise ValueError("reserve_p2p_exchange_views argument lengths must match")
++        need = 0
++        specs: list[tuple[int, int, int, tuple[int, ...], torch.dtype, int, int, int]] = []
++        for tx_r_raw, rx_r_raw, s_r_raw, tail, dt in zip(
++            send_rows, recv_rows, stride_rows, row_tails, dtypes
++        ):
++            tx_r = int(tx_r_raw)
++            rx_r = int(rx_r_raw)
++            s_r = int(s_r_raw)
++            if tx_r < 0 or rx_r < 0 or s_r <= 0 or tx_r > s_r or rx_r > s_r:
++                raise ValueError(
++                    f"Invalid P2P reservation rows tx={tx_r}, rx={rx_r}, stride={s_r}"
++                )
++            row_elems = 1
++            for d in tail:
++                row_elems *= int(d)
++            row_bytes = row_elems * dt.itemsize
++            peer_stride = ((s_r * row_bytes + 63) & ~63) + L2_ALIAS_OFFSET_BYTES
++            span = (peer_stride + 4095) & ~4095
++            rel_s = need
++            rel_r = rel_s + span + L2_ALIAS_OFFSET_BYTES
++            need = (rel_r + peer_stride + 4095) & ~4095
++            specs.append((tx_r, rx_r, tx_r * row_bytes, tail, dt, peer_stride, rel_s, rel_r))
++        half_cap = self._p2p_arena_half_cap()
++        if need > half_cap:
++            raise ValueError(
++                f"DirectMesh P2P reservation {need} B exceeds half-arena {half_cap} B"
++            )
++        slot_base = self._alloc_p2p_block(need)
++        tx_views: list[torch.Tensor] = []
++        rx_views: list[torch.Tensor] = []
++        segs: list[tuple[int, int, int, int]] = []
++        for tx_r, rx_r, tx_bytes, tail, dt, peer_stride, rel_s, rel_r in specs:
++            s_off = slot_base + rel_s
++            r_off = slot_base + rel_r
++            tx_views.append(self.view(s_off, (tx_r, *tail), dt))
++            rx_views.append(self.view(r_off, (rx_r, *tail), dt))
++            segs.append((s_off, r_off, tx_bytes, peer_stride))
++        return tuple(tx_views), tuple(rx_views), segs
++
++    def launch_reserved_p2p_exchange_async(
++        self,
++        segs: Sequence[tuple[int, int, int, int]],
++        stream: torch.cuda.Stream | None = None,
++    ) -> Callable[[torch.cuda.Stream | None], None]:
++        """Trigger Zero-SM RDMA on views reserved via ``reserve_p2p_exchange_views``."""
++        st = stream if stream is not None else torch.cuda.current_stream(self.device)
++        return self._enqueue_and_trigger(ROCE_MESH_OP_P2P_TP2, segs, st)
 +
 +    def p2p_exchange_many_async(
 +        self,
@@ -1003,62 +1118,31 @@ index 98107f0..89c2a03 100644
 +        stride_rows: Sequence[int],
 +        stream: torch.cuda.Stream | None = None,
 +    ) -> tuple[tuple[torch.Tensor, ...], Callable[[torch.cuda.Stream | None], None]]:
-+        """Exchange TP=2 peer tensors in 1 Zero-SM 4-slot-ring RDMA op (+2,048 B L2 offset).
-+
-+        Uses compact 1-peer TX/RX layout (``ROCE_MESH_OP_P2P_TP2``) across 4 cyclic
-+        ring slots so back-to-back asynchronous dual-stream ReduceScatters and 4-slot
-+        FFN P2P exchanges never collide across decoupled ranks.
-+        """
++        """Exchange TP=2 peer tensors in 1 Zero-SM cyclic-arena RDMA op (+2,048 B L2 offset)."""
 +        if self.world_size != 2:
 +            raise ValueError("p2p_exchange_many_async requires world_size == 2")
 +        if not (len(send_tensors) == len(recv_rows) == len(stride_rows)):
 +            raise ValueError("p2p_exchange_many_async argument lengths must match")
 +        st = stream if stream is not None else torch.cuda.current_stream(self.device)
-+        slot_bytes = (self._ex_bytes // 4) & ~4095
-+        slot_base = self._ex_base + self._ex_p2p_slot * slot_bytes
-+        self._ex_p2p_slot = (self._ex_p2p_slot + 1) & 3
-+        cur = slot_base
-+        segs: list[tuple[int, int, int, int]] = []
-+        recv_views: list[torch.Tensor] = []
++        inps = [t.contiguous() for t in send_tensors]
++        tx_views, rx_views, segs = self.reserve_p2p_exchange_views(
++            send_rows=[int(inp.shape[0]) for inp in inps],
++            recv_rows=[int(r) for r in recv_rows],
++            stride_rows=[int(s) for s in stride_rows],
++            row_tails=[tuple(int(d) for d in inp.shape[1:]) for inp in inps],
++            dtypes=[inp.dtype for inp in inps],
++        )
 +        with torch.cuda.stream(st):
-+            for t, r_rows_raw, s_rows_raw in zip(send_tensors, recv_rows, stride_rows):
-+                inp = t.contiguous()
-+                send_rows = int(inp.shape[0])
-+                r_rows = int(r_rows_raw)
-+                s_rows = int(s_rows_raw)
-+                if send_rows > s_rows or r_rows > s_rows:
-+                    raise ValueError(
-+                        f"send_rows={send_rows} / recv_rows={r_rows} exceed stride_rows={s_rows}"
-+                    )
-+                tail = inp.shape[1:]
-+                row_elems = 1
-+                for d in tail:
-+                    row_elems *= int(d)
-+                row_bytes = row_elems * inp.element_size()
-+                send_bytes = send_rows * row_bytes
-+                peer_stride = ((s_rows * row_bytes + 63) & ~63) + L2_ALIAS_OFFSET_BYTES
-+                span = (peer_stride + 4095) & ~4095
-+                s_off = cur
-+                r_off = s_off + span + L2_ALIAS_OFFSET_BYTES
-+                cur = (r_off + peer_stride + 4095) & ~4095
-+                if cur - slot_base > slot_bytes:
-+                    raise ValueError(
-+                        f"DirectMesh p2p_exchange_many request {cur - slot_base} B exceeds 4-ring slot {slot_bytes} B"
-+                    )
-+                if send_rows > 0:
-+                    tx_slot = self.view(s_off, (send_rows, *tail), inp.dtype)
-+                    if tx_slot.data_ptr() != inp.data_ptr():
-+                        tx_slot.copy_(inp, non_blocking=True)
-+                rx_slot = self.view(r_off, (r_rows, *tail), inp.dtype)
-+                segs.append((s_off, r_off, send_bytes, peer_stride))
-+                recv_views.append(rx_slot)
++            for inp, tx_slot in zip(inps, tx_views):
++                if int(inp.shape[0]) > 0 and tx_slot.data_ptr() != inp.data_ptr():
++                    tx_slot.copy_(inp, non_blocking=True)
 +        wait = self._enqueue_and_trigger(ROCE_MESH_OP_P2P_TP2, segs, st)
-+        return tuple(recv_views), wait
++        return rx_views, wait
 +
      def all_gather_into(
          self,
          dst: torch.Tensor,
-@@ -688,7 +844,8 @@ class DirectMesh:
+@@ -688,7 +928,8 @@ class DirectMesh:
          per_rank_elems = total_elems // self.world_size
          elem_size = src_c.element_size()
          half_bytes = (self._ex_bytes // 2) & ~4095
@@ -1068,7 +1152,7 @@ index 98107f0..89c2a03 100644
          max_chunk_elems = max(1, max_chunk_bytes // elem_size)
          send_2d = src_c.reshape(self.world_size, per_rank_elems)
          dst_is_contig = dst.is_contiguous()
-@@ -699,36 +856,215 @@ class DirectMesh:
+@@ -699,36 +940,215 @@ class DirectMesh:
          while off < per_rank_elems:
              c = min(max_chunk_elems, per_rank_elems - off)
              cbytes = c * elem_size
@@ -1296,7 +1380,7 @@ index 98107f0..89c2a03 100644
      def all_reduce_into(
          self,
          tensor: torch.Tensor,
-@@ -893,7 +1229,7 @@ class DirectMesh:
+@@ -893,7 +1313,7 @@ class DirectMesh:
          if peer_bytes <= 0:
              return False
          band_bytes = self.world_size * peer_bytes
@@ -1305,7 +1389,7 @@ index 98107f0..89c2a03 100644
          total_need = 2 * send_stride + bands * band_bytes
          return total_need <= self._ex_bytes
  
-@@ -968,7 +1304,7 @@ class BandedExchange:
+@@ -968,7 +1388,7 @@ class BandedExchange:
              elems *= d
          self.peer_bytes = elems * dtype.itemsize
          self.band_bytes = self.world_size * self.peer_bytes

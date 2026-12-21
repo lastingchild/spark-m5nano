@@ -51,8 +51,13 @@ from vllm.models.mistral.mistral_large5.nvidia.gdp import MistralGDPAttention
 from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral_large5.nvidia.moe import MistralLatentMoE
 from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
+    sm121_moe_banded_prep_w1,
+    sm121_moe_banded_w2,
+    sm121_tp2_3band_sum_rmsnorm_bf16,
     sm121_tp2_rank_order_sum_bf16,
     sm121_vocab_embed_masked_bf16,
+    spark_moe_tma_prefill_enabled,
+    spark_prefill_banded_moe_rs_enabled,
 )
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
     MistralSparseMQAAttention,
@@ -175,6 +180,13 @@ class PendingReduceScatter(NamedTuple):
     ev_done: torch.cuda.Event
 
 
+class PendingBandedRoutedRS(NamedTuple):
+    own_bands: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    recv_bands: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    rank: int
+    ev_dones: tuple[torch.cuda.Event, torch.cuda.Event, torch.cuda.Event]
+
+
 class SPPrefillCommRuntime:
     """Dedicated CUDA events paired with `comm_stream` for 40-block SP overlap."""
 
@@ -188,6 +200,16 @@ class SPPrefillCommRuntime:
         self.ev_rs_mixer_done = torch.cuda.Event()
         self.ev_rs_routed_ready = torch.cuda.Event()
         self.ev_rs_routed_done = torch.cuda.Event()
+        self.ev_rs_routed_b_ready = (
+            torch.cuda.Event(),
+            torch.cuda.Event(),
+            torch.cuda.Event(),
+        )
+        self.ev_rs_routed_b_done = (
+            torch.cuda.Event(),
+            torch.cuda.Event(),
+            torch.cuda.Event(),
+        )
         self.ev_ag_ffn_ready = torch.cuda.Event()
         self.ev_ag_ffn_done = torch.cuda.Event()
         self.ev_p2p_ffn_ready = torch.cuda.Event()
@@ -761,6 +783,7 @@ def _run_own_first_4slot_ffn(
     main_stream: torch.cuda.Stream,
     *,
     slot1_prologue_fn: Callable[[], None] | None = None,
+    post_own0_fn: Callable[[], None] | None = None,
 ) -> torch.Tensor:
     """Wave 4E-2b: 4-Slot `M/4` 128-Aligned `Own_0 -> Peer_0 -> Peer_1 -> Own_1` FFN pipeline.
 
@@ -785,10 +808,13 @@ def _run_own_first_4slot_ffn(
 
     own_linear = pending_peer_in.own_res[1]
 
-    # Slot 1: overlap P2P(ffn_peer) on comm_stream with optional epilogue + FFN(Own_0).
+    # Slot 1: overlap P2P(ffn_peer) on comm_stream with FFN(Own_0) + post_own0_fn
+    # so main_stream starts FFN(Own_0) immediately without stalling on routed RS.
     if slot1_prologue_fn is not None:
         slot1_prologue_fn()
     own_0 = ffn_fn(slice_quantized_activation_128(own_linear, 0, h_own))
+    if post_own0_fn is not None:
+        post_own0_fn()
 
     # Slot 2: join ffn_peer and compute FFN(Peer_0).
     peer_linear = _join_wide_read_peer_p2p(pending_peer_in, part, main_stream)
@@ -1102,6 +1128,185 @@ def _join_routed_and_execute(
             pending.aux1_full,
         )
     return mlp.experts(pending.routed_in_full, pending.aux0_full)
+
+
+def _try_run_banded_routed_experts_and_rs(
+    rt: SPPrefillCommRuntime,
+    pynccl: Any,
+    part: SPPartition,
+    mlp: MistralLatentMoE,
+    pending: PendingRoutedGather,
+    main_stream: torch.cuda.Stream,
+) -> PendingBandedRoutedRS | None:
+    """Wave 5B: TMA 128x256 W1 + 3x256-col L2-ticket W2 overlapped with Zero-SM RDMA."""
+    if not (
+        pending.precomputed_topk
+        and int(mlp.latent_size) == 768
+        and spark_moe_tma_prefill_enabled()
+        and spark_prefill_banded_moe_rs_enabled()
+    ):
+        return None
+    expert_tensors = mlp.get_mxfp4_routed_expert_tensors()
+    if expert_tensors is None:
+        return None
+    assert pending.aux1_full is not None
+    w1, w1_scale, w2, w2_scale, clamp_scale = expert_tensors
+
+    main_stream.wait_event(pending.ev_done)
+    pending.routed_in_full.record_stream(main_stream)
+    pending.aux0_full.record_stream(main_stream)
+    pending.aux1_full.record_stream(main_stream)
+
+    if not sm121_moe_banded_prep_w1(
+        pending.routed_in_full,
+        None,
+        w1,
+        w1_scale,
+        w2,
+        pending.aux0_full,
+        pending.aux1_full,
+        clamp_scale,
+    ):
+        return None
+
+    comm_stream = rt.comm_stream
+    dev = pending.routed_in_full.device
+    use_mesh = _is_direct_mesh_backend(pynccl)
+    can_reserve = (
+        use_mesh
+        and hasattr(pynccl, "can_reserve_p2p_exchange")
+        and hasattr(pynccl, "reserve_p2p_exchange_views")
+        and hasattr(pynccl, "launch_reserved_p2p_exchange_async")
+        and pynccl.can_reserve_p2p_exchange(
+            (part.m0,), ((256,),), (torch.bfloat16,)
+        )
+    )
+
+    own_list: list[torch.Tensor] = []
+    recv_list: list[torch.Tensor] = []
+    for b_idx in range(3):
+        own_b = torch.empty((part.m_local, 256), dtype=torch.bfloat16, device=dev)
+        ev_rdy = rt.ev_rs_routed_b_ready[b_idx]
+        ev_dn = rt.ev_rs_routed_b_done[b_idx]
+        if can_reserve:
+            (tx_b,), (rx_b,), segs_b = pynccl.reserve_p2p_exchange_views(
+                send_rows=(part.m_peer,),
+                recv_rows=(part.m_local,),
+                stride_rows=(part.m0,),
+                row_tails=((256,),),
+                dtypes=(torch.bfloat16,),
+            )
+            sm121_moe_banded_w2(
+                own_b,
+                tx_b,
+                w2_scale,
+                b_idx,
+                part.r_start,
+                part.r_end,
+                part.p_start,
+                part.p_end,
+            )
+            ev_rdy.record(main_stream)
+            with torch.cuda.stream(comm_stream):
+                comm_stream.wait_event(ev_rdy)
+                wait_fn = pynccl.launch_reserved_p2p_exchange_async(
+                    segs_b, stream=comm_stream
+                )
+                wait_fn(comm_stream)
+                ev_dn.record(comm_stream)
+        else:
+            peer_b = torch.empty((part.m_peer, 256), dtype=torch.bfloat16, device=dev)
+            sm121_moe_banded_w2(
+                own_b,
+                peer_b,
+                w2_scale,
+                b_idx,
+                part.r_start,
+                part.r_end,
+                part.p_start,
+                part.p_end,
+            )
+            peer_b.record_stream(comm_stream)
+            ev_rdy.record(main_stream)
+            with torch.cuda.stream(comm_stream):
+                comm_stream.wait_event(ev_rdy)
+                if use_mesh and pynccl.can_p2p_exchange_many((peer_b,), (part.m0,)):
+                    (rx_b,), wait_fn = pynccl.p2p_exchange_many_async(
+                        (peer_b,),
+                        recv_rows=(part.m_local,),
+                        stride_rows=(part.m0,),
+                        stream=comm_stream,
+                    )
+                    wait_fn(comm_stream)
+                elif use_mesh:
+                    tmp_b = torch.empty(
+                        (part.num_tokens, 256), dtype=torch.bfloat16, device=dev
+                    )
+                    sz = (
+                        [part.m_peer, part.m_local]
+                        if part.rank == 0
+                        else [part.m_local, part.m_peer]
+                    )
+                    pynccl.all_gatherv_into(tmp_b, peer_b, sz, stream=comm_stream)
+                    rx_b = (
+                        tmp_b[part.m_peer :]
+                        if part.rank == 0
+                        else tmp_b[: part.m_local]
+                    )
+                else:
+                    rx_b = torch.empty(
+                        (part.m_local, 256), dtype=torch.bfloat16, device=dev
+                    )
+                    pynccl.group_start()
+                    pynccl.send(peer_b, part.peer)
+                    pynccl.recv(rx_b, part.peer)
+                    pynccl.group_end()
+                ev_dn.record(comm_stream)
+        own_list.append(own_b)
+        recv_list.append(rx_b)
+
+    return PendingBandedRoutedRS(
+        own_bands=(own_list[0], own_list[1], own_list[2]),
+        recv_bands=(recv_list[0], recv_list[1], recv_list[2]),
+        rank=part.rank,
+        ev_dones=rt.ev_rs_routed_b_done,
+    )
+
+
+def _join_banded_routed_and_norm(
+    pending: PendingBandedRoutedRS,
+    mlp: MistralLatentMoE,
+    main_stream: torch.cuda.Stream,
+) -> torch.Tensor:
+    for ev_dn, rx_b in zip(pending.ev_dones, pending.recv_bands):
+        main_stream.wait_event(ev_dn)
+        rx_b.record_stream(main_stream)
+    s0_bands, s1_bands = (
+        (pending.own_bands, pending.recv_bands)
+        if pending.rank == 0
+        else (pending.recv_bands, pending.own_bands)
+    )
+    norm_w = getattr(mlp.routed_expert_norm, "weight", None)
+    eps = float(
+        getattr(
+            mlp.routed_expert_norm,
+            "variance_epsilon",
+            getattr(mlp.routed_expert_norm, "eps", 1e-5),
+        )
+    )
+    if isinstance(norm_w, torch.Tensor) and norm_w.dtype == torch.bfloat16:
+        return sm121_tp2_3band_sum_rmsnorm_bf16(s0_bands, s1_bands, norm_w, eps)
+    r_red = torch.empty(
+        (int(pending.own_bands[0].shape[0]), 768),
+        dtype=torch.bfloat16,
+        device=pending.own_bands[0].device,
+    )
+    for b_idx in range(3):
+        c0 = b_idx * 256
+        sm121_tp2_rank_order_sum_bf16(
+            s0_bands[b_idx], s1_bands[b_idx], r_red[:, c0 : c0 + 256]
+        )
+    return mlp.routed_expert_norm(r_red)
 
 
 def _launch_reduce_scatter(
@@ -1528,16 +1733,21 @@ def forward_sp_prefill_overlap(
         and input_ids is not None
         and can_run_sp_embed_reduce_scatter(model)
     )
+    use_banded_moe_rs = (
+        spark_moe_tma_prefill_enabled() and spark_prefill_banded_moe_rs_enabled()
+    )
     logger.info_once(
-        "ML5 Wave 5A TP=2 M/2 SP WideResidual + 40-block %s overlap active "
+        "ML5 Wave 5B TP=2 M/2 SP WideResidual + 40-block %s overlap active "
         "(min_tokens=%d, first_batch=%d, m0=%d, m1=%d, embed_rs=%s, "
-        "own_first_4slot_ffn=%s, local_gdp_db=%s, peer_first_mixer=%s).",
+        "banded_tma_moe_rs=%s, own_first_4slot_ffn=%s, local_gdp_db=%s, "
+        "peer_first_mixer=%s).",
         comm_backend_name,
         model._prefill_comm_min_tokens,
         num_tokens,
         part.m0,
         part.m1,
         use_embed_rs,
+        use_banded_moe_rs,
         use_own_first_ffn,
         use_local_gdp_db,
         use_peer_first_mixer,
@@ -1660,25 +1870,36 @@ def forward_sp_prefill_overlap(
                     rt.ev_rs_mixer_done,
                 )
 
-                # Stage 3: Routed MoE experts on main_stream || ReduceScatter(mixer)
-                # on comm_stream, then launch ReduceScatter(routed_partial) on comm_stream.
-                routed_partial = _join_routed_and_execute(
+                # Stage 3: Wave 5B TMA 128x256 W1 + 3-band L2-ticket W2 pipelined with
+                # Zero-Copy DirectMesh RDMA (or Wave 5A single-tensor ReduceScatter fallback).
+                pending_banded_rs = _try_run_banded_routed_experts_and_rs(
+                    rt,
+                    pynccl,
+                    part,
                     mlp,
                     pending_routed_gather,
                     main_stream,
                 )
-                pending_routed_rs = _launch_reduce_scatter(
-                    rt,
-                    pynccl,
-                    part,
-                    routed_partial,
-                    main_stream,
-                    rt.ev_rs_routed_ready,
-                    rt.ev_rs_routed_done,
-                )
+                pending_routed_rs: PendingReduceScatter | None = None
+                if pending_banded_rs is None:
+                    routed_partial = _join_routed_and_execute(
+                        mlp,
+                        pending_routed_gather,
+                        main_stream,
+                    )
+                    pending_routed_rs = _launch_reduce_scatter(
+                        rt,
+                        pynccl,
+                        part,
+                        routed_partial,
+                        main_stream,
+                        rt.ev_rs_routed_ready,
+                        rt.ev_rs_routed_done,
+                    )
 
-                # Stage 4 & 5: Local M/2 attention_wide_residual || ReduceScatter(routed)
-                # -> 4-Slot Own-First zero-bubble FFN pipeline (or Wave 4C fallback).
+                # Stage 4 & 5: Local M/2 attention_wide_residual || Band-2 RDMA
+                # -> 4-Slot Own-First zero-bubble FFN pipeline (FFN(Own_0) starts immediately,
+                # overlapping routed epilogue behind P2P(ffn_peer) via post_own0_fn).
                 mixer_reduced_local = _join_reduce_scatter(pending_mixer_rs, main_stream)
                 assert layer.ffn_wide_residual is not None
                 assert layer.post_attention_layernorm is not None
@@ -1711,8 +1932,14 @@ def forward_sp_prefill_overlap(
                     routed_out_box: list[torch.Tensor] = []
 
                     def _run_routed_epilogue() -> None:
-                        r_red = _join_reduce_scatter(pending_routed_rs, main_stream)
-                        r_norm = mlp.routed_expert_norm(r_red)
+                        if pending_banded_rs is not None:
+                            r_norm = _join_banded_routed_and_norm(
+                                pending_banded_rs, mlp, main_stream
+                            )
+                        else:
+                            assert pending_routed_rs is not None
+                            r_red = _join_reduce_scatter(pending_routed_rs, main_stream)
+                            r_norm = mlp.routed_expert_norm(r_red)
                         r_up, _ = mlp.routed_expert_up_proj(r_norm)
                         routed_out_box.append(r_up)
 
@@ -1723,7 +1950,7 @@ def forward_sp_prefill_overlap(
                         pending_ffn_peer,
                         mlp.shared_experts,
                         main_stream,
-                        slot1_prologue_fn=_run_routed_epilogue,
+                        post_own0_fn=_run_routed_epilogue,
                     )
                     routed_out_local = routed_out_box[0]
                 else:
@@ -1736,11 +1963,17 @@ def forward_sp_prefill_overlap(
                         rt.ev_ag_ffn_ready,
                         rt.ev_ag_ffn_done,
                     )
-                    routed_reduced_local = _join_reduce_scatter(
-                        pending_routed_rs, main_stream
-                    )
-                    routed_out_local = mlp.routed_expert_norm(routed_reduced_local)
-                    routed_out_local, _ = mlp.routed_expert_up_proj(routed_out_local)
+                    if pending_banded_rs is not None:
+                        routed_norm_local = _join_banded_routed_and_norm(
+                            pending_banded_rs, mlp, main_stream
+                        )
+                    else:
+                        assert pending_routed_rs is not None
+                        routed_reduced_local = _join_reduce_scatter(
+                            pending_routed_rs, main_stream
+                        )
+                        routed_norm_local = mlp.routed_expert_norm(routed_reduced_local)
+                    routed_out_local, _ = mlp.routed_expert_up_proj(routed_norm_local)
                     _, ffn_in_full = _join_wide_read_gather(
                         pending_ffn_gather,
                         num_tokens,
