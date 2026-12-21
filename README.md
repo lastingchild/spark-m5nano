@@ -8,28 +8,29 @@ Standalone vLLM + native SM121 CUDA runtime for serving **`mistralai/NemoChonk-N
   - Built atop the verified DGX Spark GB10 base image (`spark-ernie55:8f3312602`: CUDA `13.5.37` SBSA, patched `sm_121` NCCL `2.30.7`, TileLang `0.1.15`)
   - [Chris Owen's `dgx-spark-networking` (`sparknet`) `v0.9.4`](https://github.com/christopherowen/dgx-spark-networking) (`6838c9b796f3`, RoCE ABI v10 + DirectMesh ABI v2) one-shot RoCEv2 decode collectives (`SPARKNET_MULTI_CTA=1`, `SPARKNET_ROCE_HOST_WAKE=0`) and Zero-SM DirectMesh prefill collectives over dual ConnectX-7 (`rocep1s0f0,roceP2p1s0f0`, GID 3) with `896 MiB` UMA slab (`448 MiB` AG + `448 MiB` cyclic P2P arena)
   - `mistral-common 2.0.0rc1` (Tekken v15 `262,144` vocab, Pixtral multimodal vision, `--reasoning-parser mistral`, `--tool-call-parser mistral`) with reference-safe process-cached `_build_drop_info` (`-245 ms` short-prompt TTFT)
-  - AOT-compiled SM121 native CUDA custom ops (`csrc/m5nano_sm121_ops.cu` -> `m5nano_sm121_ops.so`: **`201` kernels, `max_reg=132`, `STACK=0, LOCAL=0`**) + Mistral Large 5 vLLM Python overlay (`overlay/vllm/`, rev `8f3312602-m5nano`)
-- **Mistral 5 Nano GB10 (`SM121`) Optimizations (Waves 1--5C)**:
+  - AOT-compiled SM121 native CUDA custom ops (`csrc/m5nano_sm121_ops.cu` -> `m5nano_sm121_ops.so`: **`227` kernels, `max_reg=132`, `STACK=0, LOCAL=0`**) + Mistral Large 5 vLLM Python overlay (`overlay/vllm/`, rev `8f3312602-m5nano`)
+- **Mistral 5 Nano GB10 (`SM121`) Optimizations (Waves 1--5D + GLP Co-Serving)**:
   - **Native `1M` (`1,048,576`) Context + Coexistence-Safe `24 GiB` KV Pool Cap (`TP=2` & `TP=1`)**: `BLOCK_SIZE=256` (`pages_per_block=4`), `16,896`-token single-pass TP2 prefill chunking (`11 * 1536`, `PREFIX_CACHE_RETENTION_INTERVAL=16896` @ TP2 / `8448` @ TP1), and pre-launch `MemAvailable` probing (`min(24 GiB, 0.89 limit)`) leaving **`~48-54 GiB`/node** free at TP2 and **`~22-27 GiB`** free at TP1
-  - **SM121 2D Hardware TMA `128x256` MoE + L2-Resident Ticket Combine + 3-Band Zero-Copy DirectMesh RS**: `SWIZZLE_64B` zero-repack 2D TMA `W1`/`W2` (`27.05 -> 22.39 ms/layer`, `47.5 TFLOP/s`, `1.21x`), `[M_slice, 256]` FP32 L2-resident ordered-ticket deterministic combine (`discard.global.L2`), 3-band zero-copy `W2` RDMA overlap + 1-launch `sm121_tp2_3band_sum_rmsnorm_bf16` behind `post_own0_fn`, unified `M <= 128` tiled decode MoE, and opt-in Track B MXFP8 trunk (`SPARK_M5_QUANTIZE_TRUNK_MXFP8=1`)
-  - **Zero-SMEM Fused Prefill Epilogues & All-40-Block Zero-Copy Peer-First P2P**: 0-user-SMEM strided GDP `o_norm + F8_128x4 MXFP8` (`10.4x` Track A / `12.9x` Track B across 32L), 0-user-SMEM `clamped_relu2 + F8_128x4 MXFP8` across all 32 FFN layers on both Track A & B (`2.41x`, `-6.09 GB` DRAM/pass), `try_apply_row_parallel_into` in-place `DirectMesh` TX writes across all 40 blocks (`6/7` zero-copy P2P ops/MoE block), and native 4-warp/token `write_fp8_kv_rows` (`0-byte-diff`)
+  - **Wave 5D Clean-Room 0-ULP ReLU^2-Sparse MoE `w2_col` + SM121 2D Hardware TMA `128x256` MoE + 3-Band DirectMesh RS**: load-time chunked in-place `moe_pack_w2_col` repack (`0 B` steady-state extra VRAM, `SPARK_M5_MOE_RELU2_SPARSE_W2=1`), warp `__ballot_sync` zero-neuron skip for decode/verify (`M=1..128`) and CSR short prefill (`M=129..511`), unified 2D-TMA `SWIZZLE_64B` + hybrid sparse tail (`rows <= 8`) + `e8m0 == 0` sub-tile skip on `w2_col`, `[M_slice, 256]` FP32 L2-resident ordered-ticket combine, 3-band zero-copy `W2` RDMA overlap + 1-launch `sm121_tp2_3band_sum_rmsnorm_bf16`, and opt-in Track B MXFP8 trunk (`SPARK_M5_QUANTIZE_TRUNK_MXFP8=1`)
+  - **GLP Weightless Co-Serving (`spark-ds41f` / `vllm.weightless` contract)**: serve stock `mistralai/NemoChonk-Nano-95B-A7B-Preview` (0-ULP identical to steering off) and a GLP-steered alias (e.g. `msuiche/NemoChonk-Nano-95B-A7B-Preview-msuiche-steered-GLP`, `nemochonk-read-rank3-v3.gguf`, `rank=3`, `layers=10..36`) simultaneously from a single engine with `0 B` extra weight memory, per-request row-mask steering fused into `sm121_wide_write_read_rmsnorm_mxfp8_kernel<..., kGlp>`, and isolated KV prefix-cache block hashes (`vllm.weightless.BLOCK_HASH_KEY`)
+  - **Zero-SMEM Fused Prefill Epilogues & All-40-Block Zero-Copy Peer-First P2P**: 0-user-SMEM strided GDP `o_norm + F8_128x4 MXFP8` (`10.4x` Track A / `12.9x` Track B across 32L), 0-user-SMEM `clamped_relu2 + F8_128x4 MXFP8` across all 32 FFN layers on both Track A & B (`2.41x`, `-6.09 GB` DRAM/pass), `try_apply_row_parallel_into` in-place `DirectMesh` TX writes across all 40 blocks (`6/7` zero-copy P2P ops/MoE block), fused MTP dual-RMSNorm + cat + MXFP8 (`14.04x`), and native 4-warp/token `write_fp8_kv_rows` (`0-byte-diff`)
   - **Register-Resident Gated DeltaProduct, Direct-FP8 Sparse-MQA & `BM=64` Sharded DSA Indexer**: zero-copy 4D strided `beta_updates`, fused Conv1d+WY prefill (`gdp_wy_prep_conv` / `gdp_wy_scan_v16`), direct-FP8 `fp8_ds_mla` Sparse-MQA (`cp.async.ca` L1/L2-LRU + 3-inst `e4m3x2->bf16` V widening + opt-in `m16n8k32` FP8-QK), and 64-row block-interleaved `M/2` sharded 4-head FP8 TC indexer (`topk=2048`)
   - **100% Lossless Vocab-Shard Block Verification (`KL p50 = 0.00000`) + `MAX_CUDAGRAPH_CAPTURE_SIZE=128` + `T>0` Top-32 Stochastic MTP & C2C-Elided `SafePrefixTopP`**: untouched BF16 target `lm_head` with Sun et al. block verification, stream-quantized SM121 MXFP4 MTP draft `lm_head` with zero-memory exact BF16 rescoring, eager step-0 last-token prefill compaction (`20.4x`), rank-identical dynamic neural depth (`2,3,4`), `M<=128` CUDA graph capture, `T>0` Top-32 stochastic MTP drafting, C2C zero-copy Tier-2 elision in `SafePrefixTopP`, `99 KiB` dynamic SMEM 1-pass BF16 GEMV (`M<=8`), and `CopyDrafter` (`max_drafts=31`)
 
-## Verified Release Benchmarks (`8f3312602-m5nano`, Wave 5C, `2026-12-21`)
+## Verified Release Benchmarks (`8f3312602-m5nano`, Wave 5D + GLP, `2026-12-21`)
 
-Standard benchmark protocol and criteria follow [`spark-ernie55`](https://github.com/lastingchild/spark-ernie55) (`tools/bench_sparkdash_protocol.py`, `tools/bench_m5nano.py`, and `tools/quality_gate.py`: clocks unlocked, automatic thermal gating `GPU <= 60C, CPU <= 70C` via `.env.local`, `DEV_TREE=0 DEV_UNFREEZE=0`, default **`1M` (`1,048,576`) context** with `24 GiB` KV pool cap).
+Standard benchmark protocol and criteria follow [`spark-ernie55`](https://github.com/lastingchild/spark-ernie55) (`tools/bench_sparkdash_protocol.py`, `tools/bench_m5nano.py`, and `tools/quality_gate.py`: clocks unlocked, automatic thermal gating `GPU <= 60C, CPU <= 70C` via `.env.local`, `DEV_TREE=0 DEV_UNFREEZE=0`, default **`1M` (`1,048,576`) context** with `24 GiB` KV pool cap, measured with GLP co-serving enabled on the stock alias).
 
 ### TP=2 Prefill Throughput (2x DGX Spark GB10, `sparkDash PrefillBench`, `1M` context)
 
 | Context | Prompt Tokens | Track A Lossless Default (Raw / Calibrated med) | Track B Opt-In MXFP8 Trunk (Raw / Calibrated med) | Track A / Track B Median TTFT | Repeats |
 | --- | ---: | ---: | ---: | ---: | :---: |
-| **4K** | `4,061` | `6,155.9` / `7,280.3 tok/s` (`6,428.3` warm) | **`6,656.2`** / `8,053.4 tok/s` | `0.660 s` / **`0.610 s`** | 3 |
-| **8K** | `8,161` | **`7,117.8`** / `7,811.9 tok/s` | **`7,730.8`** / `8,592.3 tok/s` | `1.147 s` / **`1.056 s`** | 3 |
-| **16K** | `16,361` | **`7,233.2`** / `7,574.4 tok/s` | **`7,931.8`** / `8,360.8 tok/s` | `2.262 s` / **`2.063 s`** | 3 |
-| **32K** | `32,736` | **`7,302.7`** / `7,472.5 tok/s` | `6,991.5` / `7,153.2 tok/s` | **`4.483 s`** / `4.682 s` | 3 |
-| **64K** | `65,511` | **`7,046.9`** / `7,125.0 tok/s` | `6,446.8` / `6,514.6 tok/s` | **`9.297 s`** / `10.162 s` | 2 |
-| **128K** | `131,036` | **`6,511.4`** / `6,544.5 tok/s` | `5,841.8` / `5,869.5 tok/s` | **`20.124 s`** / `22.431 s` | 2 |
+| **4K** | `4,061` | **`6,594.8`** / `7,824.9 tok/s` | **`6,694.1`** / `8,108.3 tok/s` | `0.616 s` / **`0.607 s`** | 3 |
+| **8K** | `8,161` | **`7,142.3`** / `7,803.4 tok/s` | **`7,628.2`** / `8,465.4 tok/s` | `1.143 s` / **`1.070 s`** | 3 |
+| **16K** | `16,361` | **`7,364.9`** / `7,700.4 tok/s` | **`7,967.1`** / `8,399.9 tok/s` | `2.221 s` / **`2.054 s`** | 3 |
+| **32K** | `32,736` | **`7,320.4`** / `7,482.4 tok/s` | `7,021.4` / `7,184.4 tok/s` | **`4.472 s`** / `4.662 s` | 3 |
+| **64K** | `65,511` | **`7,051.9`** / `7,126.2 tok/s` | `6,428.6` / `6,496.0 tok/s` | **`9.290 s`** / `10.191 s` | 2 |
+| **128K** | `131,036` | **`6,522.5`** / `6,554.1 tok/s` | `5,814.5` / `5,841.9 tok/s` | **`20.090 s`** / `22.536 s` | 2 |
 
 > *Warm prefix-cache replay (`bench_m5nano.py`, `BLOCK_SIZE=256`, `retention=16896`): Track A `8K` **`18,105.2 tok/s`** (`0.464 s`, `hit=6,144`), `16K` **`26,625.2 tok/s`** (`0.608 s`, `hit=13,824`).*
 
@@ -39,17 +40,17 @@ Standard benchmark protocol and criteria follow [`spark-ernie55`](https://github
 
 | Prompt Type | `C=1` (avg / med) | `C=4` (per-stream / agg) | `C=8` (per-stream / agg) | `C=1` TTFT (`p50`/`p95`) / ITL (`p50`/`p95`) |
 | --- | ---: | ---: | ---: | ---: |
-| **`structured`** (`count 1->200`) | **`120.2`** / `120.2 tok/s` | `98.0` / **`394.1 tok/s`** (`med 393.0`) | `82.5` / **`650.5 tok/s`** (`med 653.9`) | `111.2 / 686.5 ms` ; `31.9 / 38.2 ms` |
-| **`code`** | `92.7` / `93.6 tok/s` | `66.3 (med)` / `218.7 tok/s` (`med 226.4`) | `49.8 (med)` / **`367.0 tok/s`** (`med 365.2`) | `95.9 / 116.3 ms` ; `32.7 / 45.9 ms` |
-| **`prose`** | **`54.9`** / `54.7 tok/s` | `39.4` / `114.4 tok/s` (`med 101.8`) | `31.9` / **`185.3 tok/s`** (`med 184.6`) | `96.8 / 117.9 ms` ; `31.8 / 38.1 ms` |
+| **`structured`** (`count 1->200`) | **`120.1`** / `120.0 tok/s` | `96.7` / **`387.2 tok/s`** (`avg 386.6`) | `84.5` / **`657.5 tok/s`** (`avg 654.8`) | `100.9 / 108.6 ms` ; `32.0 / 37.0 ms` |
+| **`code`** | **`92.6`** / `92.6 tok/s` | `66.3` / **`249.2 tok/s`** (`avg 237.0`) | `51.1` / **`374.8 tok/s`** (`avg 377.9`) | `91.0 / 149.4 ms` ; `32.8 / 44.3 ms` |
+| **`prose`** | **`54.3`** / `53.7 tok/s` | `41.1` / **`141.6 tok/s`** (`avg 137.3`) | `34.1` / **`221.3 tok/s`** (`avg 215.9`) | `89.1 / 107.8 ms` ; `31.6 / 37.0 ms` |
 
 **Track B Opt-In MXFP8 Trunk (`SPARK_M5_QUANTIZE_TRUNK_MXFP8=1`):**
 
 | Prompt Type | `C=1` (avg / med) | `C=4` (per-stream / agg) | `C=8` (per-stream / agg) | `C=1` TTFT (`p50`/`p95`) / ITL (`p50`/`p95`) |
 | --- | ---: | ---: | ---: | ---: |
-| **`structured`** (`count 1->200`) | **`138.8`** / `139.3 tok/s` | `107.4` / **`428.4 tok/s`** (`med 428.1`) | `92.6` / **`732.3 tok/s`** (`med 727.5`) | `99.3 / 111.5 ms` ; `27.8 / 31.7 ms` |
-| **`code`** | **`103.6`** / `105.5 tok/s` | `68.1` / **`256.9 tok/s`** (`med 256.6`) | `53.3 (med)` / **`371.6 tok/s`** (`med 370.1`) | `94.9 / 113.3 ms` ; `28.4 / 42.3 ms` |
-| **`prose`** | **`63.9`** / `63.6 tok/s` | `45.1` / **`137.7 tok/s`** (`med 138.3`) | `34.7` / **`204.8 tok/s`** (`med 205.9`) | `92.8 / 154.9 ms` ; `27.5 / 33.3 ms` |
+| **`structured`** (`count 1->200`) | **`139.1`** / `138.8 tok/s` | `110.0` / **`440.7 tok/s`** (`avg 438.4`) | `93.1` / **`730.2 tok/s`** (`avg 734.2`) | `101.2 / 210.0 ms` ; `27.9 / 32.0 ms` |
+| **`code`** | **`105.5`** / `105.3 tok/s` | `72.9` / **`278.2 tok/s`** (`avg 278.5`) | `56.9` / **`397.8 tok/s`** (`avg 396.4`) | `89.5 / 230.8 ms` ; `28.4 / 39.6 ms` |
+| **`prose`** | **`63.6`** / `63.2 tok/s` | `47.8` / **`143.8 tok/s`** (`avg 143.8`) | `37.5` / **`227.9 tok/s`** (`avg 233.3`) | `89.0 / 162.0 ms` ; `27.2 / 32.7 ms` |
 
 ### Single-Node TP=1 Benchmarks (1x DGX Spark GB10, `scripts/tp1.sh`, `1M` context, `T=1.0`, `top_p=0.95`)
 
@@ -57,22 +58,22 @@ Standard benchmark protocol and criteria follow [`spark-ernie55`](https://github
 
 | Context | Prompt Tokens | TP=1 Track A Lossless (Raw / Cal med) | TP=1 Track B MXFP8 (Raw / Cal med) | Track A / Track B Median TTFT |
 | --- | ---: | ---: | ---: | ---: |
-| **4K** | `4,061` | `4,017.7` / `4,893.2 tok/s` | **`4,271.0`** / `5,203.3 tok/s` | `1.011 s` / `0.951 s` |
-| **8K** | `8,161` | `4,262.2` / `4,706.8 tok/s` | **`4,484.6`** / `4,947.9 tok/s` | `1.915 s` / `1.820 s` |
-| **16K** | `16,361` | **`4,299.1`** / `4,513.6 tok/s` | **`4,568.2`** / `4,796.4 tok/s` | `3.806 s` / `3.581 s` |
-| **32K** | `32,736` | `4,250.2` / `4,352.4 tok/s` | **`4,452.5`** / `4,558.1 tok/s` | `7.702 s` / `7.352 s` |
-| **64K** | `65,511` | `4,084.1` / `4,130.6 tok/s` | **`4,266.5`** / `4,314.4 tok/s` | `16.041 s` / `15.355 s` |
-| **128K** | `131,036` | `3,723.8` / `3,743.1 tok/s` | **`3,873.6`** / `3,893.2 tok/s` | `35.189 s` / `33.828 s` |
+| **4K** | `4,061` | `4,124.3` / `4,959.8 tok/s` | **`4,463.2`** / `5,321.4 tok/s` | `0.985 s` / `0.910 s` |
+| **8K** | `8,161` | **`4,519.6`** / `4,976.8 tok/s` | **`4,965.3`** / `5,452.1 tok/s` | `1.806 s` / `1.644 s` |
+| **16K** | `16,361` | `4,401.4` / `4,607.0 tok/s` | **`4,709.2`** / `4,916.9 tok/s` | `3.717 s` / `3.474 s` |
+| **32K** | `32,736` | `4,294.0` / `4,389.5 tok/s` | **`4,548.0`** / `4,642.7 tok/s` | `7.624 s` / `7.198 s` |
+| **64K** | `65,511` | `4,104.7` / `4,147.8 tok/s` | **`4,308.4`** / `4,350.4 tok/s` | `15.960 s` / `15.206 s` |
+| **128K** | `131,036` | `3,731.6` / `3,749.3 tok/s` | **`3,892.3`** / `3,909.4 tok/s` | `35.116 s` / `33.665 s` |
 
-**TP=1 Decode Throughput (`sparkDash DecodeBench`, aggregate avg / med):**
+**TP=1 Decode Throughput (`sparkDash DecodeBench`, aggregate med):**
 
 | Prompt Type | TP=1 Track A `C=1` / `C=4` / `C=8` | TP=1 Track B `C=1` / `C=4` / `C=8` | TP=1 Track A / B `C=1` ITL (`p50`) |
 | --- | ---: | ---: | ---: |
-| **`structured`** | `64.6` / `197.7` / **`343.7 tok/s`** | `74.6` / `225.4` / **`377.9 tok/s`** | `57.9 ms` / `49.1 ms` |
-| **`code`** | `50.0` / `124.8` / **`188.4 tok/s`** | `57.0` / `142.2` / **`202.6 tok/s`** | `58.9 ms` / `50.1 ms` |
-| **`prose`** | `30.3` / `68.3` / **`102.1 tok/s`** | `35.2` / `76.0` / **`110.1 tok/s`** | `57.0 ms` / `48.3 ms` |
+| **`structured`** | `64.7` / `199.7` / **`358.4 tok/s`** | `76.0` / `236.2` / **`399.5 tok/s`** | `57.0 ms` / `49.0 ms` |
+| **`code`** | `50.9` / `134.7` / **`219.3 tok/s`** | `58.3` / `152.4` / **`230.2 tok/s`** | `57.9 ms` / `49.9 ms` |
+| **`prose`** | `30.6` / `72.5` / **`104.2 tok/s`** | `36.0` / `83.9` / **`131.1 tok/s`** | `56.0 ms` / `47.9 ms` |
 
-> *ITL = inter-chunk SSE verify-step latency under MTP speculative decoding (`SPEC_K=15`, dynamic `NEURAL_K in {2,3,4}`, `SPARK_M5_MTP_NORM_MODE=1`, `SPARK_M5_VP_BF16_RESCORE=1`, `CopyDrafter max_drafts=31`). Full Wave 5A, 5B & 5C logs are recorded in [docs/sessions/2026-12-21-wave5a-directmesh-16k-embed-rs-lpt-csr.md](docs/sessions/2026-12-21-wave5a-directmesh-16k-embed-rs-lpt-csr.md), [docs/sessions/2026-12-21-wave5b-tma-moe-128x256-3band-rs-smqa.md](docs/sessions/2026-12-21-wave5b-tma-moe-128x256-3band-rs-smqa.md), and [docs/sessions/2026-12-21-wave5c-gdp-onorm-mxfp8-zerocopy-p2p-smqa.md](docs/sessions/2026-12-21-wave5c-gdp-onorm-mxfp8-zerocopy-p2p-smqa.md).*
+> *ITL = inter-chunk SSE verify-step latency under MTP speculative decoding (`SPEC_K=15`, dynamic `NEURAL_K in {2,3,4}`, `SPARK_M5_MTP_NORM_MODE=1`, `SPARK_M5_VP_BF16_RESCORE=1`, `CopyDrafter max_drafts=31`). Full Wave 5A--5D & GLP logs are recorded in [docs/sessions/2026-12-21-wave5a-directmesh-16k-embed-rs-lpt-csr.md](docs/sessions/2026-12-21-wave5a-directmesh-16k-embed-rs-lpt-csr.md), [docs/sessions/2026-12-21-wave5b-tma-moe-128x256-3band-rs-smqa.md](docs/sessions/2026-12-21-wave5b-tma-moe-128x256-3band-rs-smqa.md), [docs/sessions/2026-12-21-wave5c-gdp-onorm-mxfp8-zerocopy-p2p-smqa.md](docs/sessions/2026-12-21-wave5c-gdp-onorm-mxfp8-zerocopy-p2p-smqa.md), and [docs/sessions/2026-12-21-wave5d-relu2-sparse-w2-col-and-glp-coserving.md](docs/sessions/2026-12-21-wave5d-relu2-sparse-w2-col-and-glp-coserving.md).*
 
 ### Memory Footprint (`TP=1` vs `TP=2`, `123.18 GiB` UMA / Node, `1M` Context, `24 GiB` KV Cap)
 
@@ -89,12 +90,12 @@ Standard benchmark protocol and criteria follow [`spark-ernie55`](https://github
 
 | Metric | Result |
 | --- | --- |
-| TP=2 Track A `quality_gate` (`top_logprobs=20`, vs Wave 5B Track A) | `mean_ppl=1.1609` (`dPPL=-1.28%`), **`KL(mean/p50/p95)=0.00083/0.00000/0.00475`**, `loops=0/10` |
-| TP=2 Track B `quality_gate` (`top_logprobs=20`, vs TP=2 Track A) | `mean_ppl=1.1648` (`dPPL=+0.34%`), **`KL(mean/p50/p95)=0.00507/0.00002/0.03324`**, `loops=0/10` |
-| TP=1 Track A `quality_gate` (`top_logprobs=20`, vs TP=2 Track A) | `mean_ppl=1.1511` (`dPPL=-0.84%`), **`KL(mean/p50/p95)=0.00204/0.00000/0.01236`**, `loops=0/10` |
-| TP=1 Track B `quality_gate` (`top_logprobs=20`, vs TP=1 Track A) | `mean_ppl=1.1678` (`dPPL=+1.45%`), **`KL(mean/p50/p95)=0.00569/0.00002/0.03253`**, `loops=0/10` |
-| Single-Stream `bench_m5nano.py` (Wave 5C Track A TP2, `T=0`) | `decode-code`: **`94.3 tok/s`**, `decode-code-edit`: **`498.6 tok/s`**, `decode-ko`: **`61.9 tok/s`**, `decode-en`: **`55.5 tok/s`**, `reasoning-low`: **`102.5 tok/s`**, `pixtral-vision` / `tool-calling`: **`PASS / PASS`** |
-| SM121 Kernel & GPU Parity Gates (`verify_wave5c/5b/5a_gpu_parity.py`) | **`201` SM121 kernels `STACK=0, LOCAL=0` (`max_reg=132`)**; `5/5` Wave 5C + `5/5` Wave 5B + `5/5` Wave 5A GPU parity gates **PASSED** |
+| TP=2 Track A `quality_gate` (`top_logprobs=20`, Wave 5D + GLP) | `mean_ppl=1.1681`, `loops=0/10` |
+| TP=2 Track B `quality_gate` (`top_logprobs=20`, vs TP=2 Track A) | `mean_ppl=1.1636` (`dPPL=-0.39%`), **`KL(mean/p50/p95)=0.00506/0.00003/0.02731`**, `loops=0/10` |
+| TP=1 Track A `quality_gate` (`top_logprobs=20`, Wave 5D + GLP) | `mean_ppl=1.1653`, `loops=0/10` |
+| TP=1 Track B `quality_gate` (`top_logprobs=20`, vs TP=1 Track A) | `mean_ppl=1.1686` (`dPPL=+0.28%`), **`KL(mean/p50/p95)=0.00605/0.00001/0.03119`**, `loops=0/10` |
+| GLP Weightless Co-Serving (`C=8` mixed stock + steered, TP=2 & TP=1) | `24/24` kernel parity PASS; `C=8` mixed wave (`short + 2.4K SP-prefill + T=0/1.0`) 8/8 OK; stock 0-ULP pre/post match & KV prefix-cache isolation PASS |
+| SM121 Kernel & GPU Parity Gates (`verify_wave5d/5c/5b/5a_gpu_parity.py`) | **`227` SM121 kernels `STACK=0, LOCAL=0` (`max_reg=132`)**; `5/5` Wave 5D + `6/6` Wave 5C/TP1 + `5/5` Wave 5B + `5/5` Wave 5A GPU parity gates **PASSED** |
 
 ## Quickstart
 
@@ -152,6 +153,17 @@ EXTRA_ENV="SPARK_M5_QUANTIZE_TRUNK_MXFP8=1" ./scripts/tp2.sh up
 ./scripts/tp1.sh down
 ```
 
+**Optional: GLP Weightless Co-Serving (Stock + Steered Alias on One Engine, `0 B` Extra Weights):**
+
+Accept the gated repository terms on Hugging Face (`msuiche/NemoChonk-Nano-95B-A7B-Preview-msuiche-steered-GLP`) and download `nemochonk-read-rank3-v3.gguf` locally using [`scripts/download_glp.sh`](scripts/download_glp.sh) (GLP `.gguf` binaries are not bundled in this repository):
+```bash
+HF_TOKEN=hf_... ./scripts/download_glp.sh --sync   # downloads & syncs to WORKER for TP2
+WEIGHTLESS_STEER_PATH="$HOME/models/NemoChonk-Nano-95B-A7B-Preview-msuiche-steered-GLP/nemochonk-read-rank3-v3.gguf" \
+WEIGHTLESS_STEER_MODEL="mistralai/NemoChonk-Nano-95B-A7B-Preview-weightless" \
+./scripts/tp2.sh up
+```
+Both `mistralai/NemoChonk-Nano-95B-A7B-Preview` (0-ULP lossless stock) and `mistralai/NemoChonk-Nano-95B-A7B-Preview-weightless` (GLP rank-3 steered) are served side-by-side in `/v1/models` with isolated KV prefix-cache block hashes. Works identically with `scripts/tp1.sh up`.
+
 To disable speculative decoding (`M=1` target-only verification mode), run `NO_SPEC=1 ./scripts/tp2.sh up`. Stop the cluster and disarm `memguard` via `./scripts/tp2.sh down`.
 
 ### 5. Verify & Benchmark (`spark-ernie55` protocol)
@@ -173,6 +185,10 @@ python3 tools/quality_gate.py collect --url http://<api-host>:8000 --max-tokens 
 | `KV_CACHE_MAX_BYTES` | `25769803776` | `24 GiB` coexistence-safe KV pool cap (`3.46M` tok @ TP2, `3.15M` tok @ TP1); auto-falls back to `GPU_MEM_UTIL_LIMIT=0.89` when coexisting |
 | `PREFIX_CACHE_RETENTION_INTERVAL` | `16896` (TP2) / `8448` (TP1) | Hybrid GDP prefix-cache retention interval aligned to single-pass 16K/8K chunking |
 | `SPARK_M5_QUANTIZE_TRUNK_MXFP8` | `0` | Default `0` (lossless BF16 trunk Track A); set `1` for opt-in Track B MXFP8 trunk |
+| `SPARK_M5_MOE_RELU2_SPARSE_W2` | `1` | Wave 5D load-time in-place `w2_col` repack (`0 B` extra VRAM) + 0-ULP ReLU^2-sparse MoE W2 |
+| `SPARK_M5_MOE_SPARSE_PREFILL_MAX_ROWS` | `8` | Hybrid sparse tail threshold inside 2D-TMA `w2_col` prefill (`1..8` rows bypass dense TMA) |
+| `WEIGHTLESS_STEER_PATH` / `WEIGHTLESS_STEER_MODEL` | unset | Opt-in GLP `.gguf` path and second served model name for stock + steered co-serving |
+| `WEIGHTLESS_STEER_ALPHA` | file default (`1.0`) | Optional positive finite alpha override for GLP projection strength |
 | `SPARK_M5_MOE_TMA_PREFILL` | `1` | Native SM121 2D hardware TMA `128x256` MoE + L2-resident ordered-ticket W2 combine |
 | `SPARK_M5_PREFILL_BANDED_MOE_RS` | `1` | 3-band zero-copy `DirectMesh` split-scatter MoE W2 + 1-launch `tp2_3band_sum_rmsnorm_bf16` |
 | `SPARK_M5_FUSE_GDP_ONORM_PREFILL` | `1` | 0-user-SMEM strided GDP `o_norm` (+ fused `F8_128x4` MXFP8 on Track B) |
@@ -192,11 +208,11 @@ spark-m5nano/
 |-- LICENSE                 # Apache-2.0 (upstream / third-party code)
 |-- LICENSE-MITNC-1.0       # MIT + NO CLAUDE License (first-party code, kernels, scripts, tools, docs)
 |-- NOTICE                  # Upstream attributions & licensing scope
-|-- csrc/                   # Native SM121 (sm_121a) C++/CUDA custom ops (m5nano_sm121_ops.cu, 201 kernels, 0 spills)
-|-- overlay/                # vLLM Python overlay (Mistral Large 5 model, B12x MXFP8, DirectMesh SP overlap, MTPSpeculator)
+|-- csrc/                   # Native SM121 (sm_121a) C++/CUDA custom ops (m5nano_sm121_ops.cu, 227 kernels, 0 spills)
+|-- overlay/                # vLLM Python overlay (Mistral Large 5 model, GLP steering, DirectMesh SP overlap, MTPSpeculator)
 |-- patches/                # sparknet-v0.9.4-multicta.patch (split-phase multi-CTA RoCE + Zero-SM DirectMesh P2P)
-|-- scripts/                # build.sh, tp2.sh, tp1.sh, dev-sync.sh, host-prep.sh, memguard.sh, memguard-start.sh
-|-- tools/                  # bench_sparkdash_protocol.py, bench_m5nano.py, quality_gate.py, verify_wave*_gpu_parity.py
+|-- scripts/                # build.sh, tp2.sh, tp1.sh, download_glp.sh, dev-sync.sh, host-prep.sh, memguard*.sh
+|-- tools/                  # bench_sparkdash_protocol.py, bench_m5nano.py, quality_gate.py, verify_wave*_gpu_parity.py, verify_glp_steering.py
 `-- docs/                   # Engine development log (README.md, model.md, kernel-map.md, overlay.md, rejected.md, sessions/)
 ```
 
