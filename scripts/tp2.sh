@@ -157,8 +157,12 @@ node_run_args() {
   fi
 }
 
-GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.80}"
-MAX_MODEL_LEN="${MAX_MODEL_LEN:-131072}"
+GPU_MEM_UTIL_LIMIT="${GPU_MEM_UTIL_LIMIT:-${GPU_MEM_UTIL:-0.89}}"
+KV_CACHE_MAX_BYTES="${KV_CACHE_MAX_BYTES:-25769803776}"
+M5NANO_NON_KV_EST_GIB="${M5NANO_NON_KV_EST_GIB:-37}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-1048576}"
+BLOCK_SIZE="${BLOCK_SIZE:-256}"
+PREFIX_CACHE_RETENTION_INTERVAL="${PREFIX_CACHE_RETENTION_INTERVAL:-7680}"
 MAX_CONCURRENT="${MAX_CONCURRENT:-8}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8192}"
 MAX_NUM_SCHEDULED_TOKENS="${MAX_NUM_SCHEDULED_TOKENS:-8192}"
@@ -168,9 +172,11 @@ serve=(
   /models/m5nano --served-model-name "$SERVED_MODEL_NAME" --host "$API_HOST" --port "$API_PORT"
   --tokenizer-mode mistral --config-format mistral --load-format mistral
   --tensor-parallel-size 2 --nnodes 2 --master-addr "$MASTER" --master-port 29501
-  --kv-cache-dtype fp8_ds_mla --max-model-len "$MAX_MODEL_LEN" --max-num-seqs "$MAX_CONCURRENT"
+  --kv-cache-dtype fp8_ds_mla --max-model-len "$MAX_MODEL_LEN" --block-size "$BLOCK_SIZE"
+  --prefix-cache-retention-interval "$PREFIX_CACHE_RETENTION_INTERVAL"
+  --gpu-memory-utilization "$GPU_MEM_UTIL_LIMIT"
+  --max-num-seqs "$MAX_CONCURRENT"
   --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS" --max-num-scheduled-tokens "$MAX_NUM_SCHEDULED_TOKENS"
-  --gpu-memory-utilization "$GPU_MEM_UTIL"
   --prefill-yield short --prefill-yield-limit-s 10 --async-scheduling --mm-processor-cache-gb 0
   --compilation-config "{\"max_cudagraph_capture_size\": ${MAX_CUDAGRAPH_CAPTURE_SIZE}}"
   --reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice
@@ -276,7 +282,7 @@ case "${1:-}" in
       mem_total_kb="$(ssh "$node" "awk '/^MemTotal:/ {print \$2}' /proc/meminfo")"
       if [ -n "$mem_total_kb" ] && [ "$mem_total_kb" -lt 128000000 ]; then
         mem_gib="$(awk -v kb="$mem_total_kb" 'BEGIN {printf "%.1f", kb / 1048576}')"
-        echo "INFO: $node MemTotal is ${mem_gib} GiB; GPU_MEM_UTIL=${GPU_MEM_UTIL}." >&2
+        echo "INFO: $node MemTotal is ${mem_gib} GiB; GPU_MEM_UTIL_LIMIT=${GPU_MEM_UTIL_LIMIT}, KV_CACHE_MAX_BYTES=${KV_CACHE_MAX_BYTES}." >&2
       fi
     done
     for node in "$WORKER" "$HEAD"; do
@@ -287,6 +293,37 @@ case "${1:-}" in
         ssh "$node" "sudo -n sync && echo 3 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null && echo 1 | sudo -n tee /proc/sys/vm/compact_memory >/dev/null"
       fi
     done
+    # Coexistence-safe KV pool sizing: min(KV_CACHE_MAX_BYTES, GPU_MEM_UTIL_LIMIT).
+    # vLLM ignores --gpu-memory-utilization when --kv-cache-memory-bytes is set,
+    # so probe post-defrag MemAvailable on both nodes to select the safer mode.
+    head_mem_line="$(ssh "$HEAD" "awk '/^MemTotal:/ {t=\$2} /^MemAvailable:/ {a=\$2} END {print t, a}' /proc/meminfo")"
+    worker_mem_line="$(ssh "$WORKER" "awk '/^MemTotal:/ {t=\$2} /^MemAvailable:/ {a=\$2} END {print t, a}' /proc/meminfo")"
+    read -r head_total_kb head_avail_kb <<<"$head_mem_line"
+    read -r worker_total_kb worker_avail_kb <<<"$worker_mem_line"
+    min_total_kb=$(( head_total_kb < worker_total_kb ? head_total_kb : worker_total_kb ))
+    min_avail_kb=$(( head_avail_kb < worker_avail_kb ? head_avail_kb : worker_avail_kb ))
+    kv_decision="$(awk \
+      -v total_kb="$min_total_kb" \
+      -v avail_kb="$min_avail_kb" \
+      -v util="$GPU_MEM_UTIL_LIMIT" \
+      -v non_kv_gib="$M5NANO_NON_KV_EST_GIB" \
+      -v cap_bytes="$KV_CACHE_MAX_BYTES" \
+      'BEGIN {
+        total_b = total_kb * 1024.0;
+        avail_b = avail_kb * 1024.0;
+        reserve_b = (1.0 - util) * total_b;
+        non_kv_b = non_kv_gib * 1073741824.0;
+        allow_b = avail_b - reserve_b - non_kv_b;
+        mode = (cap_bytes > 0 && allow_b >= cap_bytes) ? "cap" : "util";
+        printf "%s %.2f %.2f %.2f", mode, avail_b/1073741824.0, allow_b/1073741824.0, cap_bytes/1073741824.0;
+      }')"
+    read -r kv_mode min_avail_gib allow_kv_gib cap_kv_gib <<<"$kv_decision"
+    if [ "$kv_mode" = "cap" ]; then
+      serve+=(--kv-cache-memory-bytes "$KV_CACHE_MAX_BYTES")
+      echo "INFO: KV pool cap active: --kv-cache-memory-bytes ${KV_CACHE_MAX_BYTES} (${cap_kv_gib} GiB; min_avail=${min_avail_gib} GiB, allowable_kv=${allow_kv_gib} GiB >= ${cap_kv_gib} GiB)" >&2
+    else
+      echo "INFO: KV pool coexistence fallback: --gpu-memory-utilization ${GPU_MEM_UTIL_LIMIT} (min_avail=${min_avail_gib} GiB, allowable_kv=${allow_kv_gib} GiB < cap ${cap_kv_gib} GiB)" >&2
+    fi
     if [ "$MEMGUARD_ENABLE" = "1" ]; then
       sync_memguard
       arm_memguard "$WORKER" startup prelaunch

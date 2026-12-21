@@ -452,7 +452,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.ml5_tree_compactor = None
         self._ml5_ytree_verdict = None
         self._sampler_out_dtype = torch.int32
-        self._sampler_out_2d = False
+        self._sampler_out_2d = True
         self._greedy_out_dtype = torch.int32
         if self.speculator is not None and self.num_draft_steps > 0:
             from vllm.v1.worker.gpu.spec_decode.ytree import (
