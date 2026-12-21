@@ -966,6 +966,64 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         query_start_loc = metadata.non_spec_query_start_loc
         assert state_indices is not None and query_start_loc is not None
 
+        if (
+            metadata.num_prefills
+            and metadata.num_decode_tokens == 0
+            and self.prefills_in_sm121
+            and self.conv_kernel_size == 4
+            and self.head_k_dim == 128
+            and self.head_v_dim == 64
+            and self.num_householder == 3
+            and self.local_k_heads == self.local_v_heads
+            and 0 < self.local_v_heads <= 32
+            and 0 < metadata.num_prefills <= 16
+            and os.environ.get("SPARK_M5_GDP_FUSED_CONV_WY", "1") != "0"
+            and os.environ.get("SPARK_M5_GDP_WY_PREFILL", "1")
+            not in ("0", "false", "False")
+            and num_tokens
+            >= metadata.num_prefills
+            * max(16, int(os.environ.get("SPARK_M5_GDP_WY_MIN_TOKENS", "256")))
+            and hasattr(torch.ops.m5nano_sm121, "gdp_conv_wy_prefill_in_pool")
+        ):
+            prefill_indices = metadata.prefill_state_indices
+            prefill_has_state = metadata.prefill_has_initial_state
+            prefill_starts = metadata.prefill_query_start_loc
+            assert (
+                prefill_indices is not None
+                and prefill_has_state is not None
+                and prefill_starts is not None
+            )
+            has_lb = self.decay_lower_bound is not None
+            lb_val = float(self.decay_lower_bound) if has_lb else 0.0
+            ckpt = metadata.prefill_checkpoint
+            raw_qkv = (
+                mixed_qkv
+                if mixed_qkv.stride(-1) == 1
+                else mixed_qkv.contiguous()
+            )
+            torch.ops.m5nano_sm121.gdp_conv_wy_prefill_in_pool(
+                raw_qkv,
+                conv_weight,
+                conv_state,
+                decay,
+                self._beta_logits(beta),
+                self.A_log,
+                self.dt_bias,
+                ssm_state,
+                prefill_indices,
+                prefill_has_state,
+                prefill_starts.contiguous(),
+                output,
+                lb_val,
+                has_lb,
+                int(NULL_BLOCK_ID),
+                None if ckpt is None else ckpt.checkpoint_offsets,
+                None if ckpt is None else ckpt.state_indices,
+                None if ckpt is None else ckpt.checkpoint_indptr,
+                None if ckpt is None else ckpt.checkpoint_query_indices,
+            )
+            return
+
         if metadata.num_prefills:
             ckpt = metadata.prefill_checkpoint
             if ckpt is not None and metadata.prefill_query_start_loc is not None:

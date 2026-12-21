@@ -500,6 +500,11 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             and ensure_sm121_ops_loaded()
             and hasattr(torch.ops.m5nano_sm121, "sparse_mqa_fp8_decode")
         )
+        self._use_sm121_sparse_mqa_prefill = (
+            self._use_sm121_sparse_mqa
+            and os.environ.get("SPARK_M5_NATIVE_SPARSE_MQA_PREFILL", "1") != "0"
+            and hasattr(torch.ops.m5nano_sm121, "sparse_mqa_fp8_prefill")
+        )
         if self._use_sm121_sparse_mqa:
             torch.ops.m5nano_sm121.sparse_mqa_reserve_workspace(
                 64,
@@ -534,6 +539,11 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
     ) -> None:
         if self._use_sm121_sparse_mqa and 0 < q.shape[0] <= 64:
             torch.ops.m5nano_sm121.sparse_mqa_fp8_decode(
+                q, kv, indices, valid_counts, out, self.scale
+            )
+            return
+        if self._use_sm121_sparse_mqa_prefill and q.shape[0] > 64:
+            torch.ops.m5nano_sm121.sparse_mqa_fp8_prefill(
                 q, kv, indices, valid_counts, out, self.scale
             )
             return

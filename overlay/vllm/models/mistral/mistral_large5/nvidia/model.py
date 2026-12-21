@@ -397,7 +397,7 @@ class MistralLarge5DecoderLayer(nn.Module):
         self.routed_moe_overlap: RoutedMoEOverlap | None = None
         self._prefill_comm_ctx = prefill_comm_ctx
         self._prefill_comm_min_tokens = max(
-            512, int(os.environ.get("SPARK_M5_PREFILL_COMM_MIN_TOKENS", "4096"))
+            512, int(os.environ.get("SPARK_M5_PREFILL_COMM_MIN_TOKENS", "2048"))
         )
         num_streams = config.num_residual_streams
         max_forget = config.wide_residual_max_forget
@@ -1288,7 +1288,7 @@ class MistralLarge5Model(nn.Module):
         self.sp_residual = make_sp_residual(vllm_config, self)
         self._prefill_comm_ctx = prefill_comm_ctx
         self._prefill_comm_min_tokens = max(
-            512, int(os.environ.get("SPARK_M5_PREFILL_COMM_MIN_TOKENS", "4096"))
+            512, int(os.environ.get("SPARK_M5_PREFILL_COMM_MIN_TOKENS", "2048"))
         )
         self._compiled_once = False
 

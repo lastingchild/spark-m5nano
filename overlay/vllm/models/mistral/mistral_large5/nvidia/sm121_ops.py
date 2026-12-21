@@ -94,6 +94,41 @@ def ensure_sm121_ops_loaded() -> bool:
     ) -> None:
         return None
 
+    @torch.library.register_fake("m5nano_sm121::sparse_mqa_fp8_prefill")
+    def _sparse_mqa_prefill_fake(
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        indices: torch.Tensor,
+        topk_length: torch.Tensor | None,
+        out: torch.Tensor,
+        sm_scale: float,
+    ) -> None:
+        return None
+
+    @torch.library.register_fake("m5nano_sm121::gdp_conv_wy_prefill_in_pool")
+    def _gdp_conv_wy_prefill_fake(
+        raw_mixed_qkv: torch.Tensor,
+        conv_weight: torch.Tensor,
+        conv_state: torch.Tensor,
+        decay: torch.Tensor,
+        beta_logits: torch.Tensor,
+        a_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        ssm_state: torch.Tensor,
+        state_indices: torch.Tensor,
+        has_initial_state: torch.Tensor | None,
+        cu_seqlens: torch.Tensor,
+        out: torch.Tensor,
+        lower_bound: float,
+        has_lower_bound: bool,
+        null_state_idx: int,
+        checkpoint_offsets: torch.Tensor | None = None,
+        checkpoint_state_indices: torch.Tensor | None = None,
+        checkpoint_indptr: torch.Tensor | None = None,
+        checkpoint_query_indices: torch.Tensor | None = None,
+    ) -> None:
+        return None
+
     @torch.library.register_fake("m5nano_sm121::gdp_prefill_in_pool")
     def _gdp_prefill_fake(
         q: torch.Tensor,
