@@ -21,6 +21,21 @@ API_HOST="${API_HOST:-0.0.0.0}"
 API_PORT="${API_PORT:-8000}"
 MODEL="${MODEL:-/models/NemoChonk-Nano-95B-A7B-Preview}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-mistralai/NemoChonk-Nano-95B-A7B-Preview}"
+WEIGHTLESS_STEER_PATH="${WEIGHTLESS_STEER_PATH:-}"
+WEIGHTLESS_STEER_MODEL="${WEIGHTLESS_STEER_MODEL:-}"
+WEIGHTLESS_STEER_ALPHA="${WEIGHTLESS_STEER_ALPHA:-}"
+WEIGHTLESS_STEER_GENERATION_DEFAULTS="${WEIGHTLESS_STEER_GENERATION_DEFAULTS:-}"
+if [ -n "$WEIGHTLESS_STEER_MODEL" ] && [ -z "$WEIGHTLESS_STEER_PATH" ]; then
+  echo "ERROR: WEIGHTLESS_STEER_MODEL is set without WEIGHTLESS_STEER_PATH" >&2
+  exit 2
+fi
+if [ -n "$WEIGHTLESS_STEER_PATH" ] && [ -z "$WEIGHTLESS_STEER_MODEL" ]; then
+  WEIGHTLESS_STEER_MODEL="${SERVED_MODEL_NAME}-weightless"
+fi
+if [ -n "$WEIGHTLESS_STEER_PATH" ] && [ "$WEIGHTLESS_STEER_MODEL" = "$SERVED_MODEL_NAME" ]; then
+  echo "ERROR: WEIGHTLESS_STEER_MODEL must differ from SERVED_MODEL_NAME for co-serving" >&2
+  exit 2
+fi
 CACHE_DIR="${CACHE_DIR:-}"
 VLLM_DEV="${VLLM_DEV:-}"
 NAME="${CONTAINER_NAME:-m5nano-tp2}"
@@ -171,6 +186,15 @@ env_args=(
 )
 for kv in ${EXTRA_ENV:-}; do env_args+=(-e "$kv"); done
 [ "${DEV_UNFREEZE:-0}" = "1" ] && env_args+=(-e VLLM_TILELANG_DEV_UNFREEZE=1)
+if [ -n "$WEIGHTLESS_STEER_PATH" ]; then
+  _glp_base="$(basename "$WEIGHTLESS_STEER_PATH")"
+  env_args+=(
+    -e "WEIGHTLESS_STEER_PATH=/models/glp/${_glp_base}"
+    -e "WEIGHTLESS_STEER_MODEL=${WEIGHTLESS_STEER_MODEL}"
+  )
+  [ -n "$WEIGHTLESS_STEER_ALPHA" ] && env_args+=(-e "WEIGHTLESS_STEER_ALPHA=${WEIGHTLESS_STEER_ALPHA}")
+  [ -n "$WEIGHTLESS_STEER_GENERATION_DEFAULTS" ] && env_args+=(-e "WEIGHTLESS_STEER_GENERATION_DEFAULTS=${WEIGHTLESS_STEER_GENERATION_DEFAULTS}")
+fi
 
 base_run_args=(
   --network=host --ipc=host --gpus=all --device=/dev/infiniband:/dev/infiniband:rwm
@@ -189,6 +213,12 @@ node_run_args() {
   if [ "${DEV_TREE:-0}" = "1" ]; then
     resolved_run_args+=(-v "$ndev:/opt/spark-ernie55/vllm:ro")
   fi
+  if [ -n "$WEIGHTLESS_STEER_PATH" ]; then
+    local glp_resolved glp_dir
+    glp_resolved="${WEIGHTLESS_STEER_PATH/#\~/$rhome}"
+    glp_dir="$(dirname "$glp_resolved")"
+    resolved_run_args+=(-v "${glp_dir}:/models/glp:ro")
+  fi
 }
 
 GPU_MEM_UTIL_LIMIT="${GPU_MEM_UTIL_LIMIT:-${GPU_MEM_UTIL:-0.89}}"
@@ -202,8 +232,11 @@ MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-16896}"
 MAX_NUM_SCHEDULED_TOKENS="${MAX_NUM_SCHEDULED_TOKENS:-16896}"
 MAX_CUDAGRAPH_CAPTURE_SIZE="${MAX_CUDAGRAPH_CAPTURE_SIZE:-128}"
 
+_served_names=("$SERVED_MODEL_NAME")
+[ -n "$WEIGHTLESS_STEER_PATH" ] && _served_names+=("$WEIGHTLESS_STEER_MODEL")
+
 serve=(
-  /models/m5nano --served-model-name "$SERVED_MODEL_NAME" --host "$API_HOST" --port "$API_PORT"
+  /models/m5nano --served-model-name "${_served_names[@]}" --host "$API_HOST" --port "$API_PORT"
   --tokenizer-mode mistral --config-format mistral --load-format mistral
   --tensor-parallel-size 2 --nnodes 2 --master-addr "$MASTER" --master-port 29501
   --kv-cache-dtype fp8_ds_mla --max-model-len "$MAX_MODEL_LEN" --block-size "$BLOCK_SIZE"
@@ -313,6 +346,11 @@ case "${1:-}" in
       ncache="${CACHE_DIR:-${rhome}/.cache/spark-m5nano-jit}"
       ssh "$node" "mkdir -p $(printf '%q' "$ncache") && docker image inspect $(printf '%q' "$image") >/dev/null && test -f $(printf '%q' "$MODEL/params.json")" \
         || { echo "$node: missing $image or $MODEL/params.json" >&2; exit 1; }
+      if [ -n "$WEIGHTLESS_STEER_PATH" ]; then
+        glp_resolved="${WEIGHTLESS_STEER_PATH/#\~/$rhome}"
+        ssh "$node" "test -f $(printf '%q' "$glp_resolved")" \
+          || { echo "$node: missing WEIGHTLESS_STEER_PATH=$glp_resolved" >&2; exit 1; }
+      fi
       mem_total_kb="$(ssh "$node" "awk '/^MemTotal:/ {print \$2}' /proc/meminfo")"
       if [ -n "$mem_total_kb" ] && [ "$mem_total_kb" -lt 128000000 ]; then
         mem_gib="$(awk -v kb="$mem_total_kb" 'BEGIN {printf "%.1f", kb / 1048576}')"

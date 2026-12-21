@@ -7215,7 +7215,7 @@ M5_DEVICE void wide_rmsnorm_epilogue_3072(
     }
 }
 
-template <bool kWrite, bool kQuant1, bool kRead2, bool kQuant2>
+template <bool kWrite, bool kQuant1, bool kRead2, bool kQuant2, bool kGlp>
 __global__ void __launch_bounds__(384, 2) sm121_wide_write_read_rmsnorm_mxfp8_kernel(
     const uint16_t* __restrict__ streams_ptr,
     const float* __restrict__ read_logit1_ptr,
@@ -7244,7 +7244,11 @@ __global__ void __launch_bounds__(384, 2) sm121_wide_write_read_rmsnorm_mxfp8_ke
     float max_forget,
     bool has_extra_update,
     bool store1,
-    bool store2
+    bool store2,
+    const float* __restrict__ glp_dirs_ptr,
+    const float* __restrict__ glp_alphas_ptr,
+    const int32_t* __restrict__ glp_rows_ptr,
+    int glp_rank
 ) {
     constexpr uint32_t kHidden = 3072U;
     constexpr uint32_t kStreams = 3U;
@@ -7363,6 +7367,88 @@ __global__ void __launch_bounds__(384, 2) sm121_wide_write_read_rmsnorm_mxfp8_ke
         }
     }
 
+    __shared__ float s_sq1[12];
+    __shared__ float s_sq2[12];
+    __shared__ float s_rstd[2];
+
+    if constexpr (kGlp) {
+        if (glp_rows_ptr != nullptr && glp_rows_ptr[row] != 0) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                mix1[i] = bf16_u16_to_f32(f32_to_bf16_u16(mix1[i]));
+                if constexpr (kRead2) {
+                    mix2[i] = bf16_u16_to_f32(f32_to_bf16_u16(mix2[i]));
+                }
+            }
+            for (int r = 0; r < glp_rank; ++r) {
+                const float* dir_r = glp_dirs_ptr + static_cast<size_t>(r) * kHidden + col0;
+                const float4 d0 = *reinterpret_cast<const float4*>(dir_r);
+                const float4 d1 = *reinterpret_cast<const float4*>(dir_r + 4);
+                const float d[8] = {d0.x, d0.y, d0.z, d0.w, d1.x, d1.y, d1.z, d1.w};
+                float dot1 = 0.0f;
+                float dot2 = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    dot1 = fmaf(mix1[i], d[i], dot1);
+                    if constexpr (kRead2) {
+                        dot2 = fmaf(mix2[i], d[i], dot2);
+                    }
+                }
+                dot1 += __shfl_xor_sync(0xFFFFFFFFU, dot1, 16);
+                dot1 += __shfl_xor_sync(0xFFFFFFFFU, dot1, 8);
+                dot1 += __shfl_xor_sync(0xFFFFFFFFU, dot1, 4);
+                dot1 += __shfl_xor_sync(0xFFFFFFFFU, dot1, 2);
+                dot1 += __shfl_xor_sync(0xFFFFFFFFU, dot1, 1);
+                if constexpr (kRead2) {
+                    dot2 += __shfl_xor_sync(0xFFFFFFFFU, dot2, 16);
+                    dot2 += __shfl_xor_sync(0xFFFFFFFFU, dot2, 8);
+                    dot2 += __shfl_xor_sync(0xFFFFFFFFU, dot2, 4);
+                    dot2 += __shfl_xor_sync(0xFFFFFFFFU, dot2, 2);
+                    dot2 += __shfl_xor_sync(0xFFFFFFFFU, dot2, 1);
+                }
+                if (lane == 0U) {
+                    s_sq1[wid] = dot1;
+                    if constexpr (kRead2) {
+                        s_sq2[wid] = dot2;
+                    }
+                }
+                __syncthreads();
+                if (wid == 0U) {
+                    float v1 = (lane < 12U) ? s_sq1[lane] : 0.0f;
+                    v1 += __shfl_xor_sync(0xFFFFFFFFU, v1, 16);
+                    v1 += __shfl_xor_sync(0xFFFFFFFFU, v1, 8);
+                    v1 += __shfl_xor_sync(0xFFFFFFFFU, v1, 4);
+                    v1 += __shfl_xor_sync(0xFFFFFFFFU, v1, 2);
+                    v1 += __shfl_xor_sync(0xFFFFFFFFU, v1, 1);
+                    if (lane == 0U) {
+                        s_rstd[0] = v1 * glp_alphas_ptr[r];
+                    }
+                } else if (kRead2 && wid == 1U) {
+                    float v2 = (lane < 12U) ? s_sq2[lane] : 0.0f;
+                    v2 += __shfl_xor_sync(0xFFFFFFFFU, v2, 16);
+                    v2 += __shfl_xor_sync(0xFFFFFFFFU, v2, 8);
+                    v2 += __shfl_xor_sync(0xFFFFFFFFU, v2, 4);
+                    v2 += __shfl_xor_sync(0xFFFFFFFFU, v2, 2);
+                    v2 += __shfl_xor_sync(0xFFFFFFFFU, v2, 1);
+                    if (lane == 0U) {
+                        s_rstd[1] = v2 * glp_alphas_ptr[r];
+                    }
+                }
+                __syncthreads();
+                const float coeff1 = s_rstd[0];
+                const float coeff2 = kRead2 ? s_rstd[1] : 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    mix1[i] = fmaf(-coeff1, d[i], mix1[i]);
+                    if constexpr (kRead2) {
+                        mix2[i] = fmaf(-coeff2, d[i], mix2[i]);
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+
     float sq1 = 0.0f;
     float sq2 = 0.0f;
     #pragma unroll
@@ -7387,10 +7473,6 @@ __global__ void __launch_bounds__(384, 2) sm121_wide_write_read_rmsnorm_mxfp8_ke
         sq2 += __shfl_xor_sync(0xFFFFFFFFU, sq2, 2);
         sq2 += __shfl_xor_sync(0xFFFFFFFFU, sq2, 1);
     }
-
-    __shared__ float s_sq1[12];
-    __shared__ float s_sq2[12];
-    __shared__ float s_rstd[2];
 
     if (lane == 0U) {
         s_sq1[wid] = sq1;
@@ -7456,7 +7538,10 @@ void wide_write_read_rmsnorm_mxfp8_op(
     torch::Tensor out2,
     torch::Tensor q2,
     torch::Tensor scale2,
-    torch::Tensor new_streams
+    torch::Tensor new_streams,
+    std::optional<torch::Tensor> glp_dirs = std::nullopt,
+    std::optional<torch::Tensor> glp_alphas = std::nullopt,
+    std::optional<torch::Tensor> glp_rows = std::nullopt
 ) {
     const int64_t M = streams.size(0);
     if (M == 0) return;
@@ -7502,19 +7587,68 @@ void wide_write_read_rmsnorm_mxfp8_op(
     const int64_t up_stride = do_write ? update->stride(0) : 0;
     const int64_t ex_stride = has_extra ? extra_update->stride(0) : 0;
 
+    const bool has_glp = glp_dirs.has_value() && glp_alphas.has_value() && glp_rows.has_value();
+    const float* glp_dirs_p = nullptr;
+    const float* glp_alphas_p = nullptr;
+    const int32_t* glp_rows_p = nullptr;
+    int glp_rank = 0;
+    if (has_glp) {
+        TORCH_CHECK(
+            glp_dirs->is_cuda() && glp_dirs->get_device() == dev
+                && glp_dirs->scalar_type() == torch::kFloat32 && glp_dirs->is_contiguous(),
+            "glp_dirs must be contiguous CUDA float32 on same device as streams"
+        );
+        TORCH_CHECK(
+            glp_dirs->dim() == 2 && glp_dirs->size(0) > 0 && glp_dirs->size(1) == 3072,
+            "glp_dirs must have shape [rank>0, 3072]"
+        );
+        TORCH_CHECK(
+            glp_alphas->is_cuda() && glp_alphas->get_device() == dev
+                && glp_alphas->scalar_type() == torch::kFloat32 && glp_alphas->is_contiguous(),
+            "glp_alphas must be contiguous CUDA float32 on same device as streams"
+        );
+        TORCH_CHECK(
+            glp_rows->is_cuda() && glp_rows->get_device() == dev
+                && glp_rows->scalar_type() == torch::kInt32 && glp_rows->is_contiguous(),
+            "glp_rows must be contiguous CUDA int32 on same device as streams"
+        );
+        TORCH_CHECK(
+            glp_rows->size(0) >= M,
+            "glp_rows length must be >= num_tokens"
+        );
+        glp_rank = static_cast<int>(glp_dirs->size(0));
+        TORCH_CHECK(glp_alphas->dim() == 1 && glp_alphas->size(0) == glp_rank, "glp_alphas length must match glp_rank");
+        glp_dirs_p = glp_dirs->data_ptr<float>();
+        glp_alphas_p = glp_alphas->data_ptr<float>();
+        glp_rows_p = glp_rows->data_ptr<int32_t>();
+    }
+
     auto launch = [&](auto w_tag, auto q1_tag, auto r2_tag, auto q2_tag) {
         constexpr bool kW = decltype(w_tag)::value;
         constexpr bool kQ1 = decltype(q1_tag)::value;
         constexpr bool kR2 = decltype(r2_tag)::value;
         constexpr bool kQ2 = decltype(q2_tag)::value;
-        sm121_wide_write_read_rmsnorm_mxfp8_kernel<kW, kQ1, kR2, kQ2><<<grid_rows, 384, 0, st>>>(
-            streams_p, rl1_p, w1_p, out1_p, q1_p, sc1_p,
-            rl2_p, w2_p, out2_p, q2_p, sc2_p,
-            upd_p, ex_p, wl_p, retl_p, ns_p,
-            num_tokens, st_stride, o1_stride, o2_stride, up_stride, ex_stride,
-            static_cast<float>(eps1), static_cast<float>(eps2), static_cast<float>(max_forget),
-            has_extra, store_normed1, s2_active
-        );
+        if (has_glp) {
+            sm121_wide_write_read_rmsnorm_mxfp8_kernel<kW, kQ1, kR2, kQ2, true><<<grid_rows, 384, 0, st>>>(
+                streams_p, rl1_p, w1_p, out1_p, q1_p, sc1_p,
+                rl2_p, w2_p, out2_p, q2_p, sc2_p,
+                upd_p, ex_p, wl_p, retl_p, ns_p,
+                num_tokens, st_stride, o1_stride, o2_stride, up_stride, ex_stride,
+                static_cast<float>(eps1), static_cast<float>(eps2), static_cast<float>(max_forget),
+                has_extra, store_normed1, s2_active,
+                glp_dirs_p, glp_alphas_p, glp_rows_p, glp_rank
+            );
+        } else {
+            sm121_wide_write_read_rmsnorm_mxfp8_kernel<kW, kQ1, kR2, kQ2, false><<<grid_rows, 384, 0, st>>>(
+                streams_p, rl1_p, w1_p, out1_p, q1_p, sc1_p,
+                rl2_p, w2_p, out2_p, q2_p, sc2_p,
+                upd_p, ex_p, wl_p, retl_p, ns_p,
+                num_tokens, st_stride, o1_stride, o2_stride, up_stride, ex_stride,
+                static_cast<float>(eps1), static_cast<float>(eps2), static_cast<float>(max_forget),
+                has_extra, store_normed1, s2_active,
+                nullptr, nullptr, nullptr, 0
+            );
+        }
     };
 
     auto dispatch_r2 = [&](auto w_tag, auto q1_tag) {
@@ -15900,7 +16034,7 @@ TORCH_LIBRARY(m5nano_sm121, m) {
         "mxfp4_linear(Tensor x, Tensor weight, Tensor weight_scale, Tensor(a!) output) -> ()"
     );
     m.def(
-        "wide_write_read_rmsnorm_mxfp8(Tensor streams, Tensor? update, Tensor? extra_update, Tensor? write_logit, Tensor? retention_logit, float max_forget, Tensor read_logit1, Tensor weight1, float eps1, bool store_normed1, bool quantize1, Tensor(a!) out1, Tensor(b!) q1, Tensor(c!) scale1, Tensor? read_logit2, Tensor? weight2, float eps2, bool store_normed2, bool quantize2, Tensor(d!) out2, Tensor(e!) q2, Tensor(f!) scale2, Tensor(g!) new_streams) -> ()"
+        "wide_write_read_rmsnorm_mxfp8(Tensor streams, Tensor? update, Tensor? extra_update, Tensor? write_logit, Tensor? retention_logit, float max_forget, Tensor read_logit1, Tensor weight1, float eps1, bool store_normed1, bool quantize1, Tensor(a!) out1, Tensor(b!) q1, Tensor(c!) scale1, Tensor? read_logit2, Tensor? weight2, float eps2, bool store_normed2, bool quantize2, Tensor(d!) out2, Tensor(e!) q2, Tensor(f!) scale2, Tensor(g!) new_streams, Tensor? glp_dirs=None, Tensor? glp_alphas=None, Tensor? glp_rows=None) -> ()"
     );
     m.def(
         "sparse_mqa_reserve_workspace(int max_tokens, int max_heads, Device device) -> ()",

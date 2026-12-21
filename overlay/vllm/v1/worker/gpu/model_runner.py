@@ -512,6 +512,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self._think_start_id: int | None = None
         self._think_end_id: int | None = None
         self._no_empty_think_tok0 = np.zeros(self.max_num_reqs, dtype=bool)
+        self._weightless_steered_reqs: set[str] = set()
+        self._weightless_glp_dirty_len: int = 0
+        self._weightless_glp_cached: object = False
+        self._weightless_glp_cpu: torch.Tensor | None = None
         if (
             os.environ.get("SPARK_ERNIE_NO_EMPTY_THINK", "1") == "1"
             and getattr(self.model_config.hf_config, "model_type", "") == "ernie5_5_moe"
@@ -2369,6 +2373,89 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         return cuda_graph_size
 
+    def _get_weightless_glp(self):
+        if self._weightless_glp_cached is False:
+            model = getattr(self, "model", None)
+            if model is None:
+                return None
+            glp = None
+            for chain in (
+                ("glp",),
+                ("model", "glp"),
+                ("language_model", "model", "glp"),
+                ("language_model", "glp"),
+            ):
+                obj = model
+                for attr in chain:
+                    obj = getattr(obj, attr, None)
+                    if obj is None:
+                        break
+                if obj is not None:
+                    glp = obj
+                    break
+            self._weightless_glp_cached = glp
+        return self._weightless_glp_cached
+
+    def _prepare_weightless_glp_rows(
+        self, input_batch: InputBatch, dummy_run: bool
+    ) -> None:
+        glp = self._get_weightless_glp()
+        if glp is None:
+            return
+        if dummy_run or not self._weightless_steered_reqs:
+            if (
+                self._weightless_glp_dirty_len > 0
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                glp.rows[: self._weightless_glp_dirty_len].zero_()
+                self._weightless_glp_dirty_len = 0
+            return
+        req_ids = input_batch.req_ids
+        num_reqs = len(req_ids)
+        steered_flags = [
+            req_id in self._weightless_steered_reqs for req_id in req_ids
+        ]
+        if not any(steered_flags):
+            if self._weightless_glp_dirty_len > 0:
+                glp.rows[: self._weightless_glp_dirty_len].zero_()
+                self._weightless_glp_dirty_len = 0
+            return
+        num_tokens_padded = int(input_batch.num_tokens_after_padding)
+        max_rows = int(glp.rows.shape[0])
+        if num_tokens_padded > max_rows:
+            raise RuntimeError(
+                f"GLP rows buffer too small: need {num_tokens_padded}, "
+                f"have {max_rows}"
+            )
+        if (
+            self._weightless_glp_cpu is None
+            or int(self._weightless_glp_cpu.shape[0]) < max_rows
+        ):
+            self._weightless_glp_cpu = torch.zeros(
+                (max_rows,), dtype=torch.int32, pin_memory=True
+            )
+        mask_np = self._weightless_glp_cpu.numpy()
+        mask_np[:num_tokens_padded] = 0
+        qsl = input_batch.query_start_loc_np
+        for i, is_steered in enumerate(steered_flags):
+            if not is_steered:
+                continue
+            s = int(qsl[i])
+            e = int(qsl[i + 1])
+            if e > num_tokens_padded:
+                raise RuntimeError(
+                    f"GLP query_start_loc[{i + 1}]={e} exceeds "
+                    f"num_tokens_after_padding={num_tokens_padded}"
+                )
+            if e > s:
+                mask_np[s:e] = 1
+        glp.rows[:num_tokens_padded].copy_(
+            self._weightless_glp_cpu[:num_tokens_padded], non_blocking=True
+        )
+        if self._weightless_glp_dirty_len > num_tokens_padded:
+            glp.rows[num_tokens_padded : self._weightless_glp_dirty_len].zero_()
+        self._weightless_glp_dirty_len = num_tokens_padded
+
     def _remove_request(self, req_id: str) -> bool:
         # Call model_state.remove_request *before* req_states.remove_request
         # so the model_state can still look up the slot index.
@@ -2377,6 +2464,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if req_idx is None:
             return False
         self._no_empty_think_tok0[req_idx] = False
+        self._weightless_steered_reqs.discard(req_id)
         if self.pooling_runner is not None:
             self.pooling_runner.remove_request(req_idx)
         if self.pp_handler is not None:
@@ -2451,6 +2539,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 max_tokens=sampling_params.max_tokens if sampling_params else 1,  # type: ignore[arg-type]
             )
             req_index = self.req_states.req_id_to_index[req_id]
+            if sampling_params is not None:
+                from vllm import weightless
+
+                if weightless.is_marked(sampling_params):
+                    self._weightless_steered_reqs.add(req_id)
             if self._think_start_id is not None:
                 toks = new_req_data.prefill_token_ids
                 self._no_empty_think_tok0[req_index] = bool(
@@ -6244,6 +6337,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.sampler,
                     bool(self.sink is not None and self.sink.rejection),
                 )
+
+        self._prepare_weightless_glp_rows(input_batch, dummy_run)
 
         # Run model.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:

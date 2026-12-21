@@ -168,6 +168,9 @@ def _fused_allreduce_wide_write_read_rms_norm(
     eps2: float,
     store_normed2: bool,
     quantize2: bool,
+    glp_dirs: torch.Tensor | None = None,
+    glp_alphas: torch.Tensor | None = None,
+    glp_rows: torch.Tensor | None = None,
 ) -> _Outputs:
     """Run TP all-reduce (`SparknetOneShotAllReduce` on SM121) + Triton wide-residual."""
     assert update is not None, "fused all-reduce wide-residual requires an update"
@@ -192,6 +195,9 @@ def _fused_allreduce_wide_write_read_rms_norm(
             eps2,
             store_normed2,
             quantize2,
+            glp_dirs,
+            glp_alphas,
+            glp_rows,
         )
 
     reduced = (
@@ -216,6 +222,9 @@ def _fused_allreduce_wide_write_read_rms_norm(
         eps2,
         store_normed2,
         quantize2,
+        glp_dirs,
+        glp_alphas,
+        glp_rows,
     )
 
 

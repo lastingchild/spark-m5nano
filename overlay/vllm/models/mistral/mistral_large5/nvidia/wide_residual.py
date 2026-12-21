@@ -280,7 +280,11 @@ def _fused_wide_write_read_rms_norm_fake(
     eps2: float,
     store_normed2: bool,
     quantize2: bool,
+    glp_dirs: torch.Tensor | None = None,
+    glp_alphas: torch.Tensor | None = None,
+    glp_rows: torch.Tensor | None = None,
 ) -> _Outputs:
+    del glp_dirs, glp_alphas, glp_rows
     new_streams = (
         torch.empty_like(streams, memory_format=torch.contiguous_format)
         if update is not None
@@ -312,6 +316,9 @@ def _fused_wide_write_read_rms_norm(
     eps2: float,
     store_normed2: bool,
     quantize2: bool,
+    glp_dirs: torch.Tensor | None = None,
+    glp_alphas: torch.Tensor | None = None,
+    glp_rows: torch.Tensor | None = None,
 ) -> _Outputs:
     if (
         update is not None
@@ -446,8 +453,16 @@ def _fused_wide_write_read_rms_norm(
             orig_q2,
             orig_scales2,
             orig_new_streams,
+            glp_dirs,
+            glp_alphas,
+            glp_rows,
         )
         return outputs
+    if glp_dirs is not None:
+        raise RuntimeError(
+            "GLP steering requires SM121 native wide_write_read_rmsnorm_mxfp8 "
+            "(ensure SPARK_M5_WIDE_RES_CUDA=1 and hidden_size=3072, num_streams=3)."
+        )
     if not store_normed:
         out = streams
     if not store_normed2:
@@ -575,13 +590,30 @@ class WideResidualConnection(WideResidualReadout):
         reads: tuple[WideRead, ...],
         *,
         reduce_update: bool = False,
+        glp_tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, tuple[WideReadResult, ...]]:
         return wide_reads(
             hidden_states,
             reads,
             (self, update, extra_update),
             reduce_update=reduce_update,
+            glp_tensors=glp_tensors,
         )
+
+
+def _apply_glp_projection_ref(
+    x: torch.Tensor,
+    glp_tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+) -> torch.Tensor:
+    if glp_tensors is None:
+        return x
+    dirs, alphas, rows = glp_tensors
+    row_mask = (rows[: x.shape[0]] != 0).unsqueeze(-1)
+    xf = x.float()
+    dots = xf @ dirs.t()
+    delta = (dots * alphas.unsqueeze(0)) @ dirs
+    steered = (xf - delta).to(x.dtype)
+    return torch.where(row_mask, steered, x)
 
 
 def wide_reads(
@@ -591,6 +623,7 @@ def wide_reads(
     | None = None,
     *,
     reduce_update: bool = False,
+    glp_tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, tuple[WideReadResult, ...]]:
     """Optional write, then up to two read+RMSNorms (+ MXFP8 quant) in one kernel."""
     connection, update, extra_update = write if write is not None else (None,) * 3
@@ -608,7 +641,15 @@ def wide_reads(
             if extra_update is not None:
                 update = update + extra_update
             streams = connection.write(streams, update)
-        normed = [read.readout.read_normed(streams, read.norm) for read in reads]
+        normed = [
+            read.norm(
+                _apply_glp_projection_ref(
+                    read.readout.read(streams).to(read.norm.weight.dtype),
+                    glp_tensors,
+                )
+            )
+            for read in reads
+        ]
         return streams, tuple((x, x) for x in normed)
     quantize = [
         r.linear is not None
@@ -631,6 +672,7 @@ def wide_reads(
         op = torch.ops.vllm.mistral_large5_fused_allreduce_wide_write_read_rms_norm
     else:
         op = torch.ops.vllm.mistral_large5_fused_wide_write_read_rms_norm
+    glp_args = glp_tensors if glp_tensors is not None else (None, None, None)
     new_streams, *outputs = op(
         streams,
         update,
@@ -640,6 +682,7 @@ def wide_reads(
         connection.max_forget if connection is not None else 0.0,
         *args[0],
         *(args[1] if len(args) == 2 else (None, None, 0.0, False, False)),
+        *glp_args,
     )
     results = tuple(
         (
@@ -721,6 +764,8 @@ def wide_reads_split_128(
     on_half0_ready: Callable[[tuple[WideReadResult, ...]], None] | None,
     get_extra_update1: Callable[[], torch.Tensor],
     update1: torch.Tensor,
+    *,
+    glp_tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, tuple[WideReadResult, ...]]:
     """Two-half (`[0:m0]`, `[m0:M]`, `m0 % 128 == 0`) in-place wide residual write+read.
 
@@ -781,6 +826,7 @@ def wide_reads_split_128(
             reads,
             (connection, full_update, full_extra),
             reduce_update=False,
+            glp_tensors=glp_tensors,
         )
 
     quantize = [
@@ -815,6 +861,11 @@ def wide_reads_split_128(
     q2_0 = q2[:m0] if (read2 and quantize[1]) else q2
     sc2_0 = scales2[:sc_split] if (read2 and quantize[1]) else scales2
 
+    glp_dirs_0 = glp_tensors[0] if glp_tensors is not None else None
+    glp_alphas_0 = glp_tensors[1] if glp_tensors is not None else None
+    glp_rows_0 = glp_tensors[2][:m0] if glp_tensors is not None else None
+    glp_rows_1 = glp_tensors[2][m0:] if glp_tensors is not None else None
+
     torch.ops.m5nano_sm121.wide_write_read_rmsnorm_mxfp8(
         s0,
         update0,
@@ -839,6 +890,9 @@ def wide_reads_split_128(
         q2_0,
         sc2_0,
         s0,
+        glp_dirs_0,
+        glp_alphas_0,
+        glp_rows_0,
     )
 
     if on_half0_ready is not None:
@@ -891,6 +945,9 @@ def wide_reads_split_128(
         q2_1,
         sc2_1,
         s1,
+        glp_dirs_0,
+        glp_alphas_0,
+        glp_rows_1,
     )
 
     full_results = _pack_wide_read_results(

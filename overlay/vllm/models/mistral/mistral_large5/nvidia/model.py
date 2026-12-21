@@ -84,6 +84,10 @@ from vllm.models.mistral.mistral_large5.nvidia.all_reduce_wide_residual import (
     warmup_fused_allreduce_wide_residual,
 )
 from vllm.models.mistral.mistral_large5.nvidia.gdp import MistralGDPAttention
+from vllm.models.mistral.mistral_large5.nvidia.glp import (
+    MistralLarge5GLPSteering,
+    build_glp_steering,
+)
 from vllm.models.mistral.mistral_large5.nvidia.indexer import (
     packed_hybrid_block_size,
 )
@@ -502,7 +506,16 @@ class MistralLarge5DecoderLayer(nn.Module):
         self.next_wide_reads: Callable[[], tuple[WideRead, ...]] | None = None
         # Plain reference, not a submodule (module __setattr__ would register it).
         object.__setattr__(self, "_next_layer", None)
+        object.__setattr__(self, "_glp", None)
         self._prefetched_prologue: _PrefetchedPrologue | None = None
+
+    def _glp_tensors_for(
+        self, post_layer_idx: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        glp: MistralLarge5GLPSteering | None = self._glp
+        if glp is None:
+            return None
+        return glp.get_post_layer_tensors(post_layer_idx)
 
     def sp_residual_mxfp8_readers(
         self,
@@ -583,7 +596,11 @@ class MistralLarge5DecoderLayer(nn.Module):
             return result[0]
 
         if block_input is None:
-            _, block_input = wide_reads(residual_streams, reads_for(self.input_reads()))
+            _, block_input = wide_reads(
+                residual_streams,
+                reads_for(self.input_reads()),
+                glp_tensors=self._glp_tensors_for(self.layer_idx - 1),
+            )
 
         normed: torch.Tensor | None
         linear_input: torch.Tensor | QuantizedActivation
@@ -716,6 +733,7 @@ class MistralLarge5DecoderLayer(nn.Module):
                 shared_output,
                 reads_for(self.next_wide_reads()),
                 reduce_update=False,
+                glp_tensors=self._glp_tensors_for(self.layer_idx),
             )
 
         connection = self.attention_wide_residual
@@ -871,6 +889,7 @@ class MistralLarge5DecoderLayer(nn.Module):
             extra_update,
             reads_for(self.next_wide_reads()),
             reduce_update=reduce_update,
+            glp_tensors=self._glp_tensors_for(self.layer_idx),
         )
 
     @staticmethod
@@ -999,7 +1018,11 @@ class MistralLarge5DecoderLayer(nn.Module):
         num_tokens = int(positions.shape[-1])
         if block_input is None:
             prefetched = None
-            _, block_input = wide_reads(residual_streams, self.input_reads())
+            _, block_input = wide_reads(
+                residual_streams,
+                self.input_reads(),
+                glp_tensors=self._glp_tensors_for(self.layer_idx - 1),
+            )
         normed, linear_input = block_input[0]
         shortcut, down_proj_input = block_input[1]
         assert shortcut is not None
@@ -1189,6 +1212,7 @@ class MistralLarge5DecoderLayer(nn.Module):
                 shared_reduced,
                 self.next_wide_reads(),
                 reduce_update=False,
+                glp_tensors=self._glp_tensors_for(self.layer_idx),
             )
 
         assert shared_0_reduced is not None and shared_1_reduced is not None
@@ -1230,6 +1254,7 @@ class MistralLarge5DecoderLayer(nn.Module):
             _on_half0_ready if can_prefetch_next else None,
             _join_shared1,
             routed_output[m0:],
+            glp_tensors=self._glp_tensors_for(self.layer_idx),
         )
 
 
@@ -1320,6 +1345,28 @@ class MistralLarge5Model(nn.Module):
         else:
             self.wide_residual_readout = PPMissingLayer()
             self.norm = PPMissingLayer()
+
+        # Optional GLP weightless steering (same env contract as spark-ds41f).
+        sched_cfg = vllm_config.scheduler_config
+        glp_max_tokens = (
+            max(
+                int(sched_cfg.max_num_batched_tokens),
+                int(getattr(sched_cfg, "max_num_scheduled_tokens", 0) or 0),
+                16896,
+            )
+            + 128
+        )
+        self.glp: MistralLarge5GLPSteering | None = build_glp_steering(
+            num_layers=len(self.layer_specs),
+            hidden_size=config.hidden_size,
+            max_tokens=glp_max_tokens,
+            device=current_platform.device_type,
+        )
+        if self.glp is not None:
+            for idx in range(self.start_layer, self.end_layer):
+                layer_obj = self.layers[idx]
+                if isinstance(layer_obj, MistralLarge5DecoderLayer):
+                    object.__setattr__(layer_obj, "_glp", self.glp)
 
         # Wire cross-block wide-residual write+read fusion and next-layer prologue handle.
         for idx in range(self.start_layer, self.end_layer - 1):

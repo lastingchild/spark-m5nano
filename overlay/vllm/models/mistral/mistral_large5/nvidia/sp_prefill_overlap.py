@@ -2215,6 +2215,13 @@ def forward_sp_prefill_overlap(
                         )
 
                 # Stage 6: Local M/2 ffn_wide_residual + next-layer mixer gather launch.
+                glp_t = (
+                    model.glp.get_post_layer_tensors(
+                        layer.layer_idx, part.r_start, part.r_end
+                    )
+                    if model.glp is not None
+                    else None
+                )
                 residual_streams, local_block_input = (
                     layer.ffn_wide_residual.write_and_read(
                         residual_streams,
@@ -2222,6 +2229,7 @@ def forward_sp_prefill_overlap(
                         shared_reduced_local,
                         layer.next_wide_reads(),
                         reduce_update=False,
+                        glp_tensors=glp_t,
                     )
                 )
 
@@ -2362,6 +2370,13 @@ def forward_sp_prefill_overlap(
                             pending_dense_rs, main_stream
                         )
 
+                glp_t = (
+                    model.glp.get_post_layer_tensors(
+                        layer.layer_idx, part.r_start, part.r_end
+                    )
+                    if model.glp is not None
+                    else None
+                )
                 residual_streams, local_block_input = (
                     layer.ffn_wide_residual.write_and_read(
                         residual_streams,
@@ -2369,6 +2384,7 @@ def forward_sp_prefill_overlap(
                         None,
                         layer.next_wide_reads(),
                         reduce_update=False,
+                        glp_tensors=glp_t,
                     )
                 )
 
@@ -2412,6 +2428,13 @@ def forward_sp_prefill_overlap(
                         pending_mixer_rs, main_stream
                     )
 
+                glp_t = (
+                    model.glp.get_post_layer_tensors(
+                        layer.layer_idx, part.r_start, part.r_end
+                    )
+                    if model.glp is not None
+                    else None
+                )
                 residual_streams, local_block_input = (
                     layer.attention_wide_residual.write_and_read(
                         residual_streams,
@@ -2419,6 +2442,7 @@ def forward_sp_prefill_overlap(
                         None,
                         layer.next_wide_reads(),
                         reduce_update=False,
+                        glp_tensors=glp_t,
                     )
                 )
 
