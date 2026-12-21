@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: LicenseRef-MITNC-1.0
 # Serve Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`) at TP=2 on two directly cabled DGX Sparks.
 #   scripts/tp2.sh up [image] [extra serve args...]
+#   PROFILE=fast scripts/tp2.sh up   # Fast (MXFP8 trunk) profile
 #   scripts/tp2.sh down | logs [head|worker] | status | guard [steady|stop]
 #
 # Configure cluster nodes via environment variables or a gitignored .env.local file
@@ -21,6 +22,18 @@ API_HOST="${API_HOST:-0.0.0.0}"
 API_PORT="${API_PORT:-8000}"
 MODEL="${MODEL:-/models/NemoChonk-Nano-95B-A7B-Preview}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-mistralai/NemoChonk-Nano-95B-A7B-Preview}"
+PROFILE="${PROFILE:-default}"
+case "${PROFILE,,}" in
+  default|lossless|bf16)
+    ;;
+  fast|mxfp8)
+    SPARK_M5_QUANTIZE_TRUNK_MXFP8=1
+    ;;
+  *)
+    echo "ERROR: unknown PROFILE='${PROFILE}' (expected 'default' or 'fast')" >&2
+    exit 2
+    ;;
+esac
 WEIGHTLESS_STEER_PATH="${WEIGHTLESS_STEER_PATH:-}"
 WEIGHTLESS_STEER_MODEL="${WEIGHTLESS_STEER_MODEL:-}"
 WEIGHTLESS_STEER_ALPHA="${WEIGHTLESS_STEER_ALPHA:-}"
