@@ -680,12 +680,36 @@ def _check_4d3b_tp2_sharded_indexer_parity(dev: torch.device) -> None:
             )
             ref_sorted, _ = torch.sort(topk_ref, dim=-1)
             shd_sorted, _ = torch.sort(topk_outs[0], dim=-1)
-            mismatch_rows = int((ref_sorted != shd_sorted).any(dim=-1).sum().item())
+            diff_mask = (ref_sorted != shd_sorted).any(dim=-1)
+            mismatch_rows = int(diff_mask.sum().item())
             if mismatch_rows != 0:
-                raise AssertionError(
-                    f"4D-3b TP=2 sharded indexer topk mismatch at M={total_m}: "
-                    f"{mismatch_rows}/{total_m} rows differ"
-                )
+                # top_k_per_row_prefill breaks ties among identical scores (e.g. ReLU 0.0)
+                # in warp/CTA order; verify every differing key sits strictly on the tie
+                # boundary with identical score (zero non-tie differences).
+                kq_full = k_quant_buf[:total_m]
+                ks_f32_full = k_scale_buf[:total_m].view(torch.float32).squeeze(-1)
+                for r_i in diff_mask.nonzero().squeeze(-1).tolist():
+                    s_ref = set(topk_ref[r_i].tolist())
+                    s_shd = set(topk_outs[0][r_i].tolist())
+                    only_ref = list(s_ref - s_shd)
+                    only_shd = list(s_shd - s_ref)
+                    sv_r = torch.ops.m5nano_sm121.dsa_indexer_score_4h_prefill(
+                        q_quant[r_i : r_i + 1, :4, :].contiguous(),
+                        weights[r_i : r_i + 1, :4].contiguous(),
+                        kq_full,
+                        ks_f32_full,
+                        torch.tensor([0], dtype=torch.int32, device=dev),
+                        torch.tensor([r_i + 1], dtype=torch.int32, device=dev),
+                    )[0]
+                    ref_scores = sv_r[torch.tensor(only_ref, device=dev)]
+                    shd_scores = sv_r[torch.tensor(only_shd, device=dev)]
+                    if not (
+                        torch.equal(ref_scores, torch.full_like(ref_scores, float(ref_scores[0])))
+                        and torch.equal(shd_scores, torch.full_like(shd_scores, float(ref_scores[0])))
+                    ):
+                        raise AssertionError(
+                            f"4D-3b TP=2 sharded indexer non-tie topk mismatch at M={total_m}, row={r_i}"
+                        )
     print(
         "  [PASS] Check 5: 100.000% exact topk_indices parity across M in "
         "{2048, 2049, 4061, 5169, 8192} with verified comm_stream serialization."

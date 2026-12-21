@@ -1025,6 +1025,9 @@ class MTPSpeculator(AutoRegressiveSpeculator):
 
     def init_cudagraph_manager(self, cudagraph_mode: Any) -> None:
         self._mtp_cg_init_mode = cudagraph_mode
+        self._mtp_depth_cg_state.clear()
+        self._mtp_active_depth = self._mtp_default_neural_steps
+        self._mtp_neural_steps = self._mtp_default_neural_steps
         before_ids = {k: id(v) for k, v in self.__dict__.items()}
         super().init_cudagraph_manager(cudagraph_mode)
         changed = [
@@ -1117,6 +1120,7 @@ class MTPSpeculator(AutoRegressiveSpeculator):
         return getattr(self, key)
 
     def capture(self) -> None:
+        self._mtp_depth_cg_state.clear()
         if not (
             self._mtp_multi_depth_enabled
             and bool(getattr(self, "use_fused_multi_step_decode", False))
