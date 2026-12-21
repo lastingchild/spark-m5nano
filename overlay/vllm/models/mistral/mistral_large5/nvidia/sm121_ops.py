@@ -9,6 +9,8 @@ import torch
 import torch.nn.functional as F
 
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -551,6 +553,35 @@ def ensure_sm121_ops_loaded() -> bool:
             slot_mapping: torch.Tensor,
             scale_floor: float = 0.0,
         ) -> None:
+            return None
+
+    if hasattr(torch.ops.m5nano_sm121, "gdp_rmsnorm_gated_mxfp8"):
+        @torch.library.register_fake("m5nano_sm121::gdp_rmsnorm_gated_mxfp8")
+        def _gdp_rmsnorm_gated_mxfp8_fake(
+            x: torch.Tensor,
+            gate: torch.Tensor,
+            weight: torch.Tensor,
+            out_bf16: torch.Tensor | None,
+            out_fp8: torch.Tensor | None,
+            out_scale: torch.Tensor | None,
+            eps: float,
+            group_size: int,
+            norm_before_gate: bool,
+            quantize: bool,
+        ) -> None:
+            del x, gate, weight, out_bf16, out_fp8, out_scale, eps, group_size
+            del norm_before_gate, quantize
+            return None
+
+    if hasattr(torch.ops.m5nano_sm121, "clamped_relu2_mxfp8"):
+        @torch.library.register_fake("m5nano_sm121::clamped_relu2_mxfp8")
+        def _clamped_relu2_mxfp8_fake(
+            x: torch.Tensor,
+            out_fp8: torch.Tensor,
+            out_scale: torch.Tensor,
+            clamp_scale: float,
+        ) -> None:
+            del x, out_fp8, out_scale, clamp_scale
             return None
 
     _LOADED = True
@@ -1346,3 +1377,170 @@ def sm121_write_fp8_kv_rows(
         key, value, cache, sm, float(scale_floor)
     )
     return True
+
+
+def spark_fuse_gdp_onorm_prefill_enabled() -> bool:
+    return os.environ.get("SPARK_M5_FUSE_GDP_ONORM_PREFILL", "1") not in (
+        "0",
+        "false",
+        "False",
+        "off",
+        "OFF",
+    )
+
+
+def spark_fuse_clamped_relu2_mxfp8_enabled() -> bool:
+    return os.environ.get("SPARK_M5_FUSE_CLAMPED_RELU2_MXFP8", "1") not in (
+        "0",
+        "false",
+        "False",
+        "off",
+        "OFF",
+    )
+
+
+def spark_prefill_moe_peer_first_mixer_enabled() -> bool:
+    return os.environ.get("SPARK_M5_PREFILL_MOE_PEER_FIRST_MIXER", "1") not in (
+        "0",
+        "false",
+        "False",
+        "off",
+        "OFF",
+    )
+
+
+def spark_prefill_zerocopy_p2p_tx_enabled() -> bool:
+    return os.environ.get("SPARK_M5_PREFILL_ZEROCOPY_P2P_TX", "1") not in (
+        "0",
+        "false",
+        "False",
+        "off",
+        "OFF",
+    )
+
+
+def sm121_gdp_rmsnorm_gated_mxfp8(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    group_size: int,
+    norm_before_gate: bool = False,
+    *,
+    quantize: bool = False,
+) -> torch.Tensor | QuantizedActivation | None:
+    """Zero-SMEM fused strided GDP gated-RMSNorm (+ optional F8_128x4 MXFP8 quant)."""
+    if not (
+        spark_fuse_gdp_onorm_prefill_enabled()
+        and ensure_sm121_ops_loaded()
+        and hasattr(torch.ops.m5nano_sm121, "gdp_rmsnorm_gated_mxfp8")
+        and x.is_cuda
+        and gate.is_cuda
+        and weight.is_cuda
+        and x.dim() == 2
+        and gate.dim() == 2
+        and x.shape == gate.shape
+        and x.dtype == torch.bfloat16
+        and gate.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and weight.is_contiguous()
+        and x.stride(1) == 1
+        and gate.stride(1) == 1
+        and not torch.cuda.is_current_stream_capturing()
+        and not torch.compiler.is_compiling()
+    ):
+        return None
+    rows, cols = int(x.shape[0]), int(x.shape[1])
+    gs = int(group_size)
+    if cols < 128 or (cols % 128) != 0 or int(weight.numel()) != cols or gs not in (64, 128):
+        return None
+    if rows == 0:
+        if quantize:
+            return QuantizedActivation(
+                data=torch.empty((0, cols), dtype=torch.float8_e4m3fn, device=x.device),
+                scale=torch.empty((0,), dtype=torch.uint8, device=x.device),
+                orig_dtype=torch.bfloat16,
+                orig_shape=(0, cols),
+                quant_key=kMxfp8Dynamic,
+            )
+        return torch.empty((0, cols), dtype=torch.bfloat16, device=x.device)
+
+    if quantize:
+        padded_rows = ((rows + 127) // 128) * 128
+        out_fp8 = torch.empty((rows, cols), dtype=torch.float8_e4m3fn, device=x.device)
+        out_scale = torch.empty(
+            (padded_rows * (cols // 32),), dtype=torch.uint8, device=x.device
+        )
+        torch.ops.m5nano_sm121.gdp_rmsnorm_gated_mxfp8(
+            x,
+            gate,
+            weight,
+            None,
+            out_fp8,
+            out_scale,
+            float(eps),
+            gs,
+            bool(norm_before_gate),
+            True,
+        )
+        return QuantizedActivation(
+            data=out_fp8,
+            scale=out_scale,
+            orig_dtype=torch.bfloat16,
+            orig_shape=(rows, cols),
+            quant_key=kMxfp8Dynamic,
+        )
+
+    out_bf16 = torch.empty((rows, cols), dtype=torch.bfloat16, device=x.device)
+    torch.ops.m5nano_sm121.gdp_rmsnorm_gated_mxfp8(
+        x,
+        gate,
+        weight,
+        out_bf16,
+        None,
+        None,
+        float(eps),
+        gs,
+        bool(norm_before_gate),
+        False,
+    )
+    return out_bf16
+
+
+def sm121_clamped_relu2_mxfp8(
+    x: torch.Tensor,
+    clamp_scale: float,
+) -> QuantizedActivation | None:
+    """Zero-SMEM fused FFN ``clamped_relu2`` + F8_128x4 swizzled MXFP8 quantize."""
+    if not (
+        spark_fuse_clamped_relu2_mxfp8_enabled()
+        and ensure_sm121_ops_loaded()
+        and hasattr(torch.ops.m5nano_sm121, "clamped_relu2_mxfp8")
+        and x.is_cuda
+        and x.dim() == 2
+        and x.dtype == torch.bfloat16
+        and x.stride(1) == 1
+        and float(clamp_scale) > 0.0
+        and not torch.cuda.is_current_stream_capturing()
+        and not torch.compiler.is_compiling()
+    ):
+        return None
+    rows, cols = int(x.shape[0]), int(x.shape[1])
+    if cols < 128 or (cols % 128) != 0:
+        return None
+    padded_rows = ((rows + 127) // 128) * 128
+    out_fp8 = torch.empty((rows, cols), dtype=torch.float8_e4m3fn, device=x.device)
+    out_scale = torch.empty(
+        (padded_rows * (cols // 32),), dtype=torch.uint8, device=x.device
+    )
+    if rows > 0:
+        torch.ops.m5nano_sm121.clamped_relu2_mxfp8(
+            x, out_fp8, out_scale, float(clamp_scale)
+        )
+    return QuantizedActivation(
+        data=out_fp8,
+        scale=out_scale,
+        orig_dtype=torch.bfloat16,
+        orig_shape=(rows, cols),
+        quant_key=kMxfp8Dynamic,
+    )

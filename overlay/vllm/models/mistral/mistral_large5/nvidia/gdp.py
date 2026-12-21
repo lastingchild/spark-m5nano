@@ -1382,7 +1382,9 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             if self.o_proj.reduce_results and self.tp_size > 1:
                 output = tensor_model_parallel_all_reduce(output)
             return output
-        output, _ = call_row_parallel(self.o_proj, self.o_norm(output, gate))
+        output, _ = call_row_parallel(
+            self.o_proj, self._apply_prefill_o_norm(output, gate, max_small_m)
+        )
         if out_packed is not None:
             packed_buf, col_offset = out_packed
             dst = packed_buf.narrow(1, col_offset, int(output.shape[1]))
@@ -1429,16 +1431,86 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         )
         return output, gate
 
+    def _apply_prefill_o_norm(
+        self,
+        output_slice: torch.Tensor,
+        gate_slice: torch.Tensor,
+        max_small_m: int | None = None,
+    ) -> torch.Tensor | QuantizedActivation:
+        """Run Wave 5C zero-SMEM fused strided GDP ``o_norm`` (+ Track B MXFP8)."""
+        rows = int(output_slice.shape[0])
+        small_m = (
+            sm121_bf16_small_m_max_tokens() if max_small_m is None else int(max_small_m)
+        )
+        if rows > max(8, small_m):
+            from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+                linear_uses_mxfp8_dynamic_input,
+            )
+            from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
+                sm121_gdp_rmsnorm_gated_mxfp8,
+            )
+
+            act = getattr(self.o_norm, "activation", "silu")
+            norm_w = getattr(self.o_norm, "weight", None)
+            if act in ("silu", "swish") and isinstance(norm_w, torch.Tensor):
+                eps = float(
+                    getattr(
+                        self.o_norm,
+                        "variance_epsilon",
+                        getattr(self.o_norm, "eps", 1e-5),
+                    )
+                )
+                gs = int(getattr(self.o_norm, "group_size", None) or self.head_v_dim)
+                nbg = bool(getattr(self.o_norm, "norm_before_gate", False))
+                fused = sm121_gdp_rmsnorm_gated_mxfp8(
+                    output_slice,
+                    gate_slice,
+                    norm_w,
+                    eps,
+                    gs,
+                    nbg,
+                    quantize=linear_uses_mxfp8_dynamic_input(self.o_proj),
+                )
+                if fused is not None:
+                    return fused
+        return self.o_norm(output_slice, gate_slice)
+
+    def oproj_output_cols(self) -> int:
+        from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+            row_parallel_output_cols,
+        )
+
+        return row_parallel_output_cols(self.o_proj)
+
+    def can_write_oproj_into(self, min_rows: int) -> bool:
+        from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+            can_apply_row_parallel_into,
+        )
+
+        return can_apply_row_parallel_into(self.o_proj, min_rows)
+
     def apply_oproj_slice(
         self,
         output: torch.Tensor,
         gate: torch.Tensor,
         start: int,
         end: int,
+        *,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Apply gated `o_norm` + `o_proj` on token slice `[start:end]`."""
-        normed = self.o_norm(output[start:end], gate[start:end])
+        normed = self._apply_prefill_o_norm(output[start:end], gate[start:end])
+        if out is not None:
+            from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+                try_apply_row_parallel_into,
+            )
+
+            if try_apply_row_parallel_into(self.o_proj, normed, out):
+                return out
         proj, _ = call_row_parallel(self.o_proj, normed)
+        if out is not None:
+            out.copy_(proj)
+            return out
         return proj
 
 

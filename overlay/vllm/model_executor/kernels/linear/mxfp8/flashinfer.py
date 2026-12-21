@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import inspect
 import os
 
 import torch
@@ -614,3 +615,202 @@ class FlashInferAutoMxfp8LinearKernel(Mxfp8LinearKernel):
 # The base vLLM registry (`vllm.model_executor.kernels.linear`) imports this
 # legacy class name; keep it bound to the backend='auto' implementation.
 FlashInferTrtllmMxfp8LinearKernel = FlashInferAutoMxfp8LinearKernel
+
+
+_MM_MXFP8_SUPPORTS_OUT: bool | None = None
+
+
+def mm_mxfp8_supports_out() -> bool:
+    """Return True when ``vllm_flashinfer.mm_mxfp8`` accepts an ``out=`` tensor."""
+    global _MM_MXFP8_SUPPORTS_OUT
+    if _MM_MXFP8_SUPPORTS_OUT is not None:
+        return _MM_MXFP8_SUPPORTS_OUT
+    if not has_flashinfer() or not hasattr(vllm_flashinfer, "mm_mxfp8"):
+        _MM_MXFP8_SUPPORTS_OUT = False
+        return False
+    try:
+        sig = inspect.signature(vllm_flashinfer.mm_mxfp8)
+        _MM_MXFP8_SUPPORTS_OUT = "out" in sig.parameters
+    except (TypeError, ValueError):
+        _MM_MXFP8_SUPPORTS_OUT = False
+    return _MM_MXFP8_SUPPORTS_OUT
+
+
+def linear_uses_mxfp8_dynamic_input(layer: torch.nn.Module) -> bool:
+    """Return True when ``layer`` directly consumes ``kMxfp8Dynamic`` activations."""
+    if hasattr(layer, "base_layer"):
+        return False
+    qm = getattr(layer, "quant_method", None)
+    lk = getattr(qm, "linear_kernel", None)
+    return isinstance(lk, Mxfp8LinearKernel) and lk.input_quant_key() == kMxfp8Dynamic
+
+
+def row_parallel_output_cols(layer: torch.nn.Module) -> int:
+    """Return the 2D output column count ``N`` of a ``RowParallelLinear`` layer."""
+    qm = getattr(layer, "quant_method", None)
+    lk = getattr(qm, "linear_kernel", None)
+    w = getattr(layer, "weight", None)
+    assert isinstance(w, torch.Tensor) and w.ndim == 2
+    if isinstance(
+        lk, (FlashInferAutoMxfp8LinearKernel, FlashInferCutedslMxfp8LinearKernel)
+    ):
+        return int(w.shape[1])
+    return int(w.shape[0])
+
+
+def can_apply_row_parallel_into(layer: torch.nn.Module, min_rows: int) -> bool:
+    """Return True when ``try_apply_row_parallel_into`` can write ``out`` zero-copy."""
+    if (
+        min_rows < 0
+        or hasattr(layer, "base_layer")
+        or getattr(layer, "reduce_results", True)
+        or getattr(layer, "bias", None) is not None
+        or torch.compiler.is_compiling()
+    ):
+        return False
+    qm = getattr(layer, "quant_method", None)
+    w = getattr(layer, "weight", None)
+    if not (isinstance(w, torch.Tensor) and w.is_cuda and w.ndim == 2):
+        return False
+    if type(qm).__name__ == "UnquantizedLinearMethod":
+        return w.dtype == torch.bfloat16
+    lk = getattr(qm, "linear_kernel", None)
+    if isinstance(
+        lk,
+        (
+            FlashInferCutlassMxfp8LinearKernel,
+            FlashInferAutoMxfp8LinearKernel,
+            FlashInferCutedslMxfp8LinearKernel,
+        ),
+    ):
+        if not mm_mxfp8_supports_out():
+            return False
+        if isinstance(lk, FlashInferCutlassMxfp8LinearKernel):
+            n, k = int(w.shape[0]), int(w.shape[1])
+        else:
+            k, n = int(w.shape[0]), int(w.shape[1])
+        if k < 128 or (k % MXFP8_BLOCK_SIZE) != 0 or n < 128:
+            return False
+        return min_rows == 0 or min_rows > _sm121_small_m_gemv_max_tokens()
+    return False
+
+
+def try_apply_row_parallel_into(
+    layer: torch.nn.Module,
+    x: torch.Tensor | QuantizedActivation,
+    out: torch.Tensor,
+) -> bool:
+    """Execute non-reducing ``RowParallelLinear`` GEMM directly into ``out``."""
+    if (
+        hasattr(layer, "base_layer")
+        or getattr(layer, "reduce_results", True)
+        or getattr(layer, "bias", None) is not None
+        or torch.compiler.is_compiling()
+        or not out.is_cuda
+        or out.ndim != 2
+        or out.dtype != torch.bfloat16
+        or out.stride(1) != 1
+    ):
+        return False
+    qm = getattr(layer, "quant_method", None)
+    w = getattr(layer, "weight", None)
+    if not (isinstance(w, torch.Tensor) and w.is_cuda and w.ndim == 2):
+        return False
+
+    if type(qm).__name__ == "UnquantizedLinearMethod":
+        if not (
+            isinstance(x, torch.Tensor)
+            and x.is_cuda
+            and x.ndim == 2
+            and x.dtype == torch.bfloat16
+            and w.dtype == torch.bfloat16
+        ):
+            return False
+        rows, k = int(x.shape[0]), int(x.shape[1])
+        n, kw = int(w.shape[0]), int(w.shape[1])
+        if kw != k or tuple(out.shape) != (rows, n):
+            return False
+        if rows == 0:
+            return True
+        x_c = x if x.is_contiguous() else x.contiguous()
+        torch.mm(x_c, w.t(), out=out)
+        return True
+
+    lk = getattr(qm, "linear_kernel", None)
+    if not (
+        isinstance(
+            lk,
+            (
+                FlashInferCutlassMxfp8LinearKernel,
+                FlashInferAutoMxfp8LinearKernel,
+                FlashInferCutedslMxfp8LinearKernel,
+            ),
+        )
+        and mm_mxfp8_supports_out()
+        and out.is_contiguous()
+    ):
+        return False
+
+    if isinstance(lk, FlashInferCutlassMxfp8LinearKernel):
+        n, k = int(w.shape[0]), int(w.shape[1])
+        w_use = w if w.is_contiguous() else w.contiguous()
+        b_op = w_use.t()
+        backend = (
+            "auto"
+            if (
+                current_platform.is_cuda()
+                and current_platform.is_device_capability_family(120)
+            )
+            else "cutlass"
+        )
+    else:
+        k, n = int(w.shape[0]), int(w.shape[1])
+        w_use = w if w.t().is_contiguous() else w.t().contiguous().t()
+        b_op = w_use
+        backend = (
+            "cutedsl"
+            if isinstance(lk, FlashInferCutedslMxfp8LinearKernel)
+            else "auto"
+        )
+
+    qa = as_quantized_activation(x, lk.input_quant_key())
+    if qa is not None:
+        out_dtype, orig_shape = qa.orig_dtype, qa.orig_shape
+    else:
+        if not isinstance(x, torch.Tensor):
+            return False
+        out_dtype, orig_shape = x.dtype, tuple(x.shape)
+
+    if len(orig_shape) != 2 or out_dtype != torch.bfloat16:
+        return False
+    rows, in_k = int(orig_shape[0]), int(orig_shape[1])
+    if (
+        in_k != k
+        or k < 128
+        or (k % MXFP8_BLOCK_SIZE) != 0
+        or n < 128
+        or tuple(out.shape) != (rows, n)
+        or (rows > 0 and rows <= _sm121_small_m_gemv_max_tokens())
+    ):
+        return False
+    if rows == 0:
+        return True
+
+    if qa is not None:
+        input_mxfp8, input_scale = qa.data, qa.scale
+    else:
+        assert isinstance(x, torch.Tensor)
+        input_mxfp8, input_scale = mxfp8_e4m3_quantize(
+            x.view(-1, k), is_sf_swizzled_layout=True
+        )
+
+    vllm_flashinfer.mm_mxfp8(
+        input_mxfp8,
+        b_op,
+        input_scale,
+        layer.weight_scale,
+        out_dtype=torch.bfloat16,
+        out=out,
+        backend=backend,
+    )
+    return True

@@ -1242,12 +1242,39 @@ class MistralSparseMQAAttention(nn.Module):
             self.indexer(indexer_input)
         return self.attn(query, key, value)
 
+    def oproj_output_cols(self) -> int:
+        from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+            row_parallel_output_cols,
+        )
+
+        return row_parallel_output_cols(self.o_proj)
+
+    def can_write_oproj_into(self, min_rows: int) -> bool:
+        from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+            can_apply_row_parallel_into,
+        )
+
+        return can_apply_row_parallel_into(self.o_proj, min_rows)
+
     def apply_oproj_slice(
         self,
         attn_output: torch.Tensor,
         start: int,
         end: int,
+        *,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Apply `o_proj` on token slice `[start:end]`."""
-        proj, _ = call_row_parallel(self.o_proj, attn_output[start:end])
+        sub = attn_output[start:end]
+        if out is not None:
+            from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+                try_apply_row_parallel_into,
+            )
+
+            if try_apply_row_parallel_into(self.o_proj, sub, out):
+                return out
+        proj, _ = call_row_parallel(self.o_proj, sub)
+        if out is not None:
+            out.copy_(proj)
+            return out
         return proj

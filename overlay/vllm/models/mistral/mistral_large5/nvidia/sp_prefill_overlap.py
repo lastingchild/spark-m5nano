@@ -58,6 +58,8 @@ from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
     sm121_vocab_embed_masked_bf16,
     spark_moe_tma_prefill_enabled,
     spark_prefill_banded_moe_rs_enabled,
+    spark_prefill_moe_peer_first_mixer_enabled,
+    spark_prefill_zerocopy_p2p_tx_enabled,
 )
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
     MistralSparseMQAAttention,
@@ -816,95 +818,153 @@ def _run_own_first_4slot_ffn(
     if post_own0_fn is not None:
         post_own0_fn()
 
-    # Slot 2: join ffn_peer and compute FFN(Peer_0).
+    # Slot 2 & 3: join ffn_peer, compute FFN(Peer_0) directly into DirectMesh TX
+    # when zero-copy reservation applies, and overlap RDMA(Peer_0 -> recv_own_0) with FFN(Peer_1).
     peer_linear = _join_wide_read_peer_p2p(pending_peer_in, part, main_stream)
-    send_peer_0 = ffn_fn(slice_quantized_activation_128(peer_linear, 0, h_peer))
-    if not send_peer_0.is_contiguous():
-        send_peer_0 = send_peer_0.contiguous()
-    send_peer_0.record_stream(comm_stream)
-    rt.ev_p2p_ffn_ready.record(main_stream)
-
-    # Slot 3: overlap P2P(send_peer_0 -> recv_own_0) with FFN(Peer_1).
-    out_cols = int(send_peer_0.shape[1])
+    out_cols = int(own_0.shape[1])
+    out_dtype = own_0.dtype
     s_rows_0 = max(h_own, h_peer)
-    s_rows_1 = max(part.m_local - h_own, part.m_peer - h_peer)
-    use_mesh = _is_direct_mesh_backend(pynccl)
-    with torch.cuda.stream(comm_stream):
-        comm_stream.wait_event(rt.ev_p2p_ffn_ready)
-        if use_mesh and pynccl.can_p2p_exchange_many((send_peer_0,), (s_rows_0,)):
-            (recv_own_0,), wait_fn0 = pynccl.p2p_exchange_many_async(
-                (send_peer_0,),
-                recv_rows=(h_own,),
-                stride_rows=(s_rows_0,),
-                stream=comm_stream,
-            )
-            wait_fn0(comm_stream)
-        elif use_mesh:
-            tmp0 = torch.empty(
-                (h_own + h_peer, out_cols),
-                dtype=send_peer_0.dtype,
-                device=send_peer_0.device,
-            )
-            sz0 = [h_peer, h_own] if part.rank == 0 else [h_own, h_peer]
-            pynccl.all_gatherv_into(tmp0, send_peer_0, sz0, stream=comm_stream)
-            recv_own_0 = tmp0[h_peer:] if part.rank == 0 else tmp0[:h_own]
-        else:
-            recv_own_0 = torch.empty(
-                (h_own, out_cols),
-                dtype=send_peer_0.dtype,
-                device=send_peer_0.device,
-            )
-            pynccl.group_start()
-            pynccl.send(send_peer_0, part.peer)
-            pynccl.recv(recv_own_0, part.peer)
-            pynccl.group_end()
-        rt.ev_p2p_ffn_done.record(comm_stream)
-
-    send_peer_1 = ffn_fn(
-        slice_quantized_activation_128(peer_linear, h_peer, part.m_peer)
-    )
-    if not send_peer_1.is_contiguous():
-        send_peer_1 = send_peer_1.contiguous()
-    send_peer_1.record_stream(comm_stream)
-    rt.ev_p2p_ffn1_ready.record(main_stream)
-
-    # Slot 4: overlap P2P(send_peer_1 -> recv_own_1) with FFN(Own_1) + Own_0 reduction.
+    min_rows_0 = min(h_own, h_peer)
     own_1_rows = part.m_local - h_own
     peer_1_rows = part.m_peer - h_peer
-    with torch.cuda.stream(comm_stream):
-        comm_stream.wait_event(rt.ev_p2p_ffn1_ready)
-        if use_mesh and pynccl.can_p2p_exchange_many((send_peer_1,), (s_rows_1,)):
-            (recv_own_1,), wait_fn1 = pynccl.p2p_exchange_many_async(
-                (send_peer_1,),
-                recv_rows=(own_1_rows,),
-                stride_rows=(s_rows_1,),
-                stream=comm_stream,
+    s_rows_1 = max(own_1_rows, peer_1_rows)
+    min_rows_1 = min(own_1_rows, peer_1_rows)
+    use_mesh = _is_direct_mesh_backend(pynccl)
+    can_reserve_api = (
+        spark_prefill_zerocopy_p2p_tx_enabled()
+        and use_mesh
+        and out_dtype == torch.bfloat16
+        and hasattr(pynccl, "can_reserve_p2p_exchange")
+        and hasattr(pynccl, "reserve_p2p_exchange_views")
+        and hasattr(pynccl, "launch_reserved_p2p_exchange_async")
+        and hasattr(ffn_fn, "can_write_output_into")
+    )
+
+    if (
+        can_reserve_api
+        and ffn_fn.can_write_output_into(min_rows_0)
+        and pynccl.can_reserve_p2p_exchange((s_rows_0,), ((out_cols,),), (out_dtype,))
+    ):
+        (tx_0,), (recv_own_0,), segs_0 = pynccl.reserve_p2p_exchange_views(
+            send_rows=(h_peer,),
+            recv_rows=(h_own,),
+            stride_rows=(s_rows_0,),
+            row_tails=((out_cols,),),
+            dtypes=(out_dtype,),
+        )
+        cast(Any, ffn_fn)(slice_quantized_activation_128(peer_linear, 0, h_peer), out=tx_0)
+        rt.ev_p2p_ffn_ready.record(main_stream)
+        with torch.cuda.stream(comm_stream):
+            comm_stream.wait_event(rt.ev_p2p_ffn_ready)
+            wait_fn0 = pynccl.launch_reserved_p2p_exchange_async(
+                segs_0, stream=comm_stream
+            )
+            wait_fn0(comm_stream)
+            rt.ev_p2p_ffn_done.record(comm_stream)
+    else:
+        send_peer_0 = ffn_fn(slice_quantized_activation_128(peer_linear, 0, h_peer))
+        if not send_peer_0.is_contiguous():
+            send_peer_0 = send_peer_0.contiguous()
+        send_peer_0.record_stream(comm_stream)
+        rt.ev_p2p_ffn_ready.record(main_stream)
+        with torch.cuda.stream(comm_stream):
+            comm_stream.wait_event(rt.ev_p2p_ffn_ready)
+            if use_mesh and pynccl.can_p2p_exchange_many((send_peer_0,), (s_rows_0,)):
+                (recv_own_0,), wait_fn0 = pynccl.p2p_exchange_many_async(
+                    (send_peer_0,),
+                    recv_rows=(h_own,),
+                    stride_rows=(s_rows_0,),
+                    stream=comm_stream,
+                )
+                wait_fn0(comm_stream)
+            elif use_mesh:
+                tmp0 = torch.empty(
+                    (h_own + h_peer, out_cols),
+                    dtype=send_peer_0.dtype,
+                    device=send_peer_0.device,
+                )
+                sz0 = [h_peer, h_own] if part.rank == 0 else [h_own, h_peer]
+                pynccl.all_gatherv_into(tmp0, send_peer_0, sz0, stream=comm_stream)
+                recv_own_0 = tmp0[h_peer:] if part.rank == 0 else tmp0[:h_own]
+            else:
+                recv_own_0 = torch.empty(
+                    (h_own, out_cols),
+                    dtype=send_peer_0.dtype,
+                    device=send_peer_0.device,
+                )
+                pynccl.group_start()
+                pynccl.send(send_peer_0, part.peer)
+                pynccl.recv(recv_own_0, part.peer)
+                pynccl.group_end()
+            rt.ev_p2p_ffn_done.record(comm_stream)
+
+    # Slot 3 & 4: compute FFN(Peer_1) directly into DirectMesh TX when zero-copy
+    # reservation applies, and overlap RDMA(Peer_1 -> recv_own_1) with FFN(Own_1).
+    if (
+        can_reserve_api
+        and ffn_fn.can_write_output_into(min_rows_1)
+        and pynccl.can_reserve_p2p_exchange((s_rows_1,), ((out_cols,),), (out_dtype,))
+    ):
+        (tx_1,), (recv_own_1,), segs_1 = pynccl.reserve_p2p_exchange_views(
+            send_rows=(peer_1_rows,),
+            recv_rows=(own_1_rows,),
+            stride_rows=(s_rows_1,),
+            row_tails=((out_cols,),),
+            dtypes=(out_dtype,),
+        )
+        cast(Any, ffn_fn)(
+            slice_quantized_activation_128(peer_linear, h_peer, part.m_peer), out=tx_1
+        )
+        rt.ev_p2p_ffn1_ready.record(main_stream)
+        with torch.cuda.stream(comm_stream):
+            comm_stream.wait_event(rt.ev_p2p_ffn1_ready)
+            wait_fn1 = pynccl.launch_reserved_p2p_exchange_async(
+                segs_1, stream=comm_stream
             )
             wait_fn1(comm_stream)
-        elif use_mesh:
-            tmp1 = torch.empty(
-                (own_1_rows + peer_1_rows, out_cols),
-                dtype=send_peer_1.dtype,
-                device=send_peer_1.device,
-            )
-            sz1 = (
-                [peer_1_rows, own_1_rows]
-                if part.rank == 0
-                else [own_1_rows, peer_1_rows]
-            )
-            pynccl.all_gatherv_into(tmp1, send_peer_1, sz1, stream=comm_stream)
-            recv_own_1 = tmp1[peer_1_rows:] if part.rank == 0 else tmp1[:own_1_rows]
-        else:
-            recv_own_1 = torch.empty(
-                (own_1_rows, out_cols),
-                dtype=send_peer_1.dtype,
-                device=send_peer_1.device,
-            )
-            pynccl.group_start()
-            pynccl.send(send_peer_1, part.peer)
-            pynccl.recv(recv_own_1, part.peer)
-            pynccl.group_end()
-        rt.ev_p2p_ffn1_done.record(comm_stream)
+            rt.ev_p2p_ffn1_done.record(comm_stream)
+    else:
+        send_peer_1 = ffn_fn(
+            slice_quantized_activation_128(peer_linear, h_peer, part.m_peer)
+        )
+        if not send_peer_1.is_contiguous():
+            send_peer_1 = send_peer_1.contiguous()
+        send_peer_1.record_stream(comm_stream)
+        rt.ev_p2p_ffn1_ready.record(main_stream)
+        with torch.cuda.stream(comm_stream):
+            comm_stream.wait_event(rt.ev_p2p_ffn1_ready)
+            if use_mesh and pynccl.can_p2p_exchange_many((send_peer_1,), (s_rows_1,)):
+                (recv_own_1,), wait_fn1 = pynccl.p2p_exchange_many_async(
+                    (send_peer_1,),
+                    recv_rows=(own_1_rows,),
+                    stride_rows=(s_rows_1,),
+                    stream=comm_stream,
+                )
+                wait_fn1(comm_stream)
+            elif use_mesh:
+                tmp1 = torch.empty(
+                    (own_1_rows + peer_1_rows, out_cols),
+                    dtype=send_peer_1.dtype,
+                    device=send_peer_1.device,
+                )
+                sz1 = (
+                    [peer_1_rows, own_1_rows]
+                    if part.rank == 0
+                    else [own_1_rows, peer_1_rows]
+                )
+                pynccl.all_gatherv_into(tmp1, send_peer_1, sz1, stream=comm_stream)
+                recv_own_1 = tmp1[peer_1_rows:] if part.rank == 0 else tmp1[:own_1_rows]
+            else:
+                recv_own_1 = torch.empty(
+                    (own_1_rows, out_cols),
+                    dtype=send_peer_1.dtype,
+                    device=send_peer_1.device,
+                )
+                pynccl.group_start()
+                pynccl.send(send_peer_1, part.peer)
+                pynccl.recv(recv_own_1, part.peer)
+                pynccl.group_end()
+            rt.ev_p2p_ffn1_done.record(comm_stream)
 
     out_local = torch.empty(
         (part.m_local, out_cols),
@@ -1403,6 +1463,102 @@ def _join_reduce_scatter(
     return pending.own_slice + pending.peer_recv_view
 
 
+def _launch_peer_first_p2p_reduce_scatter(
+    rt: SPPrefillCommRuntime,
+    pynccl: Any,
+    part: SPPartition,
+    compute_slice_fn: Callable[[int, int], torch.Tensor],
+    main_stream: torch.cuda.Stream,
+    ev_ready: torch.cuda.Event,
+    ev_done: torch.cuda.Event,
+    *,
+    compute_slice_into_fn: Callable[[int, int, torch.Tensor], torch.Tensor] | None = None,
+    out_cols: int | None = None,
+) -> PendingReduceScatter:
+    """Compute peer slice first (zero-copy into DirectMesh TX when available) and launch RS."""
+    comm_stream = rt.comm_stream
+    use_mesh = _is_direct_mesh_backend(pynccl)
+    if (
+        spark_prefill_zerocopy_p2p_tx_enabled()
+        and compute_slice_into_fn is not None
+        and out_cols is not None
+        and use_mesh
+        and hasattr(pynccl, "can_reserve_p2p_exchange")
+        and hasattr(pynccl, "reserve_p2p_exchange_views")
+        and hasattr(pynccl, "launch_reserved_p2p_exchange_async")
+        and pynccl.can_reserve_p2p_exchange(
+            (part.m0,), ((int(out_cols),),), (torch.bfloat16,)
+        )
+    ):
+        (tx_peer,), (recv_own,), segs = pynccl.reserve_p2p_exchange_views(
+            send_rows=(part.m_peer,),
+            recv_rows=(part.m_local,),
+            stride_rows=(part.m0,),
+            row_tails=((int(out_cols),),),
+            dtypes=(torch.bfloat16,),
+        )
+        compute_slice_into_fn(part.p_start, part.p_end, tx_peer)
+        ev_ready.record(main_stream)
+        with torch.cuda.stream(comm_stream):
+            comm_stream.wait_event(ev_ready)
+            wait_fn = pynccl.launch_reserved_p2p_exchange_async(
+                segs, stream=comm_stream
+            )
+            wait_fn(comm_stream)
+            ev_done.record(comm_stream)
+    else:
+        send_peer = compute_slice_fn(part.p_start, part.p_end)
+        if not send_peer.is_contiguous():
+            send_peer = send_peer.contiguous()
+        send_peer.record_stream(comm_stream)
+        ev_ready.record(main_stream)
+
+        with torch.cuda.stream(comm_stream):
+            comm_stream.wait_event(ev_ready)
+            if use_mesh and pynccl.can_p2p_exchange_many((send_peer,), (part.m0,)):
+                (recv_own,), wait_fn = pynccl.p2p_exchange_many_async(
+                    (send_peer,),
+                    recv_rows=(part.m_local,),
+                    stride_rows=(part.m0,),
+                    stream=comm_stream,
+                )
+                wait_fn(comm_stream)
+            elif use_mesh:
+                cols = int(send_peer.shape[1])
+                tmp = torch.empty(
+                    (part.num_tokens, cols),
+                    dtype=send_peer.dtype,
+                    device=send_peer.device,
+                )
+                sz = (
+                    [part.m_peer, part.m_local]
+                    if part.rank == 0
+                    else [part.m_local, part.m_peer]
+                )
+                pynccl.all_gatherv_into(tmp, send_peer, sz, stream=comm_stream)
+                recv_own = tmp[part.m_peer :] if part.rank == 0 else tmp[: part.m_local]
+            else:
+                recv_own = torch.empty(
+                    (part.m_local, int(send_peer.shape[1])),
+                    dtype=send_peer.dtype,
+                    device=send_peer.device,
+                )
+                pynccl.group_start()
+                pynccl.send(send_peer, part.peer)
+                pynccl.recv(recv_own, part.peer)
+                pynccl.group_end()
+            ev_done.record(comm_stream)
+
+    own_part = compute_slice_fn(part.r_start, part.r_end)
+    return PendingReduceScatter(
+        local_out=None,
+        own_slice=own_part,
+        peer_recv_view=recv_own,
+        rank=part.rank,
+        ev_done=ev_done,
+    )
+
+
 def _run_peer_first_p2p_reduce_scatter(
     rt: SPPrefillCommRuntime,
     pynccl: Any,
@@ -1411,56 +1567,23 @@ def _run_peer_first_p2p_reduce_scatter(
     main_stream: torch.cuda.Stream,
     ev_ready: torch.cuda.Event,
     ev_done: torch.cuda.Event,
+    *,
+    compute_slice_into_fn: Callable[[int, int, torch.Tensor], torch.Tensor] | None = None,
+    out_cols: int | None = None,
 ) -> torch.Tensor:
     """Compute peer slice first, overlap full-duplex P2P exchange with local slice."""
-    comm_stream = rt.comm_stream
-    send_peer = compute_slice_fn(part.p_start, part.p_end)
-    if not send_peer.is_contiguous():
-        send_peer = send_peer.contiguous()
-    send_peer.record_stream(comm_stream)
-    ev_ready.record(main_stream)
-
-    with torch.cuda.stream(comm_stream):
-        comm_stream.wait_event(ev_ready)
-        if _is_direct_mesh_backend(pynccl) and pynccl.can_p2p_exchange_many(
-            (send_peer,), (part.m0,)
-        ):
-            (recv_own,), wait_fn = pynccl.p2p_exchange_many_async(
-                (send_peer,),
-                recv_rows=(part.m_local,),
-                stride_rows=(part.m0,),
-                stream=comm_stream,
-            )
-            wait_fn(comm_stream)
-        elif _is_direct_mesh_backend(pynccl):
-            out_cols = int(send_peer.shape[1])
-            tmp = torch.empty(
-                (part.num_tokens, out_cols),
-                dtype=send_peer.dtype,
-                device=send_peer.device,
-            )
-            sz = [part.m_peer, part.m_local] if part.rank == 0 else [part.m_local, part.m_peer]
-            pynccl.all_gatherv_into(tmp, send_peer, sz, stream=comm_stream)
-            recv_own = tmp[part.m_peer :] if part.rank == 0 else tmp[: part.m_local]
-        else:
-            recv_own = torch.empty(
-                (part.m_local, int(send_peer.shape[1])),
-                dtype=send_peer.dtype,
-                device=send_peer.device,
-            )
-            pynccl.group_start()
-            pynccl.send(send_peer, part.peer)
-            pynccl.recv(recv_own, part.peer)
-            pynccl.group_end()
-        ev_done.record(comm_stream)
-
-    own_part = compute_slice_fn(part.r_start, part.r_end)
-    main_stream.wait_event(ev_done)
-    recv_own.record_stream(main_stream)
-    if own_part.dtype == torch.bfloat16:
-        s0, s1 = (own_part, recv_own) if part.rank == 0 else (recv_own, own_part)
-        return sm121_tp2_rank_order_sum_bf16(s0, s1)
-    return own_part + recv_own
+    pending = _launch_peer_first_p2p_reduce_scatter(
+        rt,
+        pynccl,
+        part,
+        compute_slice_fn,
+        main_stream,
+        ev_ready,
+        ev_done,
+        compute_slice_into_fn=compute_slice_into_fn,
+        out_cols=out_cols,
+    )
+    return _join_reduce_scatter(pending, main_stream)
 
 
 def _build_sp_residual_streams_from_input_ids(
@@ -1647,7 +1770,7 @@ def _run_mixer_full(
     )
 
 
-def _run_mixer_peer_first(
+def _launch_mixer_peer_first_rs(
     rt: SPPrefillCommRuntime,
     pynccl: Any,
     part: SPPartition,
@@ -1656,8 +1779,11 @@ def _run_mixer_peer_first(
     normed_full: torch.Tensor | None,
     linear_full: torch.Tensor | QuantizedActivation,
     main_stream: torch.cuda.Stream,
+    ev_ready: torch.cuda.Event,
+    ev_done: torch.cuda.Event,
     precomputed_decay_beta: torch.Tensor | None = None,
-) -> torch.Tensor:
+) -> PendingReduceScatter:
+    min_rows = min(part.m_local, part.m_peer)
     if isinstance(layer.self_attn, MistralGDPAttention):
         gdp_attn = layer.self_attn
         hs = _resolve_gdp_hidden_carrier(
@@ -1672,14 +1798,21 @@ def _run_mixer_peer_first(
             qkv_gate_input=linear_full,
             precomputed_decay_beta=precomputed_decay_beta,
         )
-        return _run_peer_first_p2p_reduce_scatter(
+        can_zc = gdp_attn.can_write_oproj_into(min_rows)
+        return _launch_peer_first_p2p_reduce_scatter(
             rt,
             pynccl,
             part,
             lambda s, e: gdp_attn.apply_oproj_slice(core_out, gate, s, e),
             main_stream,
-            rt.ev_p2p_mixer_ready,
-            rt.ev_p2p_mixer_done,
+            ev_ready,
+            ev_done,
+            compute_slice_into_fn=(
+                (lambda s, e, dst: gdp_attn.apply_oproj_slice(core_out, gate, s, e, out=dst))
+                if can_zc
+                else None
+            ),
+            out_cols=gdp_attn.oproj_output_cols() if can_zc else None,
         )
 
     dsa_attn = cast(MistralSparseMQAAttention, layer.self_attn)
@@ -1687,15 +1820,49 @@ def _run_mixer_peer_first(
         linear_full,
         normed_hidden_states=normed_full,
     )
-    return _run_peer_first_p2p_reduce_scatter(
+    can_zc = dsa_attn.can_write_oproj_into(min_rows)
+    return _launch_peer_first_p2p_reduce_scatter(
         rt,
         pynccl,
         part,
         lambda s, e: dsa_attn.apply_oproj_slice(attn_out, s, e),
         main_stream,
+        ev_ready,
+        ev_done,
+        compute_slice_into_fn=(
+            (lambda s, e, dst: dsa_attn.apply_oproj_slice(attn_out, s, e, out=dst))
+            if can_zc
+            else None
+        ),
+        out_cols=dsa_attn.oproj_output_cols() if can_zc else None,
+    )
+
+
+def _run_mixer_peer_first(
+    rt: SPPrefillCommRuntime,
+    pynccl: Any,
+    part: SPPartition,
+    layer: MistralLarge5DecoderLayer,
+    positions: torch.Tensor,
+    normed_full: torch.Tensor | None,
+    linear_full: torch.Tensor | QuantizedActivation,
+    main_stream: torch.cuda.Stream,
+    precomputed_decay_beta: torch.Tensor | None = None,
+) -> torch.Tensor:
+    pending = _launch_mixer_peer_first_rs(
+        rt,
+        pynccl,
+        part,
+        layer,
+        positions,
+        normed_full,
+        linear_full,
+        main_stream,
         rt.ev_p2p_mixer_ready,
         rt.ev_p2p_mixer_done,
+        precomputed_decay_beta=precomputed_decay_beta,
     )
+    return _join_reduce_scatter(pending, main_stream)
 
 
 def forward_sp_prefill_overlap(
@@ -1725,6 +1892,10 @@ def forward_sp_prefill_overlap(
         and part.m1 >= 256
     )
     use_peer_first_mixer = _env_enabled("SPARK_M5_PREFILL_PEER_FIRST_MIXER", "1")
+    use_moe_peer_first_mixer = (
+        use_peer_first_mixer and spark_prefill_moe_peer_first_mixer_enabled()
+    )
+    use_zerocopy_p2p_tx = spark_prefill_zerocopy_p2p_tx_enabled()
     use_local_gdp_db = _env_enabled("SPARK_M5_PREFILL_LOCAL_GDP_DECAY_BETA", "1")
 
     comm_backend_name = "Zero-SM DirectMesh" if _is_direct_mesh_backend(pynccl) else "PyNCCL"
@@ -1737,10 +1908,10 @@ def forward_sp_prefill_overlap(
         spark_moe_tma_prefill_enabled() and spark_prefill_banded_moe_rs_enabled()
     )
     logger.info_once(
-        "ML5 Wave 5B TP=2 M/2 SP WideResidual + 40-block %s overlap active "
+        "ML5 Wave 5C TP=2 M/2 SP WideResidual + 40-block %s overlap active "
         "(min_tokens=%d, first_batch=%d, m0=%d, m1=%d, embed_rs=%s, "
         "banded_tma_moe_rs=%s, own_first_4slot_ffn=%s, local_gdp_db=%s, "
-        "peer_first_mixer=%s).",
+        "peer_first_mixer=%s, moe_peer_first_mixer=%s, zerocopy_p2p_tx=%s).",
         comm_backend_name,
         model._prefill_comm_min_tokens,
         num_tokens,
@@ -1751,6 +1922,8 @@ def forward_sp_prefill_overlap(
         use_own_first_ffn,
         use_local_gdp_db,
         use_peer_first_mixer,
+        use_moe_peer_first_mixer,
+        use_zerocopy_p2p_tx,
     )
 
     # Materialize only this rank's M/2 wide-residual streams (`[m_local, 9216]`).
@@ -1853,22 +2026,37 @@ def forward_sp_prefill_overlap(
                     part,
                     main_stream,
                 )
-                mixer_partial = _run_mixer_full(
-                    layer,
-                    positions,
-                    normed_full,
-                    linear_full,
-                    precomputed_decay_beta=pre_db,
-                )
-                pending_mixer_rs = _launch_reduce_scatter(
-                    rt,
-                    pynccl,
-                    part,
-                    mixer_partial,
-                    main_stream,
-                    rt.ev_rs_mixer_ready,
-                    rt.ev_rs_mixer_done,
-                )
+                if use_moe_peer_first_mixer:
+                    pending_mixer_rs = _launch_mixer_peer_first_rs(
+                        rt,
+                        pynccl,
+                        part,
+                        layer,
+                        positions,
+                        normed_full,
+                        linear_full,
+                        main_stream,
+                        rt.ev_rs_mixer_ready,
+                        rt.ev_rs_mixer_done,
+                        precomputed_decay_beta=pre_db,
+                    )
+                else:
+                    mixer_partial = _run_mixer_full(
+                        layer,
+                        positions,
+                        normed_full,
+                        linear_full,
+                        precomputed_decay_beta=pre_db,
+                    )
+                    pending_mixer_rs = _launch_reduce_scatter(
+                        rt,
+                        pynccl,
+                        part,
+                        mixer_partial,
+                        main_stream,
+                        rt.ev_rs_mixer_ready,
+                        rt.ev_rs_mixer_done,
+                    )
 
                 # Stage 3: Wave 5B TMA 128x256 W1 + 3-band L2-ticket W2 pipelined with
                 # Zero-Copy DirectMesh RDMA (or Wave 5A single-tensor ReduceScatter fallback).
@@ -1980,6 +2168,9 @@ def forward_sp_prefill_overlap(
                         main_stream,
                     )
                     if use_peer_first_ffn:
+                        can_zc_sh = mlp.shared_experts.can_write_output_into(
+                            min(part.m_local, part.m_peer)
+                        )
                         shared_reduced_local = _run_peer_first_p2p_reduce_scatter(
                             rt,
                             pynccl,
@@ -1990,6 +2181,23 @@ def forward_sp_prefill_overlap(
                             main_stream,
                             rt.ev_p2p_ffn_ready,
                             rt.ev_p2p_ffn_done,
+                            compute_slice_into_fn=(
+                                (
+                                    lambda s, e, dst: mlp.shared_experts(
+                                        slice_quantized_activation_128(
+                                            ffn_in_full, s, e
+                                        ),
+                                        out=dst,
+                                    )
+                                )
+                                if can_zc_sh
+                                else None
+                            ),
+                            out_cols=(
+                                int(mlp.shared_experts.w2.output_size)
+                                if can_zc_sh and hasattr(mlp.shared_experts.w2, "output_size")
+                                else None
+                            ),
                         )
                     else:
                         shared_partial = mlp.shared_experts(ffn_in_full)
@@ -2108,6 +2316,9 @@ def forward_sp_prefill_overlap(
                         main_stream,
                     )
                     if use_peer_first_ffn:
+                        can_zc_dn = dense_mlp.can_write_output_into(
+                            min(part.m_local, part.m_peer)
+                        )
                         dense_reduced_local = _run_peer_first_p2p_reduce_scatter(
                             rt,
                             pynccl,
@@ -2118,6 +2329,23 @@ def forward_sp_prefill_overlap(
                             main_stream,
                             rt.ev_p2p_ffn_ready,
                             rt.ev_p2p_ffn_done,
+                            compute_slice_into_fn=(
+                                (
+                                    lambda s, e, dst: dense_mlp(
+                                        slice_quantized_activation_128(
+                                            ffn_in_full, s, e
+                                        ),
+                                        out=dst,
+                                    )
+                                )
+                                if can_zc_dn
+                                else None
+                            ),
+                            out_cols=(
+                                int(dense_mlp.w2.output_size)
+                                if can_zc_dn and hasattr(dense_mlp.w2, "output_size")
+                                else None
+                            ),
                         )
                     else:
                         dense_partial = dense_mlp(ffn_in_full)

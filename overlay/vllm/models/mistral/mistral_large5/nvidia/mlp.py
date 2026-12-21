@@ -100,10 +100,46 @@ class ClampedReLU2FeedForward(nn.Module):
             prefix=f"{prefix}.w2",
         )
 
+    def can_write_output_into(self, min_rows: int) -> bool:
+        from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+            can_apply_row_parallel_into,
+        )
+
+        return can_apply_row_parallel_into(self.w2, min_rows)
+
     def forward(
-        self, hidden_states: torch.Tensor | QuantizedActivation
+        self,
+        hidden_states: torch.Tensor | QuantizedActivation,
+        *,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         x, _ = self.w1(hidden_states)
-        x = torch.ops.vllm.mistral_large5_clamped_relu2(x, self.clamp_scale)
-        x, _ = call_row_parallel(self.w2, x)
-        return x
+        act_in: torch.Tensor | QuantizedActivation | None = None
+        if x.ndim == 2 and int(x.shape[0]) > 8:
+            from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+                _sm121_small_m_gemv_max_tokens,
+                linear_uses_mxfp8_dynamic_input,
+            )
+
+            if int(x.shape[0]) > max(8, _sm121_small_m_gemv_max_tokens()) and (
+                linear_uses_mxfp8_dynamic_input(self.w2)
+            ):
+                from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
+                    sm121_clamped_relu2_mxfp8,
+                )
+
+                act_in = sm121_clamped_relu2_mxfp8(x, self.clamp_scale)
+        if act_in is None:
+            act_in = torch.ops.vllm.mistral_large5_clamped_relu2(x, self.clamp_scale)
+        if out is not None:
+            from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+                try_apply_row_parallel_into,
+            )
+
+            if try_apply_row_parallel_into(self.w2, act_in, out):
+                return out
+        y, _ = call_row_parallel(self.w2, act_in)
+        if out is not None:
+            out.copy_(y)
+            return out
+        return y
