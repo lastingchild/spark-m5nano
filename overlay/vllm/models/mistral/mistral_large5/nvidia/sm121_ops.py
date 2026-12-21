@@ -467,6 +467,28 @@ def ensure_sm121_ops_loaded() -> bool:
         ) -> None:
             return None
 
+    if hasattr(torch.ops.m5nano_sm121, "vocab_embed_masked_bf16"):
+        @torch.library.register_fake("m5nano_sm121::vocab_embed_masked_bf16")
+        def _vocab_embed_masked_bf16_fake(
+            input_ids: torch.Tensor,
+            weight: torch.Tensor,
+            dst: torch.Tensor,
+            vocab_start: int,
+            vocab_end: int,
+            valid_rows: int,
+        ) -> None:
+            return None
+
+    if hasattr(torch.ops.m5nano_sm121, "tp2_rank_order_sum_bf16"):
+        @torch.library.register_fake("m5nano_sm121::tp2_rank_order_sum_bf16")
+        def _tp2_rank_order_sum_bf16_fake(
+            src0: torch.Tensor,
+            src1: torch.Tensor,
+            dst: torch.Tensor,
+            repeat_streams: int = 1,
+        ) -> None:
+            return None
+
     _LOADED = True
     return True
 
@@ -973,3 +995,90 @@ def spark_safeprefix_sync_tier2_enabled() -> bool:
         "off",
         "OFF",
     )
+
+
+def sm121_vocab_embed_masked_bf16(
+    input_ids: torch.Tensor,
+    weight: torch.Tensor,
+    dst: torch.Tensor,
+    vocab_start: int,
+    vocab_end: int,
+    valid_rows: int | None = None,
+) -> torch.Tensor:
+    """Single-launch masked vocab embedding into ``dst`` (zeros non-owned & pad rows)."""
+    v_rows = int(input_ids.shape[0]) if valid_rows is None else int(valid_rows)
+    if (
+        ensure_sm121_ops_loaded()
+        and hasattr(torch.ops.m5nano_sm121, "vocab_embed_masked_bf16")
+        and input_ids.is_cuda
+        and weight.dtype == torch.bfloat16
+        and dst.dtype == torch.bfloat16
+        and (weight.shape[1] & 7) == 0
+    ):
+        ids_1d = input_ids.reshape(-1)
+        if not ids_1d.is_contiguous():
+            ids_1d = ids_1d.contiguous()
+        torch.ops.m5nano_sm121.vocab_embed_masked_bf16(
+            ids_1d, weight, dst, int(vocab_start), int(vocab_end), v_rows
+        )
+        return dst
+
+    out_rows = int(dst.shape[0])
+    if v_rows <= 0:
+        dst.zero_()
+        return dst
+    ids = input_ids.reshape(-1)[:v_rows]
+    mask = (ids < int(vocab_start)) | (ids >= int(vocab_end))
+    local_ids = (ids - int(vocab_start)).masked_fill(mask, 0)
+    emb = F.embedding(local_ids, weight)
+    emb.masked_fill_(mask.unsqueeze(-1), 0)
+    dst[:v_rows].copy_(emb)
+    if v_rows < out_rows:
+        dst[v_rows:].zero_()
+    return dst
+
+
+def sm121_tp2_rank_order_sum_bf16(
+    src0: torch.Tensor,
+    src1: torch.Tensor,
+    dst: torch.Tensor | None = None,
+    *,
+    repeat_streams: int = 1,
+) -> torch.Tensor:
+    """Single-launch strict rank-order FP32 sum ``bf16(float(src0) + float(src1))``."""
+    if repeat_streams not in (1, 3):
+        raise ValueError(f"repeat_streams must be 1 or 3, got {repeat_streams}")
+    rows, cols = int(src0.shape[0]), int(src0.shape[1])
+    if dst is None:
+        dst = torch.empty(
+            (rows, cols * repeat_streams), dtype=torch.bfloat16, device=src0.device
+        )
+    if (
+        ensure_sm121_ops_loaded()
+        and hasattr(torch.ops.m5nano_sm121, "tp2_rank_order_sum_bf16")
+        and src0.is_cuda
+        and src1.is_cuda
+        and dst.is_cuda
+        and src0.dtype == torch.bfloat16
+        and src1.dtype == torch.bfloat16
+        and dst.dtype == torch.bfloat16
+        and src0.dim() == 2
+        and src1.dim() == 2
+        and dst.dim() == 2
+        and src0.stride(1) == 1
+        and src1.stride(1) == 1
+        and dst.stride(1) == 1
+    ):
+        torch.ops.m5nano_sm121.tp2_rank_order_sum_bf16(
+            src0, src1, dst, int(repeat_streams)
+        )
+        return dst
+
+    summed = (src0.to(torch.float32) + src1.to(torch.float32)).to(torch.bfloat16)
+    if repeat_streams == 1:
+        dst.copy_(summed)
+    else:
+        dst[:, :cols].copy_(summed)
+        dst[:, cols : 2 * cols].copy_(summed)
+        dst[:, 2 * cols : 3 * cols].copy_(summed)
+    return dst

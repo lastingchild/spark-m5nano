@@ -108,6 +108,8 @@ for op_name in (
     "mxfp8_small_m_gemv",
     "dsa_indexer_reserve_workspace",
     "dsa_indexer_score_4h_prefill",
+    "vocab_embed_masked_bf16",
+    "tp2_rank_order_sum_bf16",
 ):
     assert hasattr(torch.ops.m5nano_sm121, op_name), f"missing op {op_name}"
 

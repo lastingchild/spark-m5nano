@@ -1222,7 +1222,12 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             dtype=w_local.dtype,
             device=w_local.device,
         )
-        pynccl.all_gather(w_full, w_local)
+        if hasattr(pynccl, "all_gather_into"):
+            pynccl.all_gather_into(w_full, w_local)
+        elif hasattr(pynccl, "direct_mesh") and pynccl.direct_mesh is not None:
+            pynccl.direct_mesh.all_gather_into(w_full, w_local)
+        else:
+            pynccl.all_gather(w_full, w_local)
         object.__setattr__(self, "_tp2_full_decay_beta_weight", w_full)
         return w_full
 

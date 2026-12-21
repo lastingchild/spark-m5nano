@@ -276,10 +276,24 @@ def _resolve_indexer_tp2_pynccl(
     dev_comm = getattr(tp_group, "device_communicator", None)
     if dev_comm is None or getattr(dev_comm, "world_size", 1) != 2:
         return None
+    rank = int(getattr(dev_comm, "rank_in_group", 0))
+    if os.environ.get("SPARK_M5_PREFILL_DIRECT_MESH", "1") not in (
+        "0",
+        "false",
+        "False",
+        "off",
+        "OFF",
+    ):
+        roce_comm = getattr(dev_comm, "b12x_ar_comm", None) or getattr(
+            dev_comm, "roce_ar_comm", None
+        )
+        if roce_comm is not None and not getattr(roce_comm, "disabled", True):
+            mesh = getattr(roce_comm, "direct_mesh", None)
+            if mesh is not None and not getattr(mesh, "failed", True):
+                return mesh, rank, 2
     pynccl = getattr(dev_comm, "pynccl_comm", None)
     if pynccl is None or getattr(pynccl, "disabled", True):
         return None
-    rank = int(getattr(dev_comm, "rank_in_group", 0))
     return pynccl, rank, 2
 
 
@@ -398,24 +412,67 @@ def _run_tp2_sharded_4h_chunks(
                 topk_tokens,
             )
 
-    gathered_topk = torch.empty(
-        (2 * m_pad, topk_tokens),
-        dtype=local_topk_padded.dtype,
-        device=dev,
-    )
     main_stream = torch.cuda.current_stream(dev)
-    if comm_ctx is not None and comm_ctx[0] != main_stream:
-        comm_stream, ev_ready, ev_done = comm_ctx
-        local_topk_padded.record_stream(comm_stream)
-        gathered_topk.record_stream(comm_stream)
-        ev_ready.record(main_stream)
-        with torch.cuda.stream(comm_stream):
-            comm_stream.wait_event(ev_ready)
-            pynccl.all_gather(gathered_topk, local_topk_padded)
-            ev_done.record(comm_stream)
-        main_stream.wait_event(ev_done)
+    use_direct_mesh = hasattr(pynccl, "allgather_many_async") and hasattr(
+        pynccl, "all_gather_into"
+    )
+    if use_direct_mesh:
+        if comm_ctx is not None and comm_ctx[0] != main_stream:
+            comm_stream, ev_ready, ev_done = comm_ctx
+            local_topk_padded.record_stream(comm_stream)
+            ev_ready.record(main_stream)
+            with torch.cuda.stream(comm_stream):
+                comm_stream.wait_event(ev_ready)
+                if pynccl.can_allgather_many((local_topk_padded,)):
+                    (gathered_topk,), wait_fn = pynccl.allgather_many_async(
+                        (local_topk_padded,), stream=comm_stream
+                    )
+                    wait_fn(comm_stream)
+                else:
+                    gathered_topk = torch.empty(
+                        (2 * m_pad, topk_tokens),
+                        dtype=local_topk_padded.dtype,
+                        device=dev,
+                    )
+                    pynccl.all_gather_into(
+                        gathered_topk, local_topk_padded, stream=comm_stream
+                    )
+                ev_done.record(comm_stream)
+            main_stream.wait_event(ev_done)
+            gathered_topk.record_stream(main_stream)
+        else:
+            if pynccl.can_allgather_many((local_topk_padded,)):
+                (gathered_topk,), wait_fn = pynccl.allgather_many_async(
+                    (local_topk_padded,), stream=main_stream
+                )
+                wait_fn(main_stream)
+            else:
+                gathered_topk = torch.empty(
+                    (2 * m_pad, topk_tokens),
+                    dtype=local_topk_padded.dtype,
+                    device=dev,
+                )
+                pynccl.all_gather_into(
+                    gathered_topk, local_topk_padded, stream=main_stream
+                )
     else:
-        pynccl.all_gather(gathered_topk, local_topk_padded)
+        gathered_topk = torch.empty(
+            (2 * m_pad, topk_tokens),
+            dtype=local_topk_padded.dtype,
+            device=dev,
+        )
+        if comm_ctx is not None and comm_ctx[0] != main_stream:
+            comm_stream, ev_ready, ev_done = comm_ctx
+            local_topk_padded.record_stream(comm_stream)
+            gathered_topk.record_stream(comm_stream)
+            ev_ready.record(main_stream)
+            with torch.cuda.stream(comm_stream):
+                comm_stream.wait_event(ev_ready)
+                pynccl.all_gather(gathered_topk, local_topk_padded)
+                ev_done.record(comm_stream)
+            main_stream.wait_event(ev_done)
+        else:
+            pynccl.all_gather(gathered_topk, local_topk_padded)
 
     deinterleaved = (
         gathered_topk.view(2, num_pairs, 64, topk_tokens)

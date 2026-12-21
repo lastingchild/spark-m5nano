@@ -55,6 +55,20 @@ inline bool moe_hybrid_csr_enabled() noexcept {
     return true;
 }
 
+inline bool moe_descending_csr_enabled() noexcept {
+    static const bool enabled = []() noexcept {
+        const char* env = std::getenv("SPARK_M5_MOE_DESCENDING_CSR");
+        if (env == nullptr || env[0] == '\0') return true;
+        if (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 ||
+            std::strcmp(env, "OFF") == 0 || std::strcmp(env, "false") == 0 ||
+            std::strcmp(env, "False") == 0) {
+            return false;
+        }
+        return true;
+    }();
+    return enabled;
+}
+
 inline uint32_t moe_csr_batches() noexcept {
     const char* env = std::getenv("SPARK_M5_MOE_CSR_BATCHES");
     if (env == nullptr || env[0] == '\0') return 1U;
@@ -1526,6 +1540,7 @@ __global__ void sm121_moe_build_hybrid_batched_csr_tiles_kernel(
     uint32_t num_batches,
     uint32_t e_per_batch,
     uint32_t max_128_per_batch,
+    bool descending_order,
     uint32_t* __restrict__ exp_cursor,
     MoeCsrWorkTile* __restrict__ tiles128_base,
     MoeCsrWorkTile* __restrict__ tiles64_base,
@@ -1599,17 +1614,62 @@ __global__ void sm121_moe_build_hybrid_batched_csr_tiles_kernel(
                 MoeCsrWorkTile* out64 = tiles64_base + e_lo;
                 uint32_t n128 = 0U;
                 uint32_t n64 = 0U;
-                for (uint32_t e = e_lo; e < e_hi; ++e) {
-                    const uint32_t c = s_cnt[e];
-                    const uint32_t off = s_off[e];
-                    uint32_t sub = 0U;
-                    while (c - sub > 64U) {
-                        const uint32_t cnt = (c - sub < 128U) ? (c - sub) : 128U;
-                        out128[n128++] = MoeCsrWorkTile{e, off + sub, cnt};
-                        sub += cnt;
+                if (descending_order) {
+                    // 4-bucket m16-quantum Longest-Processing-Time (LPT) ordering:
+                    //   tiles128 buckets: [113..128], [97..112], [81..96], [65..80]
+                    //   tiles64  buckets: [49..64],   [33..48],  [17..32], [1..16]
+                    uint32_t b128[4] = {0U, 0U, 0U, 0U};
+                    uint32_t b64[4] = {0U, 0U, 0U, 0U};
+                    for (uint32_t e = e_lo; e < e_hi; ++e) {
+                        const uint32_t c = s_cnt[e];
+                        uint32_t sub = 0U;
+                        while (c - sub > 64U) {
+                            const uint32_t cnt = (c - sub < 128U) ? (c - sub) : 128U;
+                            ++b128[(128U - cnt) >> 4U];
+                            sub += cnt;
+                        }
+                        if (sub < c) {
+                            ++b64[(64U - (c - sub)) >> 4U];
+                        }
                     }
-                    if (sub < c) {
-                        out64[n64++] = MoeCsrWorkTile{e, off + sub, c - sub};
+                    uint32_t p128[4];
+                    uint32_t p64[4];
+                    p128[0] = 0U;
+                    p64[0] = 0U;
+                    #pragma unroll
+                    for (uint32_t bk = 1U; bk < 4U; ++bk) {
+                        p128[bk] = p128[bk - 1U] + b128[bk - 1U];
+                        p64[bk] = p64[bk - 1U] + b64[bk - 1U];
+                    }
+                    n128 = p128[3] + b128[3];
+                    n64 = p64[3] + b64[3];
+                    for (uint32_t e = e_lo; e < e_hi; ++e) {
+                        const uint32_t c = s_cnt[e];
+                        const uint32_t off = s_off[e];
+                        uint32_t sub = 0U;
+                        while (c - sub > 64U) {
+                            const uint32_t cnt = (c - sub < 128U) ? (c - sub) : 128U;
+                            out128[p128[(128U - cnt) >> 4U]++] = MoeCsrWorkTile{e, off + sub, cnt};
+                            sub += cnt;
+                        }
+                        if (sub < c) {
+                            const uint32_t rem = c - sub;
+                            out64[p64[(64U - rem) >> 4U]++] = MoeCsrWorkTile{e, off + sub, rem};
+                        }
+                    }
+                } else {
+                    for (uint32_t e = e_lo; e < e_hi; ++e) {
+                        const uint32_t c = s_cnt[e];
+                        const uint32_t off = s_off[e];
+                        uint32_t sub = 0U;
+                        while (c - sub > 64U) {
+                            const uint32_t cnt = (c - sub < 128U) ? (c - sub) : 128U;
+                            out128[n128++] = MoeCsrWorkTile{e, off + sub, cnt};
+                            sub += cnt;
+                        }
+                        if (sub < c) {
+                            out64[n64++] = MoeCsrWorkTile{e, off + sub, c - sub};
+                        }
                     }
                 }
                 out_batch_counts[wid] = n128;
@@ -2660,9 +2720,10 @@ void launch_moe_mxfp4_typed(
                 const uint32_t max_b_for_e = std::max<uint32_t>(1U, (E + 31U) / 32U);
                 const uint32_t num_batches = std::min<uint32_t>(req_batches, max_b_for_e);
                 const uint32_t e_per_batch = (E + num_batches - 1U) / num_batches;
-                const uint32_t max_128_per_batch = std::min<uint32_t>(
-                    (total_routes / 65U) + 1U,
-                    (total_routes / 128U) + e_per_batch + 1U
+                const uint64_t active_128_experts_cap =
+                    std::min<uint64_t>(e_per_batch, total_routes / 65U);
+                const uint32_t max_128_per_batch = static_cast<uint32_t>(
+                    (static_cast<uint64_t>(total_routes) + 63ULL * active_128_experts_cap) / 128ULL + 1ULL
                 );
                 MoeCsrWorkTile* tiles128_base = tiles_ptr;
                 MoeCsrWorkTile* tiles64_base = tiles_ptr + static_cast<size_t>(num_batches) * max_128_per_batch;
@@ -2670,6 +2731,7 @@ void launch_moe_mxfp4_typed(
 
                 sm121_moe_build_hybrid_batched_csr_tiles_kernel<<<1, 256, 0, st>>>(
                     exp_counts_ptr, E, num_batches, e_per_batch, max_128_per_batch,
+                    moe_descending_csr_enabled(),
                     exp_cursor_ptr, tiles128_base, tiles64_base, batch_cnt_ptr
                 );
                 sm121_moe_scatter_csr_kernel<IdT><<<(total_routes + 255U) / 256U, 256, 0, st>>>(
@@ -12447,6 +12509,301 @@ void safeprefix_tail_commit_op(
     );
 }
 
+
+// ============================================================================
+// PART 12: Wave 5A Zero-SM DirectMesh Prefill Kernels
+//   1. vocab_embed_masked_bf16: 1-launch 16B-vectorized masked vocab embedding
+//      (replaces 4-kernel mask + subtract + F.embedding + masked_fill_ chain)
+//   2. tp2_rank_order_sum_bf16: 1-launch 16B-vectorized strict rank-order FP32
+//      sum bf16(float(src0) + float(src1)) with optional fused 3-stream
+//      WideResidual broadcast (repeat_streams in {1, 3}) over device/UMA views.
+// ============================================================================
+
+template <typename IdT>
+__global__ void __launch_bounds__(384, 4) sm121_vocab_embed_masked_bf16_kernel(
+    const IdT* __restrict__ input_ids,
+    const uint16_t* __restrict__ weight,
+    uint16_t* __restrict__ dst,
+    int64_t vocab_start,
+    int64_t vocab_end,
+    int64_t valid_rows,
+    int64_t out_rows,
+    int64_t weight_stride_row,
+    int64_t vec8_cols
+) {
+    const int64_t tid = static_cast<int64_t>(threadIdx.x);
+    const uint4 zero4 = make_uint4(0U, 0U, 0U, 0U);
+    for (int64_t r = static_cast<int64_t>(blockIdx.x); r < out_rows; r += static_cast<int64_t>(gridDim.x)) {
+        uint4* dst_row4 = reinterpret_cast<uint4*>(dst + r * (vec8_cols * 8));
+        int64_t tok = -1;
+        if (r < valid_rows) {
+            tok = static_cast<int64_t>(__ldg(input_ids + r));
+        }
+        if (tok >= vocab_start && tok < vocab_end) {
+            const uint4* src_row4 =
+                reinterpret_cast<const uint4*>(weight + (tok - vocab_start) * weight_stride_row);
+            for (int64_t c = tid; c < vec8_cols; c += static_cast<int64_t>(blockDim.x)) {
+                dst_row4[c] = src_row4[c];
+            }
+        } else {
+            for (int64_t c = tid; c < vec8_cols; c += static_cast<int64_t>(blockDim.x)) {
+                dst_row4[c] = zero4;
+            }
+        }
+    }
+}
+
+void vocab_embed_masked_bf16_op(
+    torch::Tensor input_ids,
+    torch::Tensor weight,
+    torch::Tensor dst,
+    int64_t vocab_start,
+    int64_t vocab_end,
+    int64_t valid_rows
+) {
+    TORCH_CHECK(
+        input_ids.is_cuda() && weight.is_cuda() && dst.is_cuda(),
+        "vocab_embed_masked_bf16 tensors must be on CUDA"
+    );
+    TORCH_CHECK(
+        input_ids.is_contiguous() && input_ids.dim() == 1,
+        "vocab_embed_masked_bf16 input_ids must be 1D contiguous"
+    );
+    TORCH_CHECK(
+        weight.scalar_type() == torch::kBFloat16 && dst.scalar_type() == torch::kBFloat16,
+        "vocab_embed_masked_bf16 weight and dst must be bfloat16"
+    );
+    TORCH_CHECK(
+        weight.dim() == 2 && weight.stride(1) == 1 && dst.dim() == 2 && dst.is_contiguous(),
+        "vocab_embed_masked_bf16 expects 2D row-major weight and contiguous 2D dst"
+    );
+    const int64_t cols = weight.size(1);
+    const int64_t out_rows = dst.size(0);
+    TORCH_CHECK(dst.size(1) == cols, "vocab_embed_masked_bf16 dst cols mismatch");
+    TORCH_CHECK((cols & 7) == 0, "vocab_embed_masked_bf16 requires cols divisible by 8");
+    TORCH_CHECK(
+        valid_rows >= 0 && valid_rows <= out_rows && valid_rows <= input_ids.size(0),
+        "vocab_embed_masked_bf16 invalid valid_rows"
+    );
+    TORCH_CHECK(
+        vocab_end >= vocab_start && (vocab_end - vocab_start) <= weight.size(0),
+        "vocab_embed_masked_bf16 vocab shard range exceeds weight rows"
+    );
+    const int64_t weight_stride_row = weight.stride(0);
+    TORCH_CHECK(
+        (weight_stride_row & 7) == 0 &&
+            (reinterpret_cast<uintptr_t>(weight.data_ptr()) & 15ULL) == 0ULL &&
+            (reinterpret_cast<uintptr_t>(dst.data_ptr()) & 15ULL) == 0ULL,
+        "vocab_embed_masked_bf16 requires 16-byte alignment on weight and dst"
+    );
+    if (out_rows == 0 || cols == 0) {
+        return;
+    }
+
+    const int dev = dst.get_device();
+    c10::cuda::CUDAGuard guard(dev);
+    cudaStream_t st = c10::cuda::getCurrentCUDAStream(dev).stream();
+    const int64_t vec8_cols = cols >> 3;
+    const uint32_t threads = (vec8_cols >= 384) ? 384U : 256U;
+    const uint32_t grid = static_cast<uint32_t>(std::min<int64_t>(out_rows, 4096));
+
+    if (input_ids.scalar_type() == torch::kInt32) {
+        sm121_vocab_embed_masked_bf16_kernel<int32_t><<<grid, threads, 0, st>>>(
+            input_ids.data_ptr<int32_t>(),
+            reinterpret_cast<const uint16_t*>(weight.data_ptr()),
+            reinterpret_cast<uint16_t*>(dst.data_ptr()),
+            vocab_start,
+            vocab_end,
+            valid_rows,
+            out_rows,
+            weight_stride_row,
+            vec8_cols
+        );
+    } else if (input_ids.scalar_type() == torch::kInt64) {
+        sm121_vocab_embed_masked_bf16_kernel<int64_t><<<grid, threads, 0, st>>>(
+            input_ids.data_ptr<int64_t>(),
+            reinterpret_cast<const uint16_t*>(weight.data_ptr()),
+            reinterpret_cast<uint16_t*>(dst.data_ptr()),
+            vocab_start,
+            vocab_end,
+            valid_rows,
+            out_rows,
+            weight_stride_row,
+            vec8_cols
+        );
+    } else {
+        TORCH_CHECK(false, "vocab_embed_masked_bf16 input_ids must be int32 or int64");
+    }
+}
+
+M5_DEVICE uint32_t add_bf16x2_rank_order_u32(uint32_t a_u32, uint32_t b_u32) noexcept {
+    const float a_lo = bf16_u16_to_f32(static_cast<uint16_t>(a_u32 & 0xFFFFU));
+    const float a_hi = bf16_u16_to_f32(static_cast<uint16_t>(a_u32 >> 16U));
+    const float b_lo = bf16_u16_to_f32(static_cast<uint16_t>(b_u32 & 0xFFFFU));
+    const float b_hi = bf16_u16_to_f32(static_cast<uint16_t>(b_u32 >> 16U));
+    const uint16_t o_lo = f32_to_bf16_u16(a_lo + b_lo);
+    const uint16_t o_hi = f32_to_bf16_u16(a_hi + b_hi);
+    return static_cast<uint32_t>(o_lo) | (static_cast<uint32_t>(o_hi) << 16U);
+}
+
+template <int kRepeatStreams>
+__global__ void __launch_bounds__(384, 4) sm121_tp2_rank_order_sum_bf16_kernel(
+    const uint16_t* __restrict__ src0,
+    const uint16_t* __restrict__ src1,
+    uint16_t* __restrict__ dst,
+    int64_t rows,
+    int64_t s0_stride_row,
+    int64_t s1_stride_row,
+    int64_t dst_stride_row,
+    int64_t vec8_cols
+) {
+    const int64_t tid = static_cast<int64_t>(threadIdx.x);
+    for (int64_t r = static_cast<int64_t>(blockIdx.x); r < rows; r += static_cast<int64_t>(gridDim.x)) {
+        const uint4* r0 = reinterpret_cast<const uint4*>(src0 + r * s0_stride_row);
+        const uint4* r1 = reinterpret_cast<const uint4*>(src1 + r * s1_stride_row);
+        uint4* d_base = reinterpret_cast<uint4*>(dst + r * dst_stride_row);
+        for (int64_t c = tid; c < vec8_cols; c += static_cast<int64_t>(blockDim.x)) {
+            const uint4 a = r0[c];
+            const uint4 b = r1[c];
+            uint4 out;
+            out.x = add_bf16x2_rank_order_u32(a.x, b.x);
+            out.y = add_bf16x2_rank_order_u32(a.y, b.y);
+            out.z = add_bf16x2_rank_order_u32(a.z, b.z);
+            out.w = add_bf16x2_rank_order_u32(a.w, b.w);
+            d_base[c] = out;
+            if constexpr (kRepeatStreams == 3) {
+                d_base[vec8_cols + c] = out;
+                d_base[2 * vec8_cols + c] = out;
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) sm121_tp2_rank_order_sum_bf16_scalar_kernel(
+    const uint16_t* __restrict__ src0,
+    const uint16_t* __restrict__ src1,
+    uint16_t* __restrict__ dst,
+    int64_t rows,
+    int64_t cols,
+    int64_t s0_stride_row,
+    int64_t s1_stride_row,
+    int64_t dst_stride_row,
+    int repeat_streams
+) {
+    const int64_t total = rows * cols;
+    const int64_t idx0 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t step = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = idx0; idx < total; idx += step) {
+        const int64_t r = idx / cols;
+        const int64_t c = idx - r * cols;
+        const float v0 = bf16_u16_to_f32(src0[r * s0_stride_row + c]);
+        const float v1 = bf16_u16_to_f32(src1[r * s1_stride_row + c]);
+        const uint16_t out = f32_to_bf16_u16(v0 + v1);
+        uint16_t* d_row = dst + r * dst_stride_row;
+        d_row[c] = out;
+        if (repeat_streams == 3) {
+            d_row[cols + c] = out;
+            d_row[2 * cols + c] = out;
+        }
+    }
+}
+
+void tp2_rank_order_sum_bf16_op(
+    torch::Tensor src0,
+    torch::Tensor src1,
+    torch::Tensor dst,
+    int64_t repeat_streams
+) {
+    TORCH_CHECK(
+        src0.is_cuda() && src1.is_cuda() && dst.is_cuda(),
+        "tp2_rank_order_sum_bf16 tensors must be on CUDA"
+    );
+    TORCH_CHECK(
+        src0.scalar_type() == torch::kBFloat16 &&
+            src1.scalar_type() == torch::kBFloat16 &&
+            dst.scalar_type() == torch::kBFloat16,
+        "tp2_rank_order_sum_bf16 requires bfloat16 tensors"
+    );
+    TORCH_CHECK(
+        repeat_streams == 1 || repeat_streams == 3,
+        "tp2_rank_order_sum_bf16 repeat_streams must be 1 or 3"
+    );
+    TORCH_CHECK(
+        src0.dim() == 2 && src1.dim() == 2 && dst.dim() == 2 &&
+            src0.stride(1) == 1 && src1.stride(1) == 1 && dst.stride(1) == 1,
+        "tp2_rank_order_sum_bf16 expects 2D row-contiguous tensors"
+    );
+    const int64_t rows = src0.size(0);
+    const int64_t cols = src0.size(1);
+    TORCH_CHECK(
+        src1.size(0) == rows && src1.size(1) == cols &&
+            dst.size(0) == rows && dst.size(1) == cols * repeat_streams,
+        "tp2_rank_order_sum_bf16 shape mismatch"
+    );
+    if (rows == 0 || cols == 0) {
+        return;
+    }
+
+    const int dev = dst.get_device();
+    c10::cuda::CUDAGuard guard(dev);
+    cudaStream_t st = c10::cuda::getCurrentCUDAStream(dev).stream();
+    const int64_t s0_stride = src0.stride(0);
+    const int64_t s1_stride = src1.stride(0);
+    const int64_t dst_stride = dst.stride(0);
+
+    const bool aligned16 =
+        ((cols & 7) == 0) &&
+        ((s0_stride & 7) == 0) &&
+        ((s1_stride & 7) == 0) &&
+        ((dst_stride & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(src0.data_ptr()) & 15ULL) == 0ULL) &&
+        ((reinterpret_cast<uintptr_t>(src1.data_ptr()) & 15ULL) == 0ULL) &&
+        ((reinterpret_cast<uintptr_t>(dst.data_ptr()) & 15ULL) == 0ULL);
+
+    if (aligned16) {
+        const int64_t vec8_cols = cols >> 3;
+        const uint32_t threads = (vec8_cols >= 384) ? 384U : 256U;
+        const uint32_t grid = static_cast<uint32_t>(std::min<int64_t>(rows, 4096));
+        if (repeat_streams == 3) {
+            sm121_tp2_rank_order_sum_bf16_kernel<3><<<grid, threads, 0, st>>>(
+                reinterpret_cast<const uint16_t*>(src0.data_ptr()),
+                reinterpret_cast<const uint16_t*>(src1.data_ptr()),
+                reinterpret_cast<uint16_t*>(dst.data_ptr()),
+                rows,
+                s0_stride,
+                s1_stride,
+                dst_stride,
+                vec8_cols
+            );
+        } else {
+            sm121_tp2_rank_order_sum_bf16_kernel<1><<<grid, threads, 0, st>>>(
+                reinterpret_cast<const uint16_t*>(src0.data_ptr()),
+                reinterpret_cast<const uint16_t*>(src1.data_ptr()),
+                reinterpret_cast<uint16_t*>(dst.data_ptr()),
+                rows,
+                s0_stride,
+                s1_stride,
+                dst_stride,
+                vec8_cols
+            );
+        }
+    } else {
+        const int64_t total = rows * cols;
+        const uint32_t grid = static_cast<uint32_t>(std::min<int64_t>((total + 255) / 256, 4096));
+        sm121_tp2_rank_order_sum_bf16_scalar_kernel<<<grid, 256, 0, st>>>(
+            reinterpret_cast<const uint16_t*>(src0.data_ptr()),
+            reinterpret_cast<const uint16_t*>(src1.data_ptr()),
+            reinterpret_cast<uint16_t*>(dst.data_ptr()),
+            rows,
+            cols,
+            s0_stride,
+            s1_stride,
+            dst_stride,
+            static_cast<int>(repeat_streams)
+        );
+    }
+}
+
 } // namespace
 } // namespace spark_m5nano
 
@@ -12561,6 +12918,12 @@ TORCH_LIBRARY(m5nano_sm121, m) {
     m.def(
         "safeprefix_tail_commit(Tensor(a!) sampled_out, Tensor num_sampled_out, Tensor gathered_gumbel) -> ()"
     );
+    m.def(
+        "vocab_embed_masked_bf16(Tensor input_ids, Tensor weight, Tensor(a!) dst, int vocab_start, int vocab_end, int valid_rows) -> ()"
+    );
+    m.def(
+        "tp2_rank_order_sum_bf16(Tensor src0, Tensor src1, Tensor(a!) dst, int repeat_streams=1) -> ()"
+    );
 }
 
 TORCH_LIBRARY_IMPL(m5nano_sm121, CUDA, m) {
@@ -12590,4 +12953,6 @@ TORCH_LIBRARY_IMPL(m5nano_sm121, CUDA, m) {
     m.impl("safeprefix_tail_draft_prob", &spark_m5nano::safeprefix_tail_draft_prob_op);
     m.impl("safeprefix_tail_verify_gumbel", &spark_m5nano::safeprefix_tail_verify_gumbel_op);
     m.impl("safeprefix_tail_commit", &spark_m5nano::safeprefix_tail_commit_op);
+    m.impl("vocab_embed_masked_bf16", &spark_m5nano::vocab_embed_masked_bf16_op);
+    m.impl("tp2_rank_order_sum_bf16", &spark_m5nano::tp2_rank_order_sum_bf16_op);
 }

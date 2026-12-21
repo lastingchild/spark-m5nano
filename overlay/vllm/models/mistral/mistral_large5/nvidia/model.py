@@ -102,6 +102,7 @@ from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
 )
 from vllm.models.mistral.mistral_large5.nvidia.sp_prefill_overlap import (
     SPPrefillCommRuntime,
+    can_run_sp_embed_reduce_scatter,
     can_run_sp_prefill_overlap,
     forward_sp_prefill_overlap,
 )
@@ -883,17 +884,22 @@ class MistralLarge5DecoderLayer(nn.Module):
         """
         tp_group = get_tp_group()
         dev_comm = getattr(tp_group, "device_communicator", None)
-        pynccl = getattr(dev_comm, "pynccl_comm", None)
-        if (
-            dev_comm is not None
-            and getattr(dev_comm, "world_size", 1) > 1
-            and pynccl is not None
-            and not getattr(pynccl, "disabled", True)
-        ):
-            src = tensor if tensor.is_contiguous() else tensor.contiguous()
-            out = pynccl.all_reduce(src)
-            if out is not None:
-                return out
+        if dev_comm is not None and getattr(dev_comm, "world_size", 1) > 1:
+            roce_comm = getattr(dev_comm, "b12x_ar_comm", None) or getattr(
+                dev_comm, "roce_ar_comm", None
+            )
+            if roce_comm is not None and not getattr(roce_comm, "disabled", True):
+                mesh = getattr(roce_comm, "direct_mesh", None)
+                if mesh is not None and not getattr(mesh, "failed", True):
+                    out = tensor.contiguous().clone()
+                    mesh.all_reduce_into(out, stream=torch.cuda.current_stream())
+                    return out
+            pynccl = getattr(dev_comm, "pynccl_comm", None)
+            if pynccl is not None and not getattr(pynccl, "disabled", True):
+                src = tensor if tensor.is_contiguous() else tensor.contiguous()
+                out = pynccl.all_reduce(src)
+                if out is not None:
+                    return out
         return tensor_model_parallel_all_reduce(tensor)
 
     def _uses_prefill_comm_overlap(
@@ -1394,6 +1400,16 @@ class MistralLarge5Model(nn.Module):
     ) -> torch.Tensor | IntermediateTensors:
         num_tokens = int(positions.shape[-1])
         if get_pp_group().is_first_rank:
+            if (
+                inputs_embeds is None
+                and not self.residual_in_fp32
+                and can_run_sp_prefill_overlap(self, num_tokens)
+                and can_run_sp_embed_reduce_scatter(self)
+            ):
+                assert input_ids is not None
+                return forward_sp_prefill_overlap(
+                    self, positions, None, input_ids=input_ids
+                )
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
             else:

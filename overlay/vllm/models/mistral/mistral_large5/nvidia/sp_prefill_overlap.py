@@ -50,6 +50,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dyna
 from vllm.models.mistral.mistral_large5.nvidia.gdp import MistralGDPAttention
 from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral_large5.nvidia.moe import MistralLatentMoE
+from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
+    sm121_tp2_rank_order_sum_bf16,
+    sm121_vocab_embed_masked_bf16,
+)
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
     MistralSparseMQAAttention,
 )
@@ -164,7 +168,10 @@ class PendingRoutedGather(NamedTuple):
 
 
 class PendingReduceScatter(NamedTuple):
-    local_out: torch.Tensor
+    local_out: torch.Tensor | None
+    own_slice: torch.Tensor | None
+    peer_recv_view: torch.Tensor | None
+    rank: int
     ev_done: torch.cuda.Event
 
 
@@ -191,6 +198,14 @@ class SPPrefillCommRuntime:
         self.ev_p2p_mixer_done = torch.cuda.Event()
 
 
+def _is_direct_mesh_backend(comm: Any) -> bool:
+    return (
+        hasattr(comm, "allgather_many_async")
+        and hasattr(comm, "p2p_exchange_many_async")
+        and hasattr(comm, "all_gather_into")
+    )
+
+
 def _resolve_tp2_pynccl(
     override_comm: tuple[Any, int, int] | None = None,
 ) -> tuple[Any, int, int] | None:
@@ -200,11 +215,38 @@ def _resolve_tp2_pynccl(
     dev_comm = getattr(tp_group, "device_communicator", None)
     if dev_comm is None or getattr(dev_comm, "world_size", 1) != 2:
         return None
+    rank = int(getattr(dev_comm, "rank_in_group", 0))
+    if _env_enabled("SPARK_M5_PREFILL_DIRECT_MESH", "1"):
+        roce_comm = getattr(dev_comm, "b12x_ar_comm", None) or getattr(
+            dev_comm, "roce_ar_comm", None
+        )
+        if roce_comm is not None and not getattr(roce_comm, "disabled", True):
+            mesh = getattr(roce_comm, "direct_mesh", None)
+            if mesh is not None and not getattr(mesh, "failed", True):
+                return mesh, rank, 2
     pynccl = getattr(dev_comm, "pynccl_comm", None)
     if pynccl is None or getattr(pynccl, "disabled", True):
         return None
-    rank = int(getattr(dev_comm, "rank_in_group", 0))
     return pynccl, rank, 2
+
+
+def can_run_sp_embed_reduce_scatter(model: MistralLarge5Model) -> bool:
+    """Return True when 4-band Zero-SM embed_tokens ReduceScatter applies."""
+    if not _env_enabled("SPARK_M5_PREFILL_EMBED_RS", "1"):
+        return False
+    embed = getattr(model, "embed_tokens", None)
+    si = getattr(embed, "shard_indices", None)
+    w = getattr(embed, "weight", None)
+    return (
+        si is not None
+        and isinstance(w, torch.Tensor)
+        and w.is_cuda
+        and w.dtype == torch.bfloat16
+        and w.dim() == 2
+        and (int(w.shape[1]) & 7) == 0
+        and int(si.num_org_vocab_padding) == 0
+        and int(si.num_added_elements) == 0
+    )
 
 
 def can_run_sp_prefill_overlap(
@@ -344,47 +386,116 @@ def _launch_wide_read_gather(
 
     with torch.cuda.stream(comm_stream):
         comm_stream.wait_event(ev_ready)
-        if has_normed:
-            assert normed_src is not None
-            normed_full = torch.empty(
-                (part.num_tokens, hidden_size),
-                dtype=normed_src.dtype,
-                device=normed_src.device,
-            )
-        if has_quant:
-            assert q_src is not None and sc_src is not None
-            sc_total, sc_sizes = part.scale_sizes(hidden_size)
-            q_full = torch.empty(
-                (part.num_tokens, hidden_size),
-                dtype=q_src.dtype,
-                device=q_src.device,
-            )
-            sc_full = torch.empty(
-                (sc_total,),
-                dtype=sc_src.dtype,
-                device=sc_src.device,
-            )
+        if _is_direct_mesh_backend(pynccl):
+            ag_srcs: list[torch.Tensor] = []
+            ag_outs: list[int] = []
+            ag_strides: list[int] = []
+            ag_kinds: list[str] = []
+            if has_normed:
+                assert normed_src is not None
+                ag_srcs.append(normed_src)
+                ag_outs.append(part.num_tokens)
+                ag_strides.append(part.m0)
+                ag_kinds.append("normed")
+            if has_quant:
+                assert q_src is not None and sc_src is not None
+                sc_total, _ = part.scale_sizes(hidden_size)
+                sc_stride = part.m0 * (hidden_size // 32)
+                ag_srcs.extend((q_src, sc_src))
+                ag_outs.extend((part.num_tokens, sc_total))
+                ag_strides.extend((part.m0, sc_stride))
+                ag_kinds.extend(("q", "sc"))
+            if db_both_src is not None:
+                ag_srcs.append(db_both_src)
+                ag_outs.append(part.num_tokens)
+                ag_strides.append(part.m0)
+                ag_kinds.append("db")
+            if pynccl.can_allgather_many(
+                ag_srcs, padded_rows=ag_outs, stride_rows=ag_strides
+            ):
+                views, wait_fn = pynccl.allgather_many_async(
+                    ag_srcs,
+                    out_rows=ag_outs,
+                    stride_rows=ag_strides,
+                    stream=comm_stream,
+                )
+                wait_fn(comm_stream)
+            else:
+                views_list: list[torch.Tensor] = []
+                for src_t, out_r, kind in zip(ag_srcs, ag_outs, ag_kinds):
+                    dst_t = torch.empty(
+                        (out_r, *src_t.shape[1:]),
+                        dtype=src_t.dtype,
+                        device=src_t.device,
+                    )
+                    if kind == "sc":
+                        _, sc_sz = part.scale_sizes(hidden_size)
+                        sz = sc_sz
+                    else:
+                        sz = part.row_sizes
+                    if sz is None:
+                        pynccl.all_gather_into(dst_t, src_t, stream=comm_stream)
+                    else:
+                        pynccl.all_gatherv_into(
+                            dst_t, src_t, sz, stream=comm_stream
+                        )
+                    views_list.append(dst_t)
+                views = tuple(views_list)
+            for kind, view_t in zip(ag_kinds, views):
+                if kind == "normed":
+                    normed_full = view_t
+                elif kind == "q":
+                    q_full = view_t
+                elif kind == "sc":
+                    sc_full = view_t
+                else:
+                    db_both_full = view_t
         else:
-            sc_sizes = None
-        if db_both_src is not None:
-            db_both_full = torch.empty(
-                (part.num_tokens, int(db_both_src.shape[1])),
-                dtype=db_both_src.dtype,
-                device=db_both_src.device,
-            )
+            if has_normed:
+                assert normed_src is not None
+                normed_full = torch.empty(
+                    (part.num_tokens, hidden_size),
+                    dtype=normed_src.dtype,
+                    device=normed_src.device,
+                )
+            if has_quant:
+                assert q_src is not None and sc_src is not None
+                sc_total, sc_sizes = part.scale_sizes(hidden_size)
+                q_full = torch.empty(
+                    (part.num_tokens, hidden_size),
+                    dtype=q_src.dtype,
+                    device=q_src.device,
+                )
+                sc_full = torch.empty(
+                    (sc_total,),
+                    dtype=sc_src.dtype,
+                    device=sc_src.device,
+                )
+            else:
+                sc_sizes = None
+            if db_both_src is not None:
+                db_both_full = torch.empty(
+                    (part.num_tokens, int(db_both_src.shape[1])),
+                    dtype=db_both_src.dtype,
+                    device=db_both_src.device,
+                )
 
-        if num_transfers > 1:
-            pynccl.group_start()
-        if normed_full is not None and normed_src is not None:
-            _pynccl_all_gather_into(pynccl, normed_full, normed_src, part.row_sizes)
-        if q_full is not None and q_src is not None:
-            _pynccl_all_gather_into(pynccl, q_full, q_src, part.row_sizes)
-        if sc_full is not None and sc_src is not None:
-            _pynccl_all_gather_into(pynccl, sc_full, sc_src, sc_sizes)
-        if db_both_full is not None and db_both_src is not None:
-            _pynccl_all_gather_into(pynccl, db_both_full, db_both_src, part.row_sizes)
-        if num_transfers > 1:
-            pynccl.group_end()
+            if num_transfers > 1:
+                pynccl.group_start()
+            if normed_full is not None and normed_src is not None:
+                _pynccl_all_gather_into(
+                    pynccl, normed_full, normed_src, part.row_sizes
+                )
+            if q_full is not None and q_src is not None:
+                _pynccl_all_gather_into(pynccl, q_full, q_src, part.row_sizes)
+            if sc_full is not None and sc_src is not None:
+                _pynccl_all_gather_into(pynccl, sc_full, sc_src, sc_sizes)
+            if db_both_full is not None and db_both_src is not None:
+                _pynccl_all_gather_into(
+                    pynccl, db_both_full, db_both_src, part.row_sizes
+                )
+            if num_transfers > 1:
+                pynccl.group_end()
         ev_done.record(comm_stream)
 
     return PendingWideGather(
@@ -506,7 +617,77 @@ def _launch_wide_read_peer_p2p(
 
     with torch.cuda.stream(comm_stream):
         comm_stream.wait_event(ev_ready)
-        if has_quant:
+        if _is_direct_mesh_backend(pynccl):
+            if has_quant:
+                assert q_src is not None and sc_src is not None
+                groups = hidden_size // 32
+                sc_peer_len = ((part.m_peer + 127) // 128) * 128 * groups
+                sc_stride = part.m0 * groups
+                if pynccl.can_p2p_exchange_many(
+                    (q_src, sc_src), (part.m0, sc_stride)
+                ):
+                    (q_peer, sc_peer), wait_fn = pynccl.p2p_exchange_many_async(
+                        (q_src, sc_src),
+                        recv_rows=(part.m_peer, sc_peer_len),
+                        stride_rows=(part.m0, sc_stride),
+                        stream=comm_stream,
+                    )
+                    wait_fn(comm_stream)
+                else:
+                    q_full = torch.empty(
+                        (part.num_tokens, hidden_size),
+                        dtype=q_src.dtype,
+                        device=q_src.device,
+                    )
+                    sc_total, sc_sz = part.scale_sizes(hidden_size)
+                    sc_full = torch.empty(
+                        (sc_total,), dtype=sc_src.dtype, device=sc_src.device
+                    )
+                    if part.row_sizes is None:
+                        pynccl.all_gather_into(q_full, q_src, stream=comm_stream)
+                    else:
+                        pynccl.all_gatherv_into(
+                            q_full, q_src, part.row_sizes, stream=comm_stream
+                        )
+                    if sc_sz is None:
+                        pynccl.all_gather_into(sc_full, sc_src, stream=comm_stream)
+                    else:
+                        pynccl.all_gatherv_into(
+                            sc_full, sc_src, sc_sz, stream=comm_stream
+                        )
+                    q_peer = q_full[part.p_start : part.p_end]
+                    sc0 = part.m0 * groups
+                    sc_peer = (
+                        sc_full[sc0 : sc0 + sc_peer_len]
+                        if part.rank == 0
+                        else sc_full[:sc0]
+                    )
+            else:
+                assert normed_src is not None
+                if pynccl.can_p2p_exchange_many((normed_src,), (part.m0,)):
+                    (normed_peer,), wait_fn = pynccl.p2p_exchange_many_async(
+                        (normed_src,),
+                        recv_rows=(part.m_peer,),
+                        stride_rows=(part.m0,),
+                        stream=comm_stream,
+                    )
+                    wait_fn(comm_stream)
+                else:
+                    n_full = torch.empty(
+                        (part.num_tokens, hidden_size),
+                        dtype=normed_src.dtype,
+                        device=normed_src.device,
+                    )
+                    if part.row_sizes is None:
+                        pynccl.all_gather_into(
+                            n_full, normed_src, stream=comm_stream
+                        )
+                    else:
+                        pynccl.all_gatherv_into(
+                            n_full, normed_src, part.row_sizes, stream=comm_stream
+                        )
+                    normed_peer = n_full[part.p_start : part.p_end]
+        elif has_quant:
             assert q_src is not None and sc_src is not None
             groups = hidden_size // 32
             sc_peer_len = ((part.m_peer + 127) // 128) * 128 * groups
@@ -619,17 +800,38 @@ def _run_own_first_4slot_ffn(
 
     # Slot 3: overlap P2P(send_peer_0 -> recv_own_0) with FFN(Peer_1).
     out_cols = int(send_peer_0.shape[1])
+    s_rows_0 = max(h_own, h_peer)
+    s_rows_1 = max(part.m_local - h_own, part.m_peer - h_peer)
+    use_mesh = _is_direct_mesh_backend(pynccl)
     with torch.cuda.stream(comm_stream):
         comm_stream.wait_event(rt.ev_p2p_ffn_ready)
-        recv_own_0 = torch.empty(
-            (h_own, out_cols),
-            dtype=send_peer_0.dtype,
-            device=send_peer_0.device,
-        )
-        pynccl.group_start()
-        pynccl.send(send_peer_0, part.peer)
-        pynccl.recv(recv_own_0, part.peer)
-        pynccl.group_end()
+        if use_mesh and pynccl.can_p2p_exchange_many((send_peer_0,), (s_rows_0,)):
+            (recv_own_0,), wait_fn0 = pynccl.p2p_exchange_many_async(
+                (send_peer_0,),
+                recv_rows=(h_own,),
+                stride_rows=(s_rows_0,),
+                stream=comm_stream,
+            )
+            wait_fn0(comm_stream)
+        elif use_mesh:
+            tmp0 = torch.empty(
+                (h_own + h_peer, out_cols),
+                dtype=send_peer_0.dtype,
+                device=send_peer_0.device,
+            )
+            sz0 = [h_peer, h_own] if part.rank == 0 else [h_own, h_peer]
+            pynccl.all_gatherv_into(tmp0, send_peer_0, sz0, stream=comm_stream)
+            recv_own_0 = tmp0[h_peer:] if part.rank == 0 else tmp0[:h_own]
+        else:
+            recv_own_0 = torch.empty(
+                (h_own, out_cols),
+                dtype=send_peer_0.dtype,
+                device=send_peer_0.device,
+            )
+            pynccl.group_start()
+            pynccl.send(send_peer_0, part.peer)
+            pynccl.recv(recv_own_0, part.peer)
+            pynccl.group_end()
         rt.ev_p2p_ffn_done.record(comm_stream)
 
     send_peer_1 = ffn_fn(
@@ -641,17 +843,41 @@ def _run_own_first_4slot_ffn(
     rt.ev_p2p_ffn1_ready.record(main_stream)
 
     # Slot 4: overlap P2P(send_peer_1 -> recv_own_1) with FFN(Own_1) + Own_0 reduction.
+    own_1_rows = part.m_local - h_own
+    peer_1_rows = part.m_peer - h_peer
     with torch.cuda.stream(comm_stream):
         comm_stream.wait_event(rt.ev_p2p_ffn1_ready)
-        recv_own_1 = torch.empty(
-            (part.m_local - h_own, out_cols),
-            dtype=send_peer_1.dtype,
-            device=send_peer_1.device,
-        )
-        pynccl.group_start()
-        pynccl.send(send_peer_1, part.peer)
-        pynccl.recv(recv_own_1, part.peer)
-        pynccl.group_end()
+        if use_mesh and pynccl.can_p2p_exchange_many((send_peer_1,), (s_rows_1,)):
+            (recv_own_1,), wait_fn1 = pynccl.p2p_exchange_many_async(
+                (send_peer_1,),
+                recv_rows=(own_1_rows,),
+                stride_rows=(s_rows_1,),
+                stream=comm_stream,
+            )
+            wait_fn1(comm_stream)
+        elif use_mesh:
+            tmp1 = torch.empty(
+                (own_1_rows + peer_1_rows, out_cols),
+                dtype=send_peer_1.dtype,
+                device=send_peer_1.device,
+            )
+            sz1 = (
+                [peer_1_rows, own_1_rows]
+                if part.rank == 0
+                else [own_1_rows, peer_1_rows]
+            )
+            pynccl.all_gatherv_into(tmp1, send_peer_1, sz1, stream=comm_stream)
+            recv_own_1 = tmp1[peer_1_rows:] if part.rank == 0 else tmp1[:own_1_rows]
+        else:
+            recv_own_1 = torch.empty(
+                (own_1_rows, out_cols),
+                dtype=send_peer_1.dtype,
+                device=send_peer_1.device,
+            )
+            pynccl.group_start()
+            pynccl.send(send_peer_1, part.peer)
+            pynccl.recv(recv_own_1, part.peer)
+            pynccl.group_end()
         rt.ev_p2p_ffn1_done.record(comm_stream)
 
     out_local = torch.empty(
@@ -663,11 +889,19 @@ def _run_own_first_4slot_ffn(
 
     main_stream.wait_event(rt.ev_p2p_ffn_done)
     recv_own_0.record_stream(main_stream)
-    torch.add(own_0, recv_own_0, out=out_local[:h_own])
+    if own_0.dtype == torch.bfloat16:
+        s0_a, s1_a = (own_0, recv_own_0) if part.rank == 0 else (recv_own_0, own_0)
+        sm121_tp2_rank_order_sum_bf16(s0_a, s1_a, out_local[:h_own])
+    else:
+        torch.add(own_0, recv_own_0, out=out_local[:h_own])
 
     main_stream.wait_event(rt.ev_p2p_ffn1_done)
     recv_own_1.record_stream(main_stream)
-    torch.add(own_1, recv_own_1, out=out_local[h_own:])
+    if own_1.dtype == torch.bfloat16:
+        s0_b, s1_b = (own_1, recv_own_1) if part.rank == 0 else (recv_own_1, own_1)
+        sm121_tp2_rank_order_sum_bf16(s0_b, s1_b, out_local[h_own:])
+    else:
+        torch.add(own_1, recv_own_1, out=out_local[h_own:])
     return out_local
 
 
@@ -704,30 +938,74 @@ def _launch_routed_prologue_gather(
         rt.ev_ag_routed_ready.record(main_stream)
         with torch.cuda.stream(comm_stream):
             comm_stream.wait_event(rt.ev_ag_routed_ready)
-            routed_in_full = torch.empty(
-                (part.num_tokens, int(routed_in_local.shape[1])),
-                dtype=routed_in_local.dtype,
-                device=routed_in_local.device,
-            )
-            topk_w_full = torch.empty(
-                (part.num_tokens, int(topk_w_local.shape[1])),
-                dtype=topk_w_local.dtype,
-                device=topk_w_local.device,
-            )
-            topk_id_full = torch.empty(
-                (part.num_tokens, int(topk_id_local.shape[1])),
-                dtype=topk_id_local.dtype,
-                device=topk_id_local.device,
-            )
-            pynccl.group_start()
-            _pynccl_all_gather_into(
-                pynccl, routed_in_full, routed_in_local, part.row_sizes
-            )
-            _pynccl_all_gather_into(pynccl, topk_w_full, topk_w_local, part.row_sizes)
-            _pynccl_all_gather_into(
-                pynccl, topk_id_full, topk_id_local, part.row_sizes
-            )
-            pynccl.group_end()
+            if _is_direct_mesh_backend(pynccl) and pynccl.can_allgather_many(
+                (routed_in_local, topk_w_local, topk_id_local),
+                padded_rows=(part.num_tokens, part.num_tokens, part.num_tokens),
+                stride_rows=(part.m0, part.m0, part.m0),
+            ):
+                (routed_in_full, topk_w_full, topk_id_full), wait_fn = (
+                    pynccl.allgather_many_async(
+                        (routed_in_local, topk_w_local, topk_id_local),
+                        out_rows=(part.num_tokens, part.num_tokens, part.num_tokens),
+                        stride_rows=(part.m0, part.m0, part.m0),
+                        stream=comm_stream,
+                    )
+                )
+                wait_fn(comm_stream)
+            elif _is_direct_mesh_backend(pynccl):
+                routed_in_full = torch.empty(
+                    (part.num_tokens, int(routed_in_local.shape[1])),
+                    dtype=routed_in_local.dtype,
+                    device=routed_in_local.device,
+                )
+                topk_w_full = torch.empty(
+                    (part.num_tokens, int(topk_w_local.shape[1])),
+                    dtype=topk_w_local.dtype,
+                    device=topk_w_local.device,
+                )
+                topk_id_full = torch.empty(
+                    (part.num_tokens, int(topk_id_local.shape[1])),
+                    dtype=topk_id_local.dtype,
+                    device=topk_id_local.device,
+                )
+                for dst_t, src_t in (
+                    (routed_in_full, routed_in_local),
+                    (topk_w_full, topk_w_local),
+                    (topk_id_full, topk_id_local),
+                ):
+                    if part.row_sizes is None:
+                        pynccl.all_gather_into(dst_t, src_t, stream=comm_stream)
+                    else:
+                        pynccl.all_gatherv_into(
+                            dst_t, src_t, part.row_sizes, stream=comm_stream
+                        )
+            else:
+                routed_in_full = torch.empty(
+                    (part.num_tokens, int(routed_in_local.shape[1])),
+                    dtype=routed_in_local.dtype,
+                    device=routed_in_local.device,
+                )
+                topk_w_full = torch.empty(
+                    (part.num_tokens, int(topk_w_local.shape[1])),
+                    dtype=topk_w_local.dtype,
+                    device=topk_w_local.device,
+                )
+                topk_id_full = torch.empty(
+                    (part.num_tokens, int(topk_id_local.shape[1])),
+                    dtype=topk_id_local.dtype,
+                    device=topk_id_local.device,
+                )
+                pynccl.group_start()
+                _pynccl_all_gather_into(
+                    pynccl, routed_in_full, routed_in_local, part.row_sizes
+                )
+                _pynccl_all_gather_into(
+                    pynccl, topk_w_full, topk_w_local, part.row_sizes
+                )
+                _pynccl_all_gather_into(
+                    pynccl, topk_id_full, topk_id_local, part.row_sizes
+                )
+                pynccl.group_end()
             rt.ev_ag_routed_done.record(comm_stream)
 
         return PendingRoutedGather(
@@ -744,22 +1022,58 @@ def _launch_routed_prologue_gather(
     rt.ev_ag_routed_ready.record(main_stream)
     with torch.cuda.stream(comm_stream):
         comm_stream.wait_event(rt.ev_ag_routed_ready)
-        routed_in_full = torch.empty(
-            (part.num_tokens, int(routed_in_local.shape[1])),
-            dtype=routed_in_local.dtype,
-            device=routed_in_local.device,
-        )
-        logits_full = torch.empty(
-            (part.num_tokens, int(router_logits_local.shape[1])),
-            dtype=router_logits_local.dtype,
-            device=router_logits_local.device,
-        )
-        pynccl.group_start()
-        _pynccl_all_gather_into(pynccl, routed_in_full, routed_in_local, part.row_sizes)
-        _pynccl_all_gather_into(
-            pynccl, logits_full, router_logits_local, part.row_sizes
-        )
-        pynccl.group_end()
+        if _is_direct_mesh_backend(pynccl) and pynccl.can_allgather_many(
+            (routed_in_local, router_logits_local),
+            padded_rows=(part.num_tokens, part.num_tokens),
+            stride_rows=(part.m0, part.m0),
+        ):
+            (routed_in_full, logits_full), wait_fn = pynccl.allgather_many_async(
+                (routed_in_local, router_logits_local),
+                out_rows=(part.num_tokens, part.num_tokens),
+                stride_rows=(part.m0, part.m0),
+                stream=comm_stream,
+            )
+            wait_fn(comm_stream)
+        elif _is_direct_mesh_backend(pynccl):
+            routed_in_full = torch.empty(
+                (part.num_tokens, int(routed_in_local.shape[1])),
+                dtype=routed_in_local.dtype,
+                device=routed_in_local.device,
+            )
+            logits_full = torch.empty(
+                (part.num_tokens, int(router_logits_local.shape[1])),
+                dtype=router_logits_local.dtype,
+                device=router_logits_local.device,
+            )
+            for dst_t, src_t in (
+                (routed_in_full, routed_in_local),
+                (logits_full, router_logits_local),
+            ):
+                if part.row_sizes is None:
+                    pynccl.all_gather_into(dst_t, src_t, stream=comm_stream)
+                else:
+                    pynccl.all_gatherv_into(
+                        dst_t, src_t, part.row_sizes, stream=comm_stream
+                    )
+        else:
+            routed_in_full = torch.empty(
+                (part.num_tokens, int(routed_in_local.shape[1])),
+                dtype=routed_in_local.dtype,
+                device=routed_in_local.device,
+            )
+            logits_full = torch.empty(
+                (part.num_tokens, int(router_logits_local.shape[1])),
+                dtype=router_logits_local.dtype,
+                device=router_logits_local.device,
+            )
+            pynccl.group_start()
+            _pynccl_all_gather_into(
+                pynccl, routed_in_full, routed_in_local, part.row_sizes
+            )
+            _pynccl_all_gather_into(
+                pynccl, logits_full, router_logits_local, part.row_sizes
+            )
+            pynccl.group_end()
         rt.ev_ag_routed_done.record(comm_stream)
 
     return PendingRoutedGather(
@@ -801,6 +1115,49 @@ def _launch_reduce_scatter(
 ) -> PendingReduceScatter:
     comm_stream = rt.comm_stream
     src = full_tensor if full_tensor.is_contiguous() else full_tensor.contiguous()
+    if _is_direct_mesh_backend(pynccl):
+        own_slice = src[part.r_start : part.r_end]
+        peer_slice = src[part.p_start : part.p_end]
+        peer_slice.record_stream(comm_stream)
+        ev_ready.record(main_stream)
+        with torch.cuda.stream(comm_stream):
+            comm_stream.wait_event(ev_ready)
+            if pynccl.can_p2p_exchange_many((peer_slice,), (part.m0,)):
+                (peer_recv_view,), wait_fn = pynccl.p2p_exchange_many_async(
+                    (peer_slice,),
+                    recv_rows=(part.m_local,),
+                    stride_rows=(part.m0,),
+                    stream=comm_stream,
+                )
+                wait_fn(comm_stream)
+                ev_done.record(comm_stream)
+                return PendingReduceScatter(
+                    local_out=None,
+                    own_slice=own_slice,
+                    peer_recv_view=peer_recv_view,
+                    rank=part.rank,
+                    ev_done=ev_done,
+                )
+            local_out = torch.empty(
+                (part.m_local, int(src.shape[1])),
+                dtype=src.dtype,
+                device=src.device,
+            )
+            if part.row_sizes is None:
+                pynccl.reduce_scatter_into(local_out, src, dim=0, stream=comm_stream)
+            else:
+                pynccl.reduce_scatterv_into(
+                    local_out, src, part.row_sizes, dim=0, stream=comm_stream
+                )
+            ev_done.record(comm_stream)
+        return PendingReduceScatter(
+            local_out=local_out,
+            own_slice=None,
+            peer_recv_view=None,
+            rank=part.rank,
+            ev_done=ev_done,
+        )
+
     src.record_stream(comm_stream)
     ev_ready.record(main_stream)
     with torch.cuda.stream(comm_stream):
@@ -812,7 +1169,13 @@ def _launch_reduce_scatter(
         )
         _pynccl_reduce_scatter_into(pynccl, local_out, src, part.row_sizes)
         ev_done.record(comm_stream)
-    return PendingReduceScatter(local_out=local_out, ev_done=ev_done)
+    return PendingReduceScatter(
+        local_out=local_out,
+        own_slice=None,
+        peer_recv_view=None,
+        rank=part.rank,
+        ev_done=ev_done,
+    )
 
 
 def _join_reduce_scatter(
@@ -820,8 +1183,19 @@ def _join_reduce_scatter(
     main_stream: torch.cuda.Stream,
 ) -> torch.Tensor:
     main_stream.wait_event(pending.ev_done)
-    pending.local_out.record_stream(main_stream)
-    return pending.local_out
+    if pending.local_out is not None:
+        pending.local_out.record_stream(main_stream)
+        return pending.local_out
+    assert pending.own_slice is not None and pending.peer_recv_view is not None
+    pending.peer_recv_view.record_stream(main_stream)
+    if pending.own_slice.dtype == torch.bfloat16:
+        s0, s1 = (
+            (pending.own_slice, pending.peer_recv_view)
+            if pending.rank == 0
+            else (pending.peer_recv_view, pending.own_slice)
+        )
+        return sm121_tp2_rank_order_sum_bf16(s0, s1)
+    return pending.own_slice + pending.peer_recv_view
 
 
 def _run_peer_first_p2p_reduce_scatter(
@@ -843,21 +1217,185 @@ def _run_peer_first_p2p_reduce_scatter(
 
     with torch.cuda.stream(comm_stream):
         comm_stream.wait_event(ev_ready)
-        recv_own = torch.empty(
-            (part.m_local, int(send_peer.shape[1])),
-            dtype=send_peer.dtype,
-            device=send_peer.device,
-        )
-        pynccl.group_start()
-        pynccl.send(send_peer, part.peer)
-        pynccl.recv(recv_own, part.peer)
-        pynccl.group_end()
+        if _is_direct_mesh_backend(pynccl) and pynccl.can_p2p_exchange_many(
+            (send_peer,), (part.m0,)
+        ):
+            (recv_own,), wait_fn = pynccl.p2p_exchange_many_async(
+                (send_peer,),
+                recv_rows=(part.m_local,),
+                stride_rows=(part.m0,),
+                stream=comm_stream,
+            )
+            wait_fn(comm_stream)
+        elif _is_direct_mesh_backend(pynccl):
+            out_cols = int(send_peer.shape[1])
+            tmp = torch.empty(
+                (part.num_tokens, out_cols),
+                dtype=send_peer.dtype,
+                device=send_peer.device,
+            )
+            sz = [part.m_peer, part.m_local] if part.rank == 0 else [part.m_local, part.m_peer]
+            pynccl.all_gatherv_into(tmp, send_peer, sz, stream=comm_stream)
+            recv_own = tmp[part.m_peer :] if part.rank == 0 else tmp[: part.m_local]
+        else:
+            recv_own = torch.empty(
+                (part.m_local, int(send_peer.shape[1])),
+                dtype=send_peer.dtype,
+                device=send_peer.device,
+            )
+            pynccl.group_start()
+            pynccl.send(send_peer, part.peer)
+            pynccl.recv(recv_own, part.peer)
+            pynccl.group_end()
         ev_done.record(comm_stream)
 
     own_part = compute_slice_fn(part.r_start, part.r_end)
     main_stream.wait_event(ev_done)
     recv_own.record_stream(main_stream)
+    if own_part.dtype == torch.bfloat16:
+        s0, s1 = (own_part, recv_own) if part.rank == 0 else (recv_own, own_part)
+        return sm121_tp2_rank_order_sum_bf16(s0, s1)
     return own_part + recv_own
+
+
+def _build_sp_residual_streams_from_input_ids(
+    rt: SPPrefillCommRuntime,
+    comm: Any,
+    part: SPPartition,
+    model: MistralLarge5Model,
+    input_ids: torch.Tensor,
+    main_stream: torch.cuda.Stream,
+) -> torch.Tensor:
+    """4-band pipelined Zero-SM embed_tokens ReduceScatter -> 3-stream WideResidual."""
+    comm_stream = rt.comm_stream
+    embed = model.embed_tokens
+    si = embed.shard_indices
+    weight = embed.weight
+    vocab_start = int(si.org_vocab_start_index)
+    vocab_end = int(si.org_vocab_end_index)
+    hidden_size = int(weight.shape[1])
+    n_streams = int(model.num_residual_streams)
+    ids_1d = input_ids.reshape(-1)
+    if not ids_1d.is_contiguous():
+        ids_1d = ids_1d.contiguous()
+
+    residual_streams = torch.empty(
+        (part.m_local, n_streams * hidden_size),
+        dtype=torch.bfloat16,
+        device=ids_1d.device,
+    )
+
+    num_bands = 4 if (part.m0 >= 512 and part.m1 >= 128) else 1
+    step0 = max(128, ((part.m0 + num_bands - 1) // num_bands + 127) // 128 * 128)
+    step1 = max(32, ((part.m1 + num_bands - 1) // num_bands + 31) // 32 * 32)
+    bands: list[tuple[int, int, int, int]] = []
+    for b in range(num_bands):
+        a0 = min(part.m0, b * step0)
+        a1 = part.m0 if b == num_bands - 1 else min(part.m0, (b + 1) * step0)
+        c0 = min(part.m1, b * step1)
+        c1 = part.m1 if b == num_bands - 1 else min(part.m1, (b + 1) * step1)
+        if (a1 - a0) > 0 or (c1 - c0) > 0:
+            bands.append((a0, a1, c0, c1))
+
+    max_own_b = max((a1 - a0) if part.rank == 0 else (c1 - c0) for a0, a1, c0, c1 in bands)
+    max_peer_b = max((c1 - c0) if part.rank == 0 else (a1 - a0) for a0, a1, c0, c1 in bands)
+    own_buf = torch.empty(
+        (max(1, max_own_b), hidden_size), dtype=torch.bfloat16, device=ids_1d.device
+    )
+    peer_bufs = (
+        torch.empty(
+            (max(1, max_peer_b), hidden_size), dtype=torch.bfloat16, device=ids_1d.device
+        ),
+        torch.empty(
+            (max(1, max_peer_b), hidden_size), dtype=torch.bfloat16, device=ids_1d.device
+        ),
+    )
+    ev_tx = (rt.ev_p2p_ffn_ready, rt.ev_p2p_ffn1_ready)
+    ev_rx = (rt.ev_p2p_ffn_done, rt.ev_p2p_ffn1_done)
+    use_mesh = _is_direct_mesh_backend(comm)
+
+    for b_idx, (a0, a1, c0, c1) in enumerate(bands):
+        len0 = a1 - a0
+        len1 = c1 - c0
+        s_rows = max(len0, len1, 1)
+        if part.rank == 0:
+            own_off, own_len = a0, len0
+            own_ids = ids_1d[a0:a1]
+            peer_len = len1
+            peer_ids = ids_1d[part.m0 + c0 : part.m0 + c1]
+        else:
+            own_off, own_len = c0, len1
+            own_ids = ids_1d[part.m0 + c0 : part.m0 + c1]
+            peer_len = len0
+            peer_ids = ids_1d[a0:a1]
+
+        p_buf = peer_bufs[b_idx & 1][:peer_len]
+        if peer_len > 0:
+            sm121_vocab_embed_masked_bf16(
+                peer_ids, weight, p_buf, vocab_start, vocab_end, peer_len
+            )
+        p_buf.record_stream(comm_stream)
+        ev_rdy = ev_tx[b_idx & 1]
+        ev_dn = ev_rx[b_idx & 1]
+        ev_rdy.record(main_stream)
+
+        with torch.cuda.stream(comm_stream):
+            comm_stream.wait_event(ev_rdy)
+            if use_mesh and comm.can_p2p_exchange_many((p_buf,), (s_rows,)):
+                (recv_b,), wait_fn = comm.p2p_exchange_many_async(
+                    (p_buf,),
+                    recv_rows=(own_len,),
+                    stride_rows=(s_rows,),
+                    stream=comm_stream,
+                )
+                wait_fn(comm_stream)
+            elif use_mesh:
+                tmp = torch.empty(
+                    (peer_len + own_len, hidden_size),
+                    dtype=torch.bfloat16,
+                    device=ids_1d.device,
+                )
+                sz = [peer_len, own_len] if part.rank == 0 else [own_len, peer_len]
+                comm.all_gatherv_into(tmp, p_buf, sz, stream=comm_stream)
+                recv_b = tmp[peer_len:] if part.rank == 0 else tmp[:own_len]
+            else:
+                recv_b = torch.empty(
+                    (own_len, hidden_size),
+                    dtype=torch.bfloat16,
+                    device=ids_1d.device,
+                )
+                comm.group_start()
+                if peer_len > 0:
+                    comm.send(p_buf, part.peer)
+                if own_len > 0:
+                    comm.recv(recv_b, part.peer)
+                comm.group_end()
+            ev_dn.record(comm_stream)
+
+        if own_len > 0:
+            o_buf = own_buf[:own_len]
+            sm121_vocab_embed_masked_bf16(
+                own_ids, weight, o_buf, vocab_start, vocab_end, own_len
+            )
+            main_stream.wait_event(ev_dn)
+            recv_b.record_stream(main_stream)
+            s0, s1 = (o_buf, recv_b) if part.rank == 0 else (recv_b, o_buf)
+            if n_streams == 3:
+                sm121_tp2_rank_order_sum_bf16(
+                    s0,
+                    s1,
+                    residual_streams[own_off : own_off + own_len],
+                    repeat_streams=3,
+                )
+            else:
+                summed = sm121_tp2_rank_order_sum_bf16(s0, s1)
+                residual_streams[own_off : own_off + own_len].copy_(
+                    summed.repeat(1, n_streams)
+                )
+        else:
+            main_stream.wait_event(ev_dn)
+
+    return residual_streams
 
 
 def _resolve_gdp_hidden_carrier(
@@ -958,8 +1496,9 @@ def _run_mixer_peer_first(
 def forward_sp_prefill_overlap(
     model: MistralLarge5Model,
     positions: torch.Tensor,
-    hidden_states: torch.Tensor,
+    hidden_states: torch.Tensor | None,
     *,
+    input_ids: torch.Tensor | None = None,
     override_comm: tuple[Any, int, int] | None = None,
 ) -> torch.Tensor:
     """Execute 40-block ML5 prefill with M/2 SP WideResidual + full RoCE overlap."""
@@ -983,24 +1522,41 @@ def forward_sp_prefill_overlap(
     use_peer_first_mixer = _env_enabled("SPARK_M5_PREFILL_PEER_FIRST_MIXER", "1")
     use_local_gdp_db = _env_enabled("SPARK_M5_PREFILL_LOCAL_GDP_DECAY_BETA", "1")
 
+    comm_backend_name = "Zero-SM DirectMesh" if _is_direct_mesh_backend(pynccl) else "PyNCCL"
+    use_embed_rs = (
+        hidden_states is None
+        and input_ids is not None
+        and can_run_sp_embed_reduce_scatter(model)
+    )
     logger.info_once(
-        "ML5 Wave 4E TP=2 M/2 SP WideResidual + 40-block PyNCCL overlap active "
-        "(min_tokens=%d, first_batch=%d, m0=%d, m1=%d, own_first_4slot_ffn=%s, "
-        "local_gdp_db=%s, peer_first_mixer=%s).",
+        "ML5 Wave 5A TP=2 M/2 SP WideResidual + 40-block %s overlap active "
+        "(min_tokens=%d, first_batch=%d, m0=%d, m1=%d, embed_rs=%s, "
+        "own_first_4slot_ffn=%s, local_gdp_db=%s, peer_first_mixer=%s).",
+        comm_backend_name,
         model._prefill_comm_min_tokens,
         num_tokens,
         part.m0,
         part.m1,
+        use_embed_rs,
         use_own_first_ffn,
         use_local_gdp_db,
         use_peer_first_mixer,
     )
 
     # Materialize only this rank's M/2 wide-residual streams (`[m_local, 9216]`).
-    local_hidden = hidden_states[part.r_start : part.r_end]
-    if not local_hidden.is_contiguous():
-        local_hidden = local_hidden.contiguous()
-    residual_streams = local_hidden.repeat(1, model.num_residual_streams)
+    if use_embed_rs:
+        assert input_ids is not None
+        residual_streams = _build_sp_residual_streams_from_input_ids(
+            rt, pynccl, part, model, input_ids, main_stream
+        )
+    else:
+        if hidden_states is None:
+            assert input_ids is not None
+            hidden_states = model.embed_input_ids(input_ids)
+        local_hidden = hidden_states[part.r_start : part.r_end]
+        if not local_hidden.is_contiguous():
+            local_hidden = local_hidden.contiguous()
+        residual_streams = local_hidden.repeat(1, model.num_residual_streams)
 
     layers: list[MistralLarge5DecoderLayer] = [
         cast("MistralLarge5DecoderLayer", model.layers[idx])
