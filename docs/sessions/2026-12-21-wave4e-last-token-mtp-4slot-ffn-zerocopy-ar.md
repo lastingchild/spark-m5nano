@@ -71,17 +71,17 @@ Wave 4E components:
 
 ### 3. Multi-Concurrency DecodeBench (`tools/bench_sparkdash_protocol.py --mode decode`, `T=1.0, top_p=0.95`)
 
-| Workload | Track A (`BF16_SMALL_M_MAX_M=8`, `ZC=0`) | Track B (`BF16_SMALL_M_MAX_M=8`, `ZC=1`) |
+| Workload | Track A (`BF16_SMALL_M_MAX_M=8`, `ZC=1`, `tp_invariant=False`) | Track B (`BF16_SMALL_M_MAX_M=8`, `ZC=1`) |
 |---|---:|---:|
-| `structured C=1` (agg avg/med) | 124.2 / 123.7 tok/s | **144.0 / 144.2 tok/s** (itl 27.0 ms) |
-| `structured C=4` (agg avg/med) | 386.5 / 387.9 tok/s | **434.9 / 432.7 tok/s** (itl 35.9 ms) |
-| `structured C=8` (agg avg/med) | 666.2 / 668.6 tok/s | **736.3 / 733.0 tok/s** (itl 42.1 ms) |
-| `code C=1` (agg avg/med) | 90.7 / 92.0 tok/s | **107.1 / 107.3 tok/s** (itl 27.9 ms) |
-| `code C=4` (agg avg/med) | *(see RoCE note below)* | **253.9 / 255.5 tok/s** (itl 49.9 ms) |
-| `code C=8` (agg avg/med) | *(see RoCE note below)* | **367.4 / 381.1 tok/s** (+11.6% vs W4D) |
-| `prose C=1` (agg avg/med) | -- | **65.0 / 64.6 tok/s** (itl 25.9 ms) |
-| `prose C=4` (agg avg/med) | -- | **133.0 / 129.2 tok/s** (itl 34.9 ms) |
-| `prose C=8` (agg avg/med) | -- | **190.3 / 201.6 tok/s** (itl 49.1 ms) |
+| `structured C=1` (agg avg/med) | **125.0 / 124.5 tok/s** (itl 31.0 ms) | **144.0 / 144.2 tok/s** (itl 27.0 ms) |
+| `structured C=4` (agg avg/med) | **389.3 / 391.0 tok/s** (itl 39.9 ms) | **434.9 / 432.7 tok/s** (itl 35.9 ms) |
+| `structured C=8` (agg avg/med) | **668.3 / 663.0 tok/s** (itl 46.9 ms) | **736.3 / 733.0 tok/s** (itl 42.1 ms) |
+| `code C=1` (agg avg/med) | **88.8 / 92.5 tok/s** (itl 32.1 ms) | **107.1 / 107.3 tok/s** (itl 27.9 ms) |
+| `code C=4` (agg avg/med) | **236.9 / 236.4 tok/s** (itl 52.1 ms) | **253.9 / 255.5 tok/s** (itl 49.9 ms) |
+| `code C=8` (agg avg/med) | **349.4 / 348.5 tok/s** (+3.5% vs W4D) | **367.4 / 381.1 tok/s** (+11.6% vs W4D) |
+| `prose C=1` (agg avg/med) | **55.2 / 54.6 tok/s** (itl 30.0 ms) | **65.0 / 64.6 tok/s** (itl 25.9 ms) |
+| `prose C=4` (agg avg/med) | **123.6 / 124.7 tok/s** (+1.5% vs W4D) | **133.0 / 129.2 tok/s** (itl 34.9 ms) |
+| `prose C=8` (agg avg/med) | **196.2 / 198.5 tok/s** (+3.2% vs W4D) | **190.3 / 201.6 tok/s** (itl 49.1 ms) |
 
 ### 4. Track A 16K Torch Trace (`13,415 tok`, `wall = 2.093 s`, `GPU kernel sum = 2,131.7 ms`)
 
@@ -96,10 +96,10 @@ Wave 4E components:
 
 1. **`SPARK_M5_BF16_SMALL_M_MAX_M=16` C=4 regression -> reverted default to `8` in `scripts/tp2.sh` and `scripts/tp1.sh`**:
    - At `M=16` (`C=4, depth=3`), `16 * row_smem` (`98,304 B`) exceeds the 48 KiB SM121 default dynamic shared memory limit, falling into the 2-pass `TILE_M=8` loop (`for off = 0; off < 16; off += 8`) and reading the BF16 weight matrix twice from memory. This regressed Track A `structured C=4` from `385.0` to `308.8 tok/s` (`ITL 50.0 ms > C=8 46.7 ms`). Reverting the default to `8` restored `structured C=4` to `353.3-387.9 tok/s` (Track A) and `434.9 tok/s` (Track B).
-2. **Intermittent Track A `code` DecodeBench (`T=1.0, top_p=0.95`, `num_spec_tokens_to_schedule=15`) RoCE timeout**:
-   - Observed 3 times on Track A (both with `ZEROCOPY_PACKED_AR=1` and `ZEROCOPY_PACKED_AR=0`, and `BF16_SMALL_M_MAX_M=8`); did not occur on Track B (`structured/code/prose C=1/4/8` all passed).
-   - Every occurrence showed zero RDMA hardware errors (`rdma statistic show`) and the exact signature: one rank stalled at an even sequence `N` waiting on `HCA 1` (`846618`, `221180`, `790796`), while the peer stalled at `N+1` waiting on `HCA 0` (`846619`, `221181`, `790797`), flipping roles between runs.
-   - Upstream `dgx-spark-networking` (`v0.9.4`, `6838c9b`) is already at HEAD and `_roce_proxy.c` reads per-slot `ctrl[4 + (s & 1u)]`. Analysis of `sparknet/oneshot/_device.py` shows `DEFAULT_SINGLE_LANE_MAX_BYTES = 2048` routes `<= 2048 B` collectives (`local_pairs`, MTP `stats_slice`) over `HCA 0` only (`SINGLE_LANE`) while `> 2048 B` collectives use `HCA 0 + HCA 1`, matching a rank-level collective mismatch (`SINGLE_LANE` vs `DUAL_LANE`) under `T=1.0` + `CopyDrafter` (`num_spec_tokens_to_schedule=15`). Tracked for follow-up investigation.
+2. **Track A `code` DecodeBench (`T=1.0, top_p=0.95`, `num_spec_tokens_to_schedule=15`) RoCE timeout -> root-caused and fixed**:
+   - Observed 3 times on Track A prior to fix (both with `ZEROCOPY_PACKED_AR=1` and `0`, and `BF16_SMALL_M_MAX_M=8`), always with zero RDMA hardware errors (`rdma statistic show`) and the exact signature: one rank stalled at an even sequence `N` waiting on `HCA 1` (`846618`, `221180`, `790796`), while the peer stalled at `N+1` waiting on `HCA 0` (`846619`, `221181`, `790797`).
+   - Root cause: `adaptive_verification.py:366-374` skipped `tp_group.broadcast(self._confidence_buffer, src=0)` because `acceptance_estimator.tp_invariant=True` and `cuda_communicator.rank_order_reduce_scatter=True`. On Track A, 1-ULP BF16 cuBLAS divergence on replicated projections caused rank 0 and rank 1 to select different `adaptive_verification` draft budgets under `CopyDrafter` (`num_spec_tokens_to_schedule=15`), triggering a SparkNet `SINGLE_LANE` (`<= 2048 B`, HCA 0 only) vs `DUAL_LANE` (`> 2048 B`, HCA 0+1) collective mismatch.
+   - Fix: Overrode `tp_invariant_confidence = False` in `overlay/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py` (`MistralLarge5MTPProposer`) so rank 0 always broadcasts the ~1 KiB confidence snapshot. Rebuilt image (`sha256:dd9cddd1...`) and verified full Track A `DecodeBench` (`structured`, `code`, `prose` x `C=1/4/8`, 16m49s) completed with **0 crashes** and **+0.3% to +3.5%** throughput gains over Wave 4D.
 
 ## Container State & Default Contract
 

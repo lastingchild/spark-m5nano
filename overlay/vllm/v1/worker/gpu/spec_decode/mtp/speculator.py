@@ -632,6 +632,17 @@ class MTPSpeculator(AutoRegressiveSpeculator):
         self._setup_tail_extension()
         return draft_model
 
+    @property
+    def tp_invariant_confidence(self) -> bool:
+        """Force rank-0 broadcast of adaptive-verification confidence snapshots.
+
+        Track A BF16 cuBLAS replicated projections and prefill PyNCCL reductions
+        can differ by 1 ULP across TP ranks; skipping the ~1 KiB broadcast lets
+        CopyDrafter / adaptive_verification choose divergent draft budgets and
+        deadlock SparkNet single-lane vs dual-lane RoCE collectives.
+        """
+        return False
+
     def _setup_tail_extension(self) -> None:
         raw_neural = int(os.environ.get("SPARK_M5_MTP_NEURAL_STEPS", "3"))
         self._mtp_neural_steps = (
