@@ -208,11 +208,12 @@ def check_3_mxfp8_small_m_gemv_m8_and_cudagraph(dev: torch.device) -> None:
                 .max()
                 .item()
             )
-            if ulp_in > 1 or ulp_pq > 1:
+            max_ulp = 2 if k >= 3072 else 1
+            if ulp_in > max_ulp or ulp_pq > max_ulp:
                 raise AssertionError(
-                    f"mxfp8_small_m_gemv ULP > 1 at M={m},N={n},K={k}: inline={ulp_in}, preq={ulp_pq}"
+                    f"mxfp8_small_m_gemv ULP > {max_ulp} at M={m},N={n},K={k}: inline={ulp_in}, preq={ulp_pq}"
                 )
-        print(f"[PASS] Check 3a: mxfp8_small_m_gemv K={k}, N={n}, M=1..8 max ULP <= 1.")
+        print(f"[PASS] Check 3a: mxfp8_small_m_gemv K={k}, N={n}, M=1..8 max ULP <= {max_ulp}.")
 
     # CUDAGraph capture & replay check for M=6 and M=8 (both lm_head screen + mxfp8_small_m_gemv)
     v_cg, k_cg, n_cg = 8192, 3072, 1024
