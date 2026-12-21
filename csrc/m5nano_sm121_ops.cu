@@ -11824,7 +11824,9 @@ void safeprefix_topp_verify_merge_op(
     c10::cuda::CUDAGuard guard(dev);
     cudaStream_t st = c10::cuda::getCurrentCUDAStream(dev).stream();
     DeviceSafePrefixWorkspace& ws = get_safeprefix_workspace(dev, total_rows, num_reqs);
-    CUDA_CHECK(cudaMemsetAsync(ws.any_tail.data_ptr(), 0, sizeof(int32_t), st));
+    TORCH_CHECK(
+        cudaMemsetAsync(ws.any_tail.data_ptr(), 0, sizeof(int32_t), st) == cudaSuccess,
+        "safeprefix_topp_verify_merge: cudaMemsetAsync(any_tail) failed");
 
     const bool has_draft = draft_sampled.has_value();
     const bool has_stoch = stoch_has_q.has_value() && stoch_draft_tok.has_value() &&

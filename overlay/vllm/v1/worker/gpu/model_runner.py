@@ -4773,7 +4773,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_reqs = int(input_batch.num_reqs)
         has_drafts = input_batch.num_draft_tokens > 0 and self.rejection_sampler is not None
         draft_sampled, pos = logits_rows(input_batch)
-        draft_arg = draft_sampled if has_drafts else None
+        # logits_rows() returns input_ids[logits_indices]: row start+0 holds the
+        # previous accepted input token and rows start+1..start+k hold drafts
+        # 0..k-1 to be verified against logits rows start+0..start+k-1.
+        # SafePrefixTopP kernels index draft_ptr[row], so shift left by 1.
+        draft_arg = (
+            torch.cat((draft_sampled[1:], draft_sampled.new_full((1,), -1)))
+            if has_drafts
+            else None
+        )
         dead_row_cut = (
             getattr(self, "_dead_row_cut", None)
             if has_drafts and input_batch._ytree_batch is None
@@ -5056,10 +5064,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         full_top_k = torch.full_like(states.top_k.gpu, int(self.vocab_size))
         zero_min_p = torch.zeros_like(states.min_p.gpu)
 
+        draft_for_row = torch.cat(
+            (draft_sampled[1:], draft_sampled.new_full((1,), -1))
+        )
         packed = torch.empty((1, total_rows, 520), dtype=torch.float32, device=device)
         torch.ops.m5nano_sm121.safeprefix_topp_pack(
             processed,
-            draft_sampled,
+            draft_for_row,
             input_batch.expanded_idx_mapping,
             unit_temp,
             0,
@@ -5075,7 +5086,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             sampled,
             num_sampled_raw,
             packed,
-            draft_sampled,
+            draft_for_row,
             input_batch.cu_num_logits,
             pos,
             input_batch.idx_mapping,
@@ -5102,7 +5113,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             gumbel_pairs,
             gathered_draft_p,
             processed,
-            draft_sampled,
+            draft_for_row,
             input_batch.cu_num_logits,
             pos,
             input_batch.idx_mapping,

@@ -418,17 +418,44 @@ def _run_safeprefix_simulated_tp(
         shq, sdt, sqd, sqi, sqp, vocab,
     )
 
-    # Tier 2 simulation across tp_size shards (preserving each rank's tie quota on 1-GPU loopback)
-    gh_k3: torch.Tensor | None = None
-    gh_p3: torch.Tensor | None = None
+    # Tier 2 simulation across tp_size shards (replaying each rank's radix updates from clean Tier-1 state on 1-GPU loopback)
+    _dummy_hb = torch.empty((1, total_rows, 772), dtype=torch.float32, device=dev)
+
+    def _replay_rank_state(r: int, gh_k_list: list[torch.Tensor], gh_p_list: list[torch.Tensor]) -> None:
+        torch.ops.m5nano_sm121.safeprefix_topp_verify_merge(
+            sampled.clone(), num_sampled.clone(), gathered_packed, draft_sampled, cu_num_logits, pos,
+            idx_mapping, dead_row_cut, temperature, top_p, top_k, min_p, seeds,
+            shq, sdt, sqd, sqi, sqp, vocab,
+        )
+        if gh_k_list:
+            torch.ops.m5nano_sm121.safeprefix_tail_radix_hist(
+                shards[r], draft_sampled, expanded_idx_mapping,
+                temperature, top_k, r * shard_v, shard_v, vocab,
+                0, 0, _dummy_hb,
+            )
+            for rd_i, gh_k in enumerate(gh_k_list):
+                torch.ops.m5nano_sm121.safeprefix_tail_radix_update(
+                    gh_k, expanded_idx_mapping, top_p, top_k, min_p, vocab, r, 0, rd_i
+                )
+        if gh_p_list:
+            torch.ops.m5nano_sm121.safeprefix_tail_radix_hist(
+                shards[r], draft_sampled, expanded_idx_mapping,
+                temperature, top_k, r * shard_v, shard_v, vocab,
+                1, 0, _dummy_hb,
+            )
+            for rd_i, gh_p in enumerate(gh_p_list):
+                torch.ops.m5nano_sm121.safeprefix_tail_radix_update(
+                    gh_p, expanded_idx_mapping, top_p, top_k, min_p, vocab, r, 1, rd_i
+                )
+
+    gh_k_all: list[torch.Tensor] = []
+    gh_p_all: list[torch.Tensor] = []
     for pass_kind in (0, 1):
         for rd in range(4):
             h_list = []
             for r in range(tp_size):
-                if tp_size > 1 and pass_kind == 1 and gh_k3 is not None:
-                    torch.ops.m5nano_sm121.safeprefix_tail_radix_update(
-                        gh_k3, expanded_idx_mapping, top_p, top_k, min_p, vocab, r, 0, 3
-                    )
+                if tp_size > 1:
+                    _replay_rank_state(r, gh_k_all, gh_p_all)
                 hb = torch.empty((1, total_rows, 772), dtype=torch.float32, device=dev)
                 torch.ops.m5nano_sm121.safeprefix_tail_radix_hist(
                     shards[r], draft_sampled, expanded_idx_mapping,
@@ -437,26 +464,20 @@ def _run_safeprefix_simulated_tp(
                 )
                 h_list.append(hb)
             gh = torch.cat(h_list, dim=0).contiguous()
-            if pass_kind == 0 and rd == 3:
-                gh_k3 = gh
-            if pass_kind == 1 and rd == 3:
-                gh_p3 = gh
-            torch.ops.m5nano_sm121.safeprefix_tail_radix_update(
-                gh, expanded_idx_mapping, top_p, top_k, min_p, vocab, 0, pass_kind, rd
-            )
+            if pass_kind == 0:
+                gh_k_all.append(gh)
+            else:
+                gh_p_all.append(gh)
+            if tp_size == 1:
+                torch.ops.m5nano_sm121.safeprefix_tail_radix_update(
+                    gh, expanded_idx_mapping, top_p, top_k, min_p, vocab, 0, pass_kind, rd
+                )
 
     dp_list = []
     gp_list = []
     for r in range(tp_size):
         if tp_size > 1:
-            if gh_k3 is not None:
-                torch.ops.m5nano_sm121.safeprefix_tail_radix_update(
-                    gh_k3, expanded_idx_mapping, top_p, top_k, min_p, vocab, r, 0, 3
-                )
-            if gh_p3 is not None:
-                torch.ops.m5nano_sm121.safeprefix_tail_radix_update(
-                    gh_p3, expanded_idx_mapping, top_p, top_k, min_p, vocab, r, 1, 3
-                )
+            _replay_rank_state(r, gh_k_all, gh_p_all)
         dp = torch.zeros((1, ((total_rows + 3) // 4) * 4), dtype=torch.float32, device=dev)
         torch.ops.m5nano_sm121.safeprefix_tail_draft_prob(
             shards[r], draft_sampled, expanded_idx_mapping, temperature, top_k,
@@ -467,14 +488,7 @@ def _run_safeprefix_simulated_tp(
 
     for r in range(tp_size):
         if tp_size > 1:
-            if gh_k3 is not None:
-                torch.ops.m5nano_sm121.safeprefix_tail_radix_update(
-                    gh_k3, expanded_idx_mapping, top_p, top_k, min_p, vocab, r, 0, 3
-                )
-            if gh_p3 is not None:
-                torch.ops.m5nano_sm121.safeprefix_tail_radix_update(
-                    gh_p3, expanded_idx_mapping, top_p, top_k, min_p, vocab, r, 1, 3
-                )
+            _replay_rank_state(r, gh_k_all, gh_p_all)
         gp = torch.empty((1, num_reqs, 4), dtype=torch.float32, device=dev)
         s_tmp = sampled.clone()
         ns_tmp = num_sampled.clone()
