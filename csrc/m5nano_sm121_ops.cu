@@ -2172,7 +2172,9 @@ __global__ void __launch_bounds__(256, 2) sm121_moe_tc_csr_w2_kernel(
 __global__ void sm121_moe_cast_f32_to_bf16_vec4_kernel(
     const float* __restrict__ src_f32,
     uint16_t* __restrict__ dst_bf16,
-    size_t num_vec4
+    size_t num_vec4,
+    uint32_t k_vec4,
+    size_t out_stride_m
 ) {
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= num_vec4) return;
@@ -2180,10 +2182,16 @@ __global__ void sm121_moe_cast_f32_to_bf16_vec4_kernel(
     uint2 out;
     out.x = static_cast<uint32_t>(f32_to_bf16_u16(v.x)) | (static_cast<uint32_t>(f32_to_bf16_u16(v.y)) << 16);
     out.y = static_cast<uint32_t>(f32_to_bf16_u16(v.z)) | (static_cast<uint32_t>(f32_to_bf16_u16(v.w)) << 16);
-    reinterpret_cast<uint2*>(dst_bf16)[idx] = out;
+    if (out_stride_m == (static_cast<size_t>(k_vec4) << 2)) {
+        reinterpret_cast<uint2*>(dst_bf16)[idx] = out;
+    } else {
+        const size_t row = idx / k_vec4;
+        const size_t col4 = (idx - row * k_vec4) << 2;
+        *reinterpret_cast<uint2*>(dst_bf16 + row * out_stride_m + col4) = out;
+    }
 }
 
-// Deterministic slot-order FP32 top-k combine -> BF16 output (skips padded slots where eid < 0)
+// Deterministic slot-order FP32 top-k combine -> BF16 output (supports strided output for zero-copy packed AR)
 template <typename IdT>
 __global__ void sm121_moe_combine_topk_bf16_kernel(
     const IdT* __restrict__ topk_ids,
@@ -2193,7 +2201,8 @@ __global__ void sm121_moe_combine_topk_bf16_kernel(
     uint32_t num_experts,
     uint32_t latent_dim,
     uint32_t topk,
-    uint16_t* __restrict__ out_bf16
+    uint16_t* __restrict__ out_bf16,
+    size_t out_stride_m
 ) {
     const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t t = blockIdx.y;
@@ -2208,7 +2217,7 @@ __global__ void sm121_moe_combine_topk_bf16_kernel(
             acc = fmaf(topk_weights[slot], slot_w2[slot * latent_dim + d], acc);
         }
     }
-    out_bf16[static_cast<size_t>(t) * latent_dim + d] = f32_to_bf16_u16(acc);
+    out_bf16[static_cast<size_t>(t) * out_stride_m + d] = f32_to_bf16_u16(acc);
 }
 
 template <typename IdT>
@@ -2220,7 +2229,8 @@ __global__ void __launch_bounds__(256, 4) sm121_moe_combine_topk_bf16_vec4_kerne
     uint32_t num_experts,
     uint32_t latent_dim,
     uint32_t topk,
-    uint16_t* __restrict__ out_bf16
+    uint16_t* __restrict__ out_bf16,
+    size_t out_stride_m
 ) {
     const uint32_t d4 = (blockIdx.x * blockDim.x + threadIdx.x) << 2;
     const uint32_t t = blockIdx.y;
@@ -2246,7 +2256,7 @@ __global__ void __launch_bounds__(256, 4) sm121_moe_combine_topk_bf16_vec4_kerne
     uint2 packed;
     packed.x = static_cast<uint32_t>(f32_to_bf16_u16(acc0)) | (static_cast<uint32_t>(f32_to_bf16_u16(acc1)) << 16);
     packed.y = static_cast<uint32_t>(f32_to_bf16_u16(acc2)) | (static_cast<uint32_t>(f32_to_bf16_u16(acc3)) << 16);
-    *reinterpret_cast<uint2*>(out_bf16 + static_cast<size_t>(t) * latent_dim + d4) = packed;
+    *reinterpret_cast<uint2*>(out_bf16 + static_cast<size_t>(t) * out_stride_m + d4) = packed;
 }
 
 inline bool is_stream_capturing(cudaStream_t st) noexcept {
@@ -2464,6 +2474,7 @@ void launch_moe_mxfp4_typed(
     const auto* ids_ptr = topk_ids.data_ptr<IdT>();
     const auto* weights_ptr = topk_weights.data_ptr<float>();
     auto* out_bf16_ptr = reinterpret_cast<uint16_t*>(output.data_ptr());
+    const size_t out_stride_m = static_cast<size_t>(output.stride(0));
 
     auto* inter_fp8_ptr = ws.inter_fp8.data_ptr<uint8_t>();
     auto* inter_sc_ptr = ws.inter_scale.data_ptr<uint8_t>();
@@ -2701,7 +2712,7 @@ void launch_moe_mxfp4_typed(
                 }
                 const size_t num_vec4 = out_elems >> 2;
                 sm121_moe_cast_f32_to_bf16_vec4_kernel<<<static_cast<uint32_t>((num_vec4 + 255ULL) / 256ULL), 256, 0, st>>>(
-                    slot_w2_ptr, out_bf16_ptr, num_vec4
+                    slot_w2_ptr, out_bf16_ptr, num_vec4, K >> 2, out_stride_m
                 );
                 return;
             }
@@ -2725,7 +2736,7 @@ void launch_moe_mxfp4_typed(
             );
             const size_t num_vec4 = out_elems >> 2;
             sm121_moe_cast_f32_to_bf16_vec4_kernel<<<static_cast<uint32_t>((num_vec4 + 255ULL) / 256ULL), 256, 0, st>>>(
-                slot_w2_ptr, out_bf16_ptr, num_vec4
+                slot_w2_ptr, out_bf16_ptr, num_vec4, K >> 2, out_stride_m
             );
             return;
         }
@@ -2752,7 +2763,7 @@ void launch_moe_mxfp4_typed(
             );
             const size_t num_vec4 = out_elems >> 2;
             sm121_moe_cast_f32_to_bf16_vec4_kernel<<<static_cast<uint32_t>((num_vec4 + 255ULL) / 256ULL), 256, 0, st>>>(
-                slot_w2_ptr, out_bf16_ptr, num_vec4
+                slot_w2_ptr, out_bf16_ptr, num_vec4, K >> 2, out_stride_m
             );
             return;
         }
@@ -2764,15 +2775,16 @@ void launch_moe_mxfp4_typed(
         );
     }
 
-    if ((K & 3U) == 0U && (reinterpret_cast<uintptr_t>(out_bf16_ptr) & 7ULL) == 0ULL) {
+    if ((K & 3U) == 0U && ((out_stride_m & 3ULL) == 0ULL) &&
+        (reinterpret_cast<uintptr_t>(out_bf16_ptr) & 7ULL) == 0ULL) {
         const uint32_t k_vec4 = K >> 2;
         const uint32_t threads_c = (k_vec4 <= 192U) ? 192U : 256U;
         sm121_moe_combine_topk_bf16_vec4_kernel<IdT><<<dim3((k_vec4 + threads_c - 1U) / threads_c, M, 1U), threads_c, 0, st>>>(
-            ids_ptr, weights_ptr, slot_w2_ptr, M, E, K, topk, out_bf16_ptr
+            ids_ptr, weights_ptr, slot_w2_ptr, M, E, K, topk, out_bf16_ptr, out_stride_m
         );
     } else {
         sm121_moe_combine_topk_bf16_kernel<IdT><<<dim3((K + 255U) / 256U, M, 1U), 256, 0, st>>>(
-            ids_ptr, weights_ptr, slot_w2_ptr, M, E, K, topk, out_bf16_ptr
+            ids_ptr, weights_ptr, slot_w2_ptr, M, E, K, topk, out_bf16_ptr, out_stride_m
         );
     }
 }
@@ -2796,7 +2808,12 @@ void moe_mxfp4_forward_op(
             hidden_states.scalar_type() == torch::kFloat8_e4m3fn,
         "hidden_states must be bfloat16 or float8_e4m3fn"
     );
-    TORCH_CHECK(output.is_contiguous() && hidden_states.is_contiguous(), "output and hidden_states must be contiguous");
+    TORCH_CHECK(
+        output.dim() == 2 && output.stride(1) == 1 && output.stride(0) >= output.size(1) &&
+            output.size(0) == hidden_states.size(0) && output.size(1) == hidden_states.size(1),
+        "output must be 2D [M, K] bfloat16 with stride(1) == 1 and stride(0) >= K"
+    );
+    TORCH_CHECK(hidden_states.is_contiguous(), "hidden_states must be contiguous");
     TORCH_CHECK(topk_weights.is_contiguous() && topk_weights.scalar_type() == torch::kFloat32, "topk_weights must be contiguous float32");
     TORCH_CHECK(topk_ids.is_contiguous(), "topk_ids must be contiguous");
 
@@ -7600,6 +7617,7 @@ __global__ void __launch_bounds__(256, (TILE_M <= 4 ? 3 : 2)) sm121_mxfp8_small_
     const uint8_t* __restrict__ w_scale_swiz,
     const uint16_t* __restrict__ bias_bf16,
     uint16_t* __restrict__ out_bf16,
+    int64_t stride_out_m,
     int M,
     int N,
     int K,
@@ -7774,7 +7792,8 @@ __global__ void __launch_bounds__(256, (TILE_M <= 4 ? 3 : 2)) sm121_mxfp8_small_
                 sum += __shfl_down_sync(0xFFFFFFFFU, sum, off);
             }
             if (lane == 0U) {
-                out_bf16[static_cast<size_t>(row_offset + m) * N + row_n] = f32_to_bf16_u16(sum + bias_val);
+                out_bf16[static_cast<size_t>(row_offset + m) * static_cast<size_t>(stride_out_m) + static_cast<size_t>(row_n)] =
+                    f32_to_bf16_u16(sum + bias_val);
             }
         }
     }
@@ -7792,7 +7811,11 @@ void mxfp8_small_m_gemv_op(
     TORCH_CHECK(weight.is_cuda() && weight_scale.is_cuda() && output.is_cuda(), "mxfp8_small_m_gemv tensors must be on CUDA");
     TORCH_CHECK(weight.dim() == 2 && weight.is_contiguous(), "weight must be contiguous 2D [N, K]");
     TORCH_CHECK(weight_scale.is_contiguous() && weight_scale.scalar_type() == torch::kUInt8, "weight_scale must be contiguous uint8");
-    TORCH_CHECK(output.dim() == 2 && output.is_contiguous() && output.scalar_type() == torch::kBFloat16, "output must be contiguous 2D bfloat16");
+    TORCH_CHECK(
+        output.dim() == 2 && output.stride(1) == 1 && output.stride(0) >= output.size(1) &&
+            output.scalar_type() == torch::kBFloat16,
+        "output must be 2D bfloat16 with stride(1) == 1 and stride(0) >= N"
+    );
 
     const int64_t N = weight.size(0);
     const int64_t K = weight.size(1);
@@ -7865,6 +7888,7 @@ void mxfp8_small_m_gemv_op(
             weight_scale.data_ptr<uint8_t>(),
             b_ptr,
             reinterpret_cast<uint16_t*>(output.data_ptr()),
+            output.stride(0),
             static_cast<int>(m_cnt),
             static_cast<int>(N),
             static_cast<int>(K),
@@ -8571,7 +8595,7 @@ torch::Tensor dsa_indexer_score_4h_prefill_op(
 //   - Named scalar / scoped float4 registers only (STACK = 0, LOCAL = 0)
 // ============================================================================
 
-constexpr int kBf16SmallMMax = 8;
+constexpr int kBf16SmallMMax = 16;
 constexpr int kBf16SmallKMax = 8192;
 
 M5_DEVICE float4 m5_bf16x4_u64_to_f4(uint32_t lo, uint32_t hi) noexcept {
@@ -8605,7 +8629,7 @@ M5_DEVICE float m5_silu_f32(float x) noexcept {
 }
 
 template <int TILE_M, int kNormMode>
-__global__ void __launch_bounds__(256, (TILE_M <= 4 ? 3 : 2)) sm121_bf16_small_m_gemv_kernel(
+__global__ void __launch_bounds__(256, (TILE_M <= 4 ? 3 : (TILE_M <= 8 ? 2 : 1))) sm121_bf16_small_m_gemv_kernel(
     const uint16_t* __restrict__ x_bf16,
     int64_t stride_x_m,
     const uint16_t* __restrict__ gate_bf16,
@@ -8615,6 +8639,7 @@ __global__ void __launch_bounds__(256, (TILE_M <= 4 ? 3 : 2)) sm121_bf16_small_m
     const uint16_t* __restrict__ bias_bf16,
     uint16_t* __restrict__ out_bf16,
     float* __restrict__ out_fp32,
+    int64_t stride_out_m,
     int M,
     int N,
     int K,
@@ -8800,7 +8825,8 @@ __global__ void __launch_bounds__(256, (TILE_M <= 4 ? 3 : 2)) sm121_bf16_small_m
                 sum += __shfl_down_sync(0xFFFFFFFFU, sum, off);
             }
             if (lane == 0U) {
-                const size_t out_idx = static_cast<size_t>(row_offset + m) * static_cast<size_t>(N) + static_cast<size_t>(row_n);
+                const size_t out_idx =
+                    static_cast<size_t>(row_offset + m) * static_cast<size_t>(stride_out_m) + static_cast<size_t>(row_n);
                 const float final_val = sum + bias_val;
                 if (out_fp32 != nullptr) {
                     out_fp32[out_idx] = final_val;
@@ -8813,7 +8839,7 @@ __global__ void __launch_bounds__(256, (TILE_M <= 4 ? 3 : 2)) sm121_bf16_small_m
 }
 
 template <int TILE_M>
-__global__ void __launch_bounds__(256, (TILE_M <= 4 ? 3 : 2)) sm121_bf16_dual_gemv_kernel(
+__global__ void __launch_bounds__(256, (TILE_M <= 4 ? 3 : (TILE_M <= 8 ? 2 : 1))) sm121_bf16_dual_gemv_kernel(
     const uint16_t* __restrict__ x_bf16,
     int64_t stride_x_m,
     const uint16_t* __restrict__ w0_bf16,
@@ -8925,9 +8951,9 @@ void bf16_small_m_gemv_op(
                 "x_bf16 must be [M, K] CUDA bfloat16 with stride(1) == 1");
     TORCH_CHECK(weight.dim() == 2 && weight.is_contiguous() && weight.scalar_type() == torch::kBFloat16,
                 "weight must be contiguous [N, K] CUDA bfloat16");
-    TORCH_CHECK(output.dim() == 2 && output.is_contiguous() &&
+    TORCH_CHECK(output.dim() == 2 && output.stride(1) == 1 && output.stride(0) >= output.size(1) &&
                 (output.scalar_type() == torch::kBFloat16 || output.scalar_type() == torch::kFloat32),
-                "output must be contiguous [M, N] CUDA bfloat16 or float32");
+                "output must be 2D [M, N] CUDA bfloat16 or float32 with stride(1) == 1");
 
     const int64_t M = x_bf16.size(0);
     const int64_t K = x_bf16.size(1);
@@ -8935,7 +8961,7 @@ void bf16_small_m_gemv_op(
     if (M == 0 || N == 0) return;
 
     TORCH_CHECK(weight.size(1) == K && output.size(0) == M && output.size(1) == N, "bf16_small_m_gemv shape mismatch");
-    TORCH_CHECK(M >= 1 && M <= kBf16SmallMMax, "bf16_small_m_gemv supports M in 1..8, got ", M);
+    TORCH_CHECK(M >= 1 && M <= kBf16SmallMMax, "bf16_small_m_gemv supports M in 1..16, got ", M);
     TORCH_CHECK(K >= 128 && K <= kBf16SmallKMax && (K % 128) == 0,
                 "bf16_small_m_gemv requires 128 <= K <= 8192 and K % 128 == 0, got ", K);
 
@@ -8995,6 +9021,7 @@ void bf16_small_m_gemv_op(
             b_ptr,
             out_bf16_ptr,
             out_fp32_ptr,
+            output.stride(0),
             static_cast<int>(m_cnt),
             static_cast<int>(N),
             static_cast<int>(K),
@@ -9014,8 +9041,16 @@ void bf16_small_m_gemv_op(
             launch_slice(std::integral_constant<int, 4>{}, nm_tag, 0, M);
         } else if (allow_tm6 && M <= 6 && 6ULL * row_smem + extra_smem <= kSm121DefaultDynSmemMax) {
             launch_slice(std::integral_constant<int, 6>{}, nm_tag, 0, M);
-        } else if (8ULL * row_smem + extra_smem <= kSm121DefaultDynSmemMax) {
+        } else if (M <= 8 && 8ULL * row_smem + extra_smem <= kSm121DefaultDynSmemMax) {
             launch_slice(std::integral_constant<int, 8>{}, nm_tag, 0, M);
+        } else if (M <= 12 && 12ULL * row_smem + extra_smem <= kSm121DefaultDynSmemMax) {
+            launch_slice(std::integral_constant<int, 12>{}, nm_tag, 0, M);
+        } else if (M <= 16 && 16ULL * row_smem + extra_smem <= kSm121DefaultDynSmemMax) {
+            launch_slice(std::integral_constant<int, 16>{}, nm_tag, 0, M);
+        } else if (8ULL * row_smem + extra_smem <= kSm121DefaultDynSmemMax) {
+            for (int64_t off = 0; off < M; off += 8) {
+                launch_slice(std::integral_constant<int, 8>{}, nm_tag, off, std::min<int64_t>(8, M - off));
+            }
         } else if (4ULL * row_smem + extra_smem <= kSm121DefaultDynSmemMax) {
             for (int64_t off = 0; off < M; off += 4) {
                 launch_slice(std::integral_constant<int, 4>{}, nm_tag, off, std::min<int64_t>(4, M - off));
@@ -9070,7 +9105,7 @@ void bf16_dual_gemv_op(
                 out0.size(0) == M && out0.size(1) == N0 &&
                 out1.size(0) == M && out1.size(1) == N1,
                 "bf16_dual_gemv shape mismatch");
-    TORCH_CHECK(M >= 1 && M <= kBf16SmallMMax, "bf16_dual_gemv supports M in 1..8, got ", M);
+    TORCH_CHECK(M >= 1 && M <= kBf16SmallMMax, "bf16_dual_gemv supports M in 1..16, got ", M);
     TORCH_CHECK(K >= 128 && K <= kBf16SmallKMax && (K % 128) == 0,
                 "bf16_dual_gemv requires 128 <= K <= 8192 and K % 128 == 0, got ", K);
 
@@ -9108,18 +9143,249 @@ void bf16_dual_gemv_op(
 
     if (M == 1) {
         launch_slice(std::integral_constant<int, 1>{}, 0, 1);
-    } else if (M == 2) {
+    } else if (M == 2 && 2ULL * row_smem <= kSm121DefaultDynSmemMax) {
         launch_slice(std::integral_constant<int, 2>{}, 0, 2);
-    } else if (M <= 4) {
+    } else if (M <= 4 && 4ULL * row_smem <= kSm121DefaultDynSmemMax) {
         launch_slice(std::integral_constant<int, 4>{}, 0, M);
     } else if (M <= 6 && 6ULL * row_smem <= kSm121DefaultDynSmemMax) {
         launch_slice(std::integral_constant<int, 6>{}, 0, M);
-    } else if (8ULL * row_smem <= kSm121DefaultDynSmemMax) {
+    } else if (M <= 8 && 8ULL * row_smem <= kSm121DefaultDynSmemMax) {
         launch_slice(std::integral_constant<int, 8>{}, 0, M);
+    } else if (M <= 12 && 12ULL * row_smem <= kSm121DefaultDynSmemMax) {
+        launch_slice(std::integral_constant<int, 12>{}, 0, M);
+    } else if (M <= 16 && 16ULL * row_smem <= kSm121DefaultDynSmemMax) {
+        launch_slice(std::integral_constant<int, 16>{}, 0, M);
+    } else if (8ULL * row_smem <= kSm121DefaultDynSmemMax) {
+        for (int64_t off = 0; off < M; off += 8) {
+            launch_slice(std::integral_constant<int, 8>{}, off, std::min<int64_t>(8, M - off));
+        }
+    } else if (4ULL * row_smem <= kSm121DefaultDynSmemMax) {
+        for (int64_t off = 0; off < M; off += 4) {
+            launch_slice(std::integral_constant<int, 4>{}, off, std::min<int64_t>(4, M - off));
+        }
+    } else if (2ULL * row_smem <= kSm121DefaultDynSmemMax) {
+        for (int64_t off = 0; off < M; off += 2) {
+            launch_slice(std::integral_constant<int, 2>{}, off, std::min<int64_t>(2, M - off));
+        }
     } else {
-        launch_slice(std::integral_constant<int, 4>{}, 0, 4);
-        launch_slice(std::integral_constant<int, 4>{}, 4, M - 4);
+        for (int64_t off = 0; off < M; ++off) {
+            launch_slice(std::integral_constant<int, 1>{}, off, 1);
+        }
     }
+}
+
+// ============================================================================
+// Wave 4E-4: Zero-Copy Strided BF16 RMSNorm & Fused Add + RMSNorm
+//   - Consumes strided [M, D] BF16 slices (e.g. packed_reduced[:, :3072] or
+//     packed_reduced[:, 3072:]) directly without intermediate .contiguous()
+//   - Matches torch.ops._C.rms_norm and fused_add_rms_norm BF16 rounding (0-ULP)
+//   - Named scalar / scoped float4 registers only (STACK = 0, LOCAL = 0)
+// ============================================================================
+
+template <bool kHasResidual>
+__global__ void __launch_bounds__(256, 4) sm121_strided_rmsnorm_bf16_kernel(
+    uint16_t* __restrict__ out_bf16,
+    int64_t stride_out_m,
+    const uint16_t* __restrict__ x_bf16,
+    int64_t stride_x_m,
+    uint16_t* __restrict__ residual_bf16,
+    int64_t stride_res_m,
+    const uint16_t* __restrict__ weight_bf16,
+    int D,
+    float eps
+) {
+    __shared__ float s_red[8];
+    const uint32_t row = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31U;
+
+    const uint16_t* x_row = x_bf16 + static_cast<int64_t>(row) * stride_x_m;
+    uint16_t* out_row = out_bf16 + static_cast<int64_t>(row) * stride_out_m;
+    uint16_t* res_row = kHasResidual ? (residual_bf16 + static_cast<int64_t>(row) * stride_res_m) : nullptr;
+
+    float sq = 0.0f;
+    if ((D & 7) == 0) {
+        const uint32_t n_u4 = static_cast<uint32_t>(D >> 3);
+        for (uint32_t c = tid; c < n_u4; c += 256U) {
+            const uint32_t col = c << 3;
+            const uint4 xv = m5_load_bf16x8_safe(x_row + col);
+            float4 xf0 = m5_bf16x4_u64_to_f4(xv.x, xv.y);
+            float4 xf1 = m5_bf16x4_u64_to_f4(xv.z, xv.w);
+            if constexpr (kHasResidual) {
+                const uint4 rv = m5_load_bf16x8_safe(res_row + col);
+                const float4 rf0 = m5_bf16x4_u64_to_f4(rv.x, rv.y);
+                const float4 rf1 = m5_bf16x4_u64_to_f4(rv.z, rv.w);
+                const uint32_t z0 = m5_pack_f2_to_bf16x2_u32(xf0.x + rf0.x, xf0.y + rf0.y);
+                const uint32_t z1 = m5_pack_f2_to_bf16x2_u32(xf0.z + rf0.z, xf0.w + rf0.w);
+                const uint32_t z2 = m5_pack_f2_to_bf16x2_u32(xf1.x + rf1.x, xf1.y + rf1.y);
+                const uint32_t z3 = m5_pack_f2_to_bf16x2_u32(xf1.z + rf1.z, xf1.w + rf1.w);
+                if ((reinterpret_cast<uintptr_t>(res_row + col) & 15ULL) == 0ULL) {
+                    *reinterpret_cast<uint4*>(res_row + col) = make_uint4(z0, z1, z2, z3);
+                } else {
+                    res_row[col + 0U] = static_cast<uint16_t>(z0 & 0xFFFFU);
+                    res_row[col + 1U] = static_cast<uint16_t>(z0 >> 16);
+                    res_row[col + 2U] = static_cast<uint16_t>(z1 & 0xFFFFU);
+                    res_row[col + 3U] = static_cast<uint16_t>(z1 >> 16);
+                    res_row[col + 4U] = static_cast<uint16_t>(z2 & 0xFFFFU);
+                    res_row[col + 5U] = static_cast<uint16_t>(z2 >> 16);
+                    res_row[col + 6U] = static_cast<uint16_t>(z3 & 0xFFFFU);
+                    res_row[col + 7U] = static_cast<uint16_t>(z3 >> 16);
+                }
+                xf0 = m5_bf16x4_u64_to_f4(z0, z1);
+                xf1 = m5_bf16x4_u64_to_f4(z2, z3);
+            }
+            sq = fmaf(xf0.x, xf0.x, fmaf(xf0.y, xf0.y, fmaf(xf0.z, xf0.z, fmaf(xf0.w, xf0.w, sq))));
+            sq = fmaf(xf1.x, xf1.x, fmaf(xf1.y, xf1.y, fmaf(xf1.z, xf1.z, fmaf(xf1.w, xf1.w, sq))));
+        }
+    } else {
+        for (uint32_t col = tid; col < static_cast<uint32_t>(D); col += 256U) {
+            float v = bf16_u16_to_f32(x_row[col]);
+            if constexpr (kHasResidual) {
+                const uint16_t zb = f32_to_bf16_u16(v + bf16_u16_to_f32(res_row[col]));
+                res_row[col] = zb;
+                v = bf16_u16_to_f32(zb);
+            }
+            sq = fmaf(v, v, sq);
+        }
+    }
+
+    sq += __shfl_xor_sync(0xFFFFFFFFU, sq, 16);
+    sq += __shfl_xor_sync(0xFFFFFFFFU, sq, 8);
+    sq += __shfl_xor_sync(0xFFFFFFFFU, sq, 4);
+    sq += __shfl_xor_sync(0xFFFFFFFFU, sq, 2);
+    sq += __shfl_xor_sync(0xFFFFFFFFU, sq, 1);
+    if (lane == 0U) {
+        s_red[wid] = sq;
+    }
+    __syncthreads();
+    if (wid == 0U) {
+        float v = (lane < 8U) ? s_red[lane] : 0.0f;
+        v += __shfl_xor_sync(0xFFFFFFFFU, v, 4);
+        v += __shfl_xor_sync(0xFFFFFFFFU, v, 2);
+        v += __shfl_xor_sync(0xFFFFFFFFU, v, 1);
+        if (lane == 0U) {
+            s_red[0] = rsqrtf(v / static_cast<float>(D) + eps);
+        }
+    }
+    __syncthreads();
+
+    const float rstd = s_red[0];
+    const uint16_t* src_row = kHasResidual ? res_row : x_row;
+    if ((D & 7) == 0) {
+        const uint32_t n_u4 = static_cast<uint32_t>(D >> 3);
+        for (uint32_t c = tid; c < n_u4; c += 256U) {
+            const uint32_t col = c << 3;
+            const uint4 sv = m5_load_bf16x8_safe(src_row + col);
+            const uint4 wv = m5_load_bf16x8_safe(weight_bf16 + col);
+            const float4 sf0 = m5_bf16x4_u64_to_f4(sv.x, sv.y);
+            const float4 sf1 = m5_bf16x4_u64_to_f4(sv.z, sv.w);
+            const float4 wf0 = m5_bf16x4_u64_to_f4(wv.x, wv.y);
+            const float4 wf1 = m5_bf16x4_u64_to_f4(wv.z, wv.w);
+            const uint4 packed = make_uint4(
+                m5_pack_f2_to_bf16x2_u32((sf0.x * rstd) * wf0.x, (sf0.y * rstd) * wf0.y),
+                m5_pack_f2_to_bf16x2_u32((sf0.z * rstd) * wf0.z, (sf0.w * rstd) * wf0.w),
+                m5_pack_f2_to_bf16x2_u32((sf1.x * rstd) * wf1.x, (sf1.y * rstd) * wf1.y),
+                m5_pack_f2_to_bf16x2_u32((sf1.z * rstd) * wf1.z, (sf1.w * rstd) * wf1.w)
+            );
+            if ((reinterpret_cast<uintptr_t>(out_row + col) & 15ULL) == 0ULL) {
+                *reinterpret_cast<uint4*>(out_row + col) = packed;
+            } else {
+                out_row[col + 0U] = static_cast<uint16_t>(packed.x & 0xFFFFU);
+                out_row[col + 1U] = static_cast<uint16_t>(packed.x >> 16);
+                out_row[col + 2U] = static_cast<uint16_t>(packed.y & 0xFFFFU);
+                out_row[col + 3U] = static_cast<uint16_t>(packed.y >> 16);
+                out_row[col + 4U] = static_cast<uint16_t>(packed.z & 0xFFFFU);
+                out_row[col + 5U] = static_cast<uint16_t>(packed.z >> 16);
+                out_row[col + 6U] = static_cast<uint16_t>(packed.w & 0xFFFFU);
+                out_row[col + 7U] = static_cast<uint16_t>(packed.w >> 16);
+            }
+        }
+    } else {
+        for (uint32_t col = tid; col < static_cast<uint32_t>(D); col += 256U) {
+            const float v = bf16_u16_to_f32(src_row[col]);
+            const float w = bf16_u16_to_f32(weight_bf16[col]);
+            out_row[col] = f32_to_bf16_u16((v * rstd) * w);
+        }
+    }
+}
+
+void strided_rmsnorm_bf16_op(
+    torch::Tensor out,
+    torch::Tensor input,
+    torch::Tensor weight,
+    double eps
+) {
+    TORCH_CHECK(out.is_cuda() && input.is_cuda() && weight.is_cuda(),
+                "strided_rmsnorm_bf16 tensors must be on CUDA");
+    TORCH_CHECK(out.dim() == 2 && input.dim() == 2 &&
+                out.scalar_type() == torch::kBFloat16 &&
+                input.scalar_type() == torch::kBFloat16 &&
+                weight.scalar_type() == torch::kBFloat16 && weight.is_contiguous(),
+                "strided_rmsnorm_bf16 expects 2D bfloat16 out/input and contiguous weight");
+    const int64_t M = input.size(0);
+    const int64_t D = input.size(1);
+    TORCH_CHECK(out.size(0) == M && out.size(1) == D && weight.numel() == D,
+                "strided_rmsnorm_bf16 shape mismatch");
+    TORCH_CHECK(input.stride(1) == 1 && out.stride(1) == 1 && out.stride(0) >= D,
+                "strided_rmsnorm_bf16 requires stride(1) == 1");
+    if (M == 0 || D == 0) return;
+
+    const int dev = input.get_device();
+    c10::cuda::CUDAGuard guard(dev);
+    cudaStream_t st = c10::cuda::getCurrentCUDAStream(dev).stream();
+    sm121_strided_rmsnorm_bf16_kernel<false><<<static_cast<uint32_t>(M), 256, 0, st>>>(
+        reinterpret_cast<uint16_t*>(out.data_ptr()),
+        out.stride(0),
+        reinterpret_cast<const uint16_t*>(input.data_ptr()),
+        input.stride(0),
+        nullptr,
+        0,
+        reinterpret_cast<const uint16_t*>(weight.data_ptr()),
+        static_cast<int>(D),
+        static_cast<float>(eps)
+    );
+}
+
+void strided_fused_add_rmsnorm_bf16_op(
+    torch::Tensor out,
+    torch::Tensor input,
+    torch::Tensor residual,
+    torch::Tensor weight,
+    double eps
+) {
+    TORCH_CHECK(out.is_cuda() && input.is_cuda() && residual.is_cuda() && weight.is_cuda(),
+                "strided_fused_add_rmsnorm_bf16 tensors must be on CUDA");
+    TORCH_CHECK(out.dim() == 2 && input.dim() == 2 && residual.dim() == 2 &&
+                out.scalar_type() == torch::kBFloat16 &&
+                input.scalar_type() == torch::kBFloat16 &&
+                residual.scalar_type() == torch::kBFloat16 &&
+                weight.scalar_type() == torch::kBFloat16 && weight.is_contiguous(),
+                "strided_fused_add_rmsnorm_bf16 expects 2D bfloat16 tensors and contiguous weight");
+    const int64_t M = input.size(0);
+    const int64_t D = input.size(1);
+    TORCH_CHECK(out.size(0) == M && out.size(1) == D &&
+                residual.size(0) == M && residual.size(1) == D && weight.numel() == D,
+                "strided_fused_add_rmsnorm_bf16 shape mismatch");
+    TORCH_CHECK(input.stride(1) == 1 && out.stride(1) == 1 && out.stride(0) >= D &&
+                residual.stride(1) == 1 && residual.stride(0) >= D,
+                "strided_fused_add_rmsnorm_bf16 requires stride(1) == 1");
+    if (M == 0 || D == 0) return;
+
+    const int dev = input.get_device();
+    c10::cuda::CUDAGuard guard(dev);
+    cudaStream_t st = c10::cuda::getCurrentCUDAStream(dev).stream();
+    sm121_strided_rmsnorm_bf16_kernel<true><<<static_cast<uint32_t>(M), 256, 0, st>>>(
+        reinterpret_cast<uint16_t*>(out.data_ptr()),
+        out.stride(0),
+        reinterpret_cast<const uint16_t*>(input.data_ptr()),
+        input.stride(0),
+        reinterpret_cast<uint16_t*>(residual.data_ptr()),
+        residual.stride(0),
+        reinterpret_cast<const uint16_t*>(weight.data_ptr()),
+        static_cast<int>(D),
+        static_cast<float>(eps)
+    );
 }
 
 } // namespace
@@ -9184,6 +9450,12 @@ TORCH_LIBRARY(m5nano_sm121, m) {
     m.def(
         "gdp_conv_wy_prefill_in_pool(Tensor raw_mixed_qkv, Tensor conv_weight, Tensor(a!) conv_state, Tensor decay, Tensor beta_logits, Tensor a_log, Tensor dt_bias, Tensor(b!) ssm_state, Tensor state_indices, Tensor? has_initial_state, Tensor cu_seqlens, Tensor(c!) out, float lower_bound, bool has_lower_bound, int null_state_idx, Tensor? checkpoint_offsets=None, Tensor? checkpoint_state_indices=None, Tensor? checkpoint_indptr=None, Tensor? checkpoint_query_indices=None) -> ()"
     );
+    m.def(
+        "strided_rmsnorm_bf16(Tensor(a!) out, Tensor input, Tensor weight, float eps) -> ()"
+    );
+    m.def(
+        "strided_fused_add_rmsnorm_bf16(Tensor(a!) out, Tensor input, Tensor(b!) residual, Tensor weight, float eps) -> ()"
+    );
 }
 
 TORCH_LIBRARY_IMPL(m5nano_sm121, CUDA, m) {
@@ -9201,4 +9473,6 @@ TORCH_LIBRARY_IMPL(m5nano_sm121, CUDA, m) {
     m.impl("bf16_dual_gemv", &spark_m5nano::bf16_dual_gemv_op);
     m.impl("sparse_mqa_fp8_prefill", &spark_m5nano::sparse_mqa_fp8_prefill_op);
     m.impl("gdp_conv_wy_prefill_in_pool", &spark_m5nano::gdp_conv_wy_prefill_in_pool_op);
+    m.impl("strided_rmsnorm_bf16", &spark_m5nano::strided_rmsnorm_bf16_op);
+    m.impl("strided_fused_add_rmsnorm_bf16", &spark_m5nano::strided_fused_add_rmsnorm_bf16_op);
 }

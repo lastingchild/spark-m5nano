@@ -96,7 +96,10 @@ from vllm.models.mistral.mistral_large5.nvidia.routed_moe_overlap import (
     RoutedMoEOverlap,
     make_routed_moe_stream,
 )
-from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import ensure_sm121_ops_loaded
+from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
+    ensure_sm121_ops_loaded,
+    spark_zerocopy_packed_ar_enabled,
+)
 from vllm.models.mistral.mistral_large5.nvidia.sp_prefill_overlap import (
     SPPrefillCommRuntime,
     can_run_sp_prefill_overlap,
@@ -402,7 +405,7 @@ class MistralLarge5DecoderLayer(nn.Module):
         self.routed_moe_overlap: RoutedMoEOverlap | None = None
         self._prefill_comm_ctx = prefill_comm_ctx
         self._prefill_comm_min_tokens = max(
-            512, int(os.environ.get("SPARK_M5_PREFILL_COMM_MIN_TOKENS", "2048"))
+            512, int(os.environ.get("SPARK_M5_PREFILL_COMM_MIN_TOKENS", "512"))
         )
         num_streams = config.num_residual_streams
         max_forget = config.wide_residual_max_forget
@@ -626,13 +629,38 @@ class MistralLarge5DecoderLayer(nn.Module):
                 layer_name,
             )
 
+        use_zc_packed_ar = (
+            self.packed_moe_allreduce
+            and gather is None
+            and scatter is None
+            and spark_zerocopy_packed_ar_enabled()
+        )
+        packed_buf: torch.Tensor | None = None
+        if use_zc_packed_ar:
+            assert isinstance(self.mlp, MistralLatentMoE)
+            shortcut_peek = block_input[1][0]
+            assert shortcut_peek is not None
+            packed_buf = torch.empty(
+                (int(shortcut_peek.shape[0]), self.hidden_size + self.mlp.latent_size),
+                dtype=shortcut_peek.dtype,
+                device=shortcut_peek.device,
+            )
+
+        out_packed_arg = (packed_buf, 0) if packed_buf is not None else None
         if isinstance(self.self_attn, MistralGDPAttention):
             assert normed is not None
             mixer_output = self.self_attn(
-                positions, normed, qkv_gate_input=linear_input
+                positions,
+                normed,
+                qkv_gate_input=linear_input,
+                out_packed=out_packed_arg,
             )
         else:
-            mixer_output = self.self_attn(linear_input, normed_hidden_states=normed)
+            mixer_output = self.self_attn(
+                linear_input,
+                normed_hidden_states=normed,
+                out_packed=out_packed_arg,
+            )
 
         if self.packed_moe_allreduce and gather is None and scatter is None:
             assert isinstance(self.mlp, MistralLatentMoE)
@@ -643,10 +671,19 @@ class MistralLarge5DecoderLayer(nn.Module):
             router_logits, routed_input = self.mlp.routed_frontend(
                 shortcut_opt, down_proj_input
             )
-            routed_partial = self.mlp.experts(routed_input, router_logits)
-            packed_reduced = tensor_model_parallel_all_reduce(
-                torch.cat((mixer_output, routed_partial), dim=-1)
-            )
+            if packed_buf is not None:
+                self.mlp.forward_routed_into_packed(
+                    packed_buf,
+                    self.hidden_size,
+                    routed_input,
+                    router_logits,
+                )
+                packed_reduced = tensor_model_parallel_all_reduce(packed_buf)
+            else:
+                routed_partial = self.mlp.experts(routed_input, router_logits)
+                packed_reduced = tensor_model_parallel_all_reduce(
+                    torch.cat((mixer_output, routed_partial), dim=-1)
+                )
             mixer_reduced = packed_reduced[:, : self.hidden_size]
             routed_reduced = packed_reduced[:, self.hidden_size :]
             ffn_read = WideRead(
@@ -1303,7 +1340,7 @@ class MistralLarge5Model(nn.Module):
             else None
         )
         self._prefill_comm_min_tokens = max(
-            512, int(os.environ.get("SPARK_M5_PREFILL_COMM_MIN_TOKENS", "2048"))
+            512, int(os.environ.get("SPARK_M5_PREFILL_COMM_MIN_TOKENS", "512"))
         )
         self._compiled_once = False
 

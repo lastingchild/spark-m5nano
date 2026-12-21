@@ -27,8 +27,6 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from .Mxfp8LinearKernel import Mxfp8LinearKernel, Mxfp8LinearLayerConfig
 
 _SMALL_M_GEMV_MAX_K = 8192
-
-
 def _sm121_small_m_gemv_max_tokens() -> int:
     if os.environ.get("SPARK_M5_SMALL_M_MXFP8_GEMV", "1") in (
         "0",
@@ -173,6 +171,127 @@ direct_register_custom_op(
     op_name="sm121_mxfp8_linear_dispatch",
     op_func=_sm121_mxfp8_linear_dispatch,
     fake_impl=_sm121_mxfp8_linear_dispatch_fake,
+)
+
+
+def _sm121_mxfp8_linear_into_packed(
+    packed_buf: torch.Tensor,
+    col_offset: int,
+    num_cols: int,
+    x_bf16: torch.Tensor | None,
+    q_fp8: torch.Tensor | None,
+    q_scale: torch.Tensor | None,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    bias: torch.Tensor | None,
+    max_small_m: int,
+) -> None:
+    n, k = int(weight.shape[0]), int(weight.shape[1])
+    assert n == num_cols, (n, num_cols)
+    if q_fp8 is not None:
+        num_rows = int(q_fp8.shape[0])
+    else:
+        assert x_bf16 is not None
+        num_rows = int(x_bf16.shape[0])
+    if num_rows == 0 or n == 0:
+        return
+
+    out_view = packed_buf.narrow(1, col_offset, num_cols)
+    if (
+        1 <= num_rows <= max_small_m
+        and k <= _SMALL_M_GEMV_MAX_K
+        and (k % 128) == 0
+        and weight.is_cuda
+        and weight.is_contiguous()
+        and weight_scale.is_contiguous()
+        and weight_scale.dtype == torch.uint8
+        and weight_scale.numel() == (((n + 127) // 128) * 128) * (k // 32)
+        and out_view.is_cuda
+        and out_view.dtype == torch.bfloat16
+        and out_view.stride(1) == 1
+        and (
+            bias is None
+            or (
+                bias.is_cuda
+                and bias.dtype == torch.bfloat16
+                and bias.is_contiguous()
+                and bias.numel() == n
+            )
+        )
+    ):
+        if q_fp8 is not None and q_scale is not None:
+            if (
+                q_fp8.is_contiguous()
+                and q_scale.is_contiguous()
+                and q_scale.dtype == torch.uint8
+            ):
+                torch.ops.m5nano_sm121.mxfp8_small_m_gemv(
+                    None,
+                    q_fp8,
+                    q_scale,
+                    weight,
+                    weight_scale,
+                    bias,
+                    out_view,
+                )
+                return
+        elif x_bf16 is not None and x_bf16.dtype == torch.bfloat16:
+            x_2d = x_bf16 if x_bf16.stride(1) == 1 else x_bf16.contiguous()
+            torch.ops.m5nano_sm121.mxfp8_small_m_gemv(
+                x_2d,
+                None,
+                None,
+                weight,
+                weight_scale,
+                bias,
+                out_view,
+            )
+            return
+
+    res = _sm121_mxfp8_linear_dispatch(
+        x_bf16,
+        q_fp8,
+        q_scale,
+        weight,
+        weight_scale,
+        bias,
+        0,
+    )
+    out_view.copy_(res)
+
+
+def _sm121_mxfp8_linear_into_packed_fake(
+    packed_buf: torch.Tensor,
+    col_offset: int,
+    num_cols: int,
+    x_bf16: torch.Tensor | None,
+    q_fp8: torch.Tensor | None,
+    q_scale: torch.Tensor | None,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    bias: torch.Tensor | None,
+    max_small_m: int,
+) -> None:
+    del (
+        packed_buf,
+        col_offset,
+        num_cols,
+        x_bf16,
+        q_fp8,
+        q_scale,
+        weight,
+        weight_scale,
+        bias,
+        max_small_m,
+    )
+    return None
+
+
+direct_register_custom_op(
+    op_name="sm121_mxfp8_linear_into_packed",
+    op_func=_sm121_mxfp8_linear_into_packed,
+    mutates_args=["packed_buf"],
+    fake_impl=_sm121_mxfp8_linear_into_packed_fake,
 )
 
 

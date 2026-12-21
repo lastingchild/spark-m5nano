@@ -40,6 +40,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import torch
+import torch.nn.functional as F
 
 import vllm.envs as envs
 from vllm.distributed import get_pp_group, get_tp_group
@@ -138,6 +139,17 @@ class PendingWideGather(NamedTuple):
     normed_full: torch.Tensor | None
     q_full: torch.Tensor | None
     sc_full: torch.Tensor | None
+    db_both_full: torch.Tensor | None
+    orig_dtype: torch.dtype
+    hidden_size: int
+    ev_done: torch.cuda.Event
+
+
+class PendingWidePeerP2P(NamedTuple):
+    own_res: WideReadResult
+    normed_peer: torch.Tensor | None
+    q_peer: torch.Tensor | None
+    sc_peer: torch.Tensor | None
     orig_dtype: torch.dtype
     hidden_size: int
     ev_done: torch.cuda.Event
@@ -173,6 +185,8 @@ class SPPrefillCommRuntime:
         self.ev_ag_ffn_done = torch.cuda.Event()
         self.ev_p2p_ffn_ready = torch.cuda.Event()
         self.ev_p2p_ffn_done = torch.cuda.Event()
+        self.ev_p2p_ffn1_ready = torch.cuda.Event()
+        self.ev_p2p_ffn1_done = torch.cuda.Event()
         self.ev_p2p_mixer_ready = torch.cuda.Event()
         self.ev_p2p_mixer_done = torch.cuda.Event()
 
@@ -256,12 +270,33 @@ def _launch_wide_read_gather(
     main_stream: torch.cuda.Stream,
     ev_ready: torch.cuda.Event,
     ev_done: torch.cuda.Event,
+    *,
+    gdp_full_db_weight: torch.Tensor | None = None,
 ) -> PendingWideGather:
     comm_stream = rt.comm_stream
     normed_local, linear_local = local_res
     has_normed = isinstance(normed_local, torch.Tensor)
     has_quant = isinstance(linear_local, QuantizedActivation)
     assert has_normed or has_quant, "WideReadResult must have normed or quantized data"
+
+    # Wave 4E-2a: When Track B GDP (`has_quant == True`) supplies `[96, 3072]`
+    # `gdp_full_db_weight`, project `db_both_local = normed_local @ w_db_full.T`
+    # (`192 B/tok`) locally on `M/2` rows and drop `normed_full` (`3,072 B/tok`)
+    # from the grouped RoCE `AllGather` (`4,656 -> 1,776 B/tok`, `-61.9%`).
+    use_local_gdp_db = (
+        has_normed
+        and has_quant
+        and isinstance(gdp_full_db_weight, torch.Tensor)
+    )
+    if use_local_gdp_db:
+        assert normed_local is not None and gdp_full_db_weight is not None
+        db_both_src = F.linear(normed_local, gdp_full_db_weight)
+        if not db_both_src.is_contiguous():
+            db_both_src = db_both_src.contiguous()
+        db_both_src.record_stream(comm_stream)
+        has_normed = False
+    else:
+        db_both_src = None
 
     normed_src: torch.Tensor | None = None
     q_src: torch.Tensor | None = None
@@ -296,11 +331,16 @@ def _launch_wide_read_gather(
         hidden_size = int(q_src.shape[1])
 
     ev_ready.record(main_stream)
-    num_transfers = (1 if has_normed else 0) + (2 if has_quant else 0)
+    num_transfers = (
+        (1 if has_normed else 0)
+        + (2 if has_quant else 0)
+        + (1 if db_both_src is not None else 0)
+    )
 
     normed_full: torch.Tensor | None = None
     q_full: torch.Tensor | None = None
     sc_full: torch.Tensor | None = None
+    db_both_full: torch.Tensor | None = None
 
     with torch.cuda.stream(comm_stream):
         comm_stream.wait_event(ev_ready)
@@ -326,6 +366,12 @@ def _launch_wide_read_gather(
             )
         else:
             sc_sizes = None
+        if db_both_src is not None:
+            db_both_full = torch.empty(
+                (part.num_tokens, int(db_both_src.shape[1])),
+                dtype=db_both_src.dtype,
+                device=db_both_src.device,
+            )
 
         if num_transfers > 1:
             pynccl.group_start()
@@ -335,6 +381,8 @@ def _launch_wide_read_gather(
             _pynccl_all_gather_into(pynccl, q_full, q_src, part.row_sizes)
         if sc_full is not None and sc_src is not None:
             _pynccl_all_gather_into(pynccl, sc_full, sc_src, sc_sizes)
+        if db_both_full is not None and db_both_src is not None:
+            _pynccl_all_gather_into(pynccl, db_both_full, db_both_src, part.row_sizes)
         if num_transfers > 1:
             pynccl.group_end()
         ev_done.record(comm_stream)
@@ -343,10 +391,41 @@ def _launch_wide_read_gather(
         normed_full=normed_full,
         q_full=q_full,
         sc_full=sc_full,
+        db_both_full=db_both_full,
         orig_dtype=orig_dtype,
         hidden_size=hidden_size,
         ev_done=ev_done,
     )
+
+
+def _join_wide_read_gather_with_db(
+    pending: PendingWideGather,
+    part: SPPartition,
+    main_stream: torch.cuda.Stream,
+) -> tuple[torch.Tensor | None, torch.Tensor | QuantizedActivation, torch.Tensor | None]:
+    main_stream.wait_event(pending.ev_done)
+    if pending.normed_full is not None:
+        pending.normed_full.record_stream(main_stream)
+    if pending.q_full is not None and pending.sc_full is not None:
+        pending.q_full.record_stream(main_stream)
+        pending.sc_full.record_stream(main_stream)
+        linear_full: torch.Tensor | QuantizedActivation = QuantizedActivation(
+            data=pending.q_full,
+            scale=pending.sc_full,
+            orig_dtype=pending.orig_dtype,
+            orig_shape=(part.num_tokens, pending.hidden_size),
+            quant_key=kMxfp8Dynamic,
+        )
+    else:
+        assert pending.normed_full is not None
+        linear_full = pending.normed_full
+    precomputed_db: torch.Tensor | None = None
+    if pending.db_both_full is not None:
+        pending.db_both_full.record_stream(main_stream)
+        local_cols = int(pending.db_both_full.shape[1]) // 2
+        c0 = part.rank * local_cols
+        precomputed_db = pending.db_both_full[:, c0 : c0 + local_cols]
+    return pending.normed_full, linear_full, precomputed_db
 
 
 def _join_wide_read_gather(
@@ -371,6 +450,225 @@ def _join_wide_read_gather(
         assert pending.normed_full is not None
         linear_full = pending.normed_full
     return pending.normed_full, linear_full
+
+
+def _launch_wide_read_peer_p2p(
+    rt: SPPrefillCommRuntime,
+    pynccl: Any,
+    part: SPPartition,
+    local_res: WideReadResult,
+    main_stream: torch.cuda.Stream,
+    ev_ready: torch.cuda.Event,
+    ev_done: torch.cuda.Event,
+) -> PendingWidePeerP2P:
+    """Exchange only `ffn_peer` via full-duplex P2P while `main_stream` starts `Own_0`."""
+    comm_stream = rt.comm_stream
+    normed_local, linear_local = local_res
+    has_quant = isinstance(linear_local, QuantizedActivation)
+    has_normed = isinstance(normed_local, torch.Tensor) and not has_quant
+    assert has_normed or has_quant, "FFN WideReadResult must carry normed or quantized input"
+
+    normed_src: torch.Tensor | None = None
+    q_src: torch.Tensor | None = None
+    sc_src: torch.Tensor | None = None
+    orig_dtype = torch.bfloat16
+    hidden_size = 0
+
+    if has_quant:
+        assert isinstance(linear_local, QuantizedActivation)
+        q_src = (
+            linear_local.data
+            if linear_local.data.is_contiguous()
+            else linear_local.data.contiguous()
+        )
+        sc_src = (
+            linear_local.scale
+            if linear_local.scale.is_contiguous()
+            else linear_local.scale.contiguous()
+        )
+        q_src.record_stream(comm_stream)
+        sc_src.record_stream(comm_stream)
+        orig_dtype = linear_local.orig_dtype
+        hidden_size = int(q_src.shape[1])
+    else:
+        assert normed_local is not None
+        normed_src = (
+            normed_local if normed_local.is_contiguous() else normed_local.contiguous()
+        )
+        normed_src.record_stream(comm_stream)
+        orig_dtype = normed_src.dtype
+        hidden_size = int(normed_src.shape[1])
+
+    ev_ready.record(main_stream)
+    normed_peer: torch.Tensor | None = None
+    q_peer: torch.Tensor | None = None
+    sc_peer: torch.Tensor | None = None
+
+    with torch.cuda.stream(comm_stream):
+        comm_stream.wait_event(ev_ready)
+        if has_quant:
+            assert q_src is not None and sc_src is not None
+            groups = hidden_size // 32
+            sc_peer_len = ((part.m_peer + 127) // 128) * 128 * groups
+            q_peer = torch.empty(
+                (part.m_peer, hidden_size),
+                dtype=q_src.dtype,
+                device=q_src.device,
+            )
+            sc_peer = torch.empty(
+                (sc_peer_len,),
+                dtype=sc_src.dtype,
+                device=sc_src.device,
+            )
+            pynccl.group_start()
+            pynccl.send(q_src, part.peer)
+            pynccl.recv(q_peer, part.peer)
+            pynccl.send(sc_src, part.peer)
+            pynccl.recv(sc_peer, part.peer)
+            pynccl.group_end()
+        else:
+            assert normed_src is not None
+            normed_peer = torch.empty(
+                (part.m_peer, hidden_size),
+                dtype=normed_src.dtype,
+                device=normed_src.device,
+            )
+            pynccl.group_start()
+            pynccl.send(normed_src, part.peer)
+            pynccl.recv(normed_peer, part.peer)
+            pynccl.group_end()
+        ev_done.record(comm_stream)
+
+    return PendingWidePeerP2P(
+        own_res=local_res,
+        normed_peer=normed_peer,
+        q_peer=q_peer,
+        sc_peer=sc_peer,
+        orig_dtype=orig_dtype,
+        hidden_size=hidden_size,
+        ev_done=ev_done,
+    )
+
+
+def _join_wide_read_peer_p2p(
+    pending: PendingWidePeerP2P,
+    part: SPPartition,
+    main_stream: torch.cuda.Stream,
+) -> torch.Tensor | QuantizedActivation:
+    main_stream.wait_event(pending.ev_done)
+    if pending.q_peer is not None and pending.sc_peer is not None:
+        pending.q_peer.record_stream(main_stream)
+        pending.sc_peer.record_stream(main_stream)
+        return QuantizedActivation(
+            data=pending.q_peer,
+            scale=pending.sc_peer,
+            orig_dtype=pending.orig_dtype,
+            orig_shape=(part.m_peer, pending.hidden_size),
+            quant_key=kMxfp8Dynamic,
+        )
+    assert pending.normed_peer is not None
+    pending.normed_peer.record_stream(main_stream)
+    return pending.normed_peer
+
+
+def _run_own_first_4slot_ffn(
+    rt: SPPrefillCommRuntime,
+    pynccl: Any,
+    part: SPPartition,
+    pending_peer_in: PendingWidePeerP2P,
+    ffn_fn: Callable[[torch.Tensor | QuantizedActivation], torch.Tensor],
+    main_stream: torch.cuda.Stream,
+    *,
+    slot1_prologue_fn: Callable[[], None] | None = None,
+) -> torch.Tensor:
+    """Wave 4E-2b: 4-Slot `M/4` 128-Aligned `Own_0 -> Peer_0 -> Peer_1 -> Own_1` FFN pipeline.
+
+    - Slot 1: `comm_stream` P2P-exchanges `ffn_peer` (`792 B/tok`) while `main_stream`
+      runs `slot1_prologue_fn` (MoE routed epilogue) + `FFN(Own_0)` (`h_own` rows).
+    - Slot 2: `main_stream` joins `ffn_peer` and computes `FFN(Peer_0)` (`h_peer` rows).
+    - Slot 3: `comm_stream` P2P-exchanges `Peer_0 -> recv_own_0` (`384 B/tok`) while
+      `main_stream` computes `FFN(Peer_1)` (`m_peer - h_peer` rows).
+    - Slot 4: `comm_stream` P2P-exchanges `Peer_1 -> recv_own_1` (`384 B/tok`) while
+      `main_stream` computes `FFN(Own_1)` (`m_local - h_own` rows) + `Own_0 + recv_own_0`,
+      then joins `recv_own_1` for `Own_1 + recv_own_1` (`0-ULP` commutative BF16 sum).
+    """
+    comm_stream = rt.comm_stream
+    h_own = (part.m_local // 256) * 128
+    h_peer = (part.m_peer // 256) * 128
+    assert 128 <= h_own < part.m_local and 128 <= h_peer < part.m_peer, (
+        part.m_local,
+        part.m_peer,
+        h_own,
+        h_peer,
+    )
+
+    own_linear = pending_peer_in.own_res[1]
+
+    # Slot 1: overlap P2P(ffn_peer) on comm_stream with optional epilogue + FFN(Own_0).
+    if slot1_prologue_fn is not None:
+        slot1_prologue_fn()
+    own_0 = ffn_fn(slice_quantized_activation_128(own_linear, 0, h_own))
+
+    # Slot 2: join ffn_peer and compute FFN(Peer_0).
+    peer_linear = _join_wide_read_peer_p2p(pending_peer_in, part, main_stream)
+    send_peer_0 = ffn_fn(slice_quantized_activation_128(peer_linear, 0, h_peer))
+    if not send_peer_0.is_contiguous():
+        send_peer_0 = send_peer_0.contiguous()
+    send_peer_0.record_stream(comm_stream)
+    rt.ev_p2p_ffn_ready.record(main_stream)
+
+    # Slot 3: overlap P2P(send_peer_0 -> recv_own_0) with FFN(Peer_1).
+    out_cols = int(send_peer_0.shape[1])
+    with torch.cuda.stream(comm_stream):
+        comm_stream.wait_event(rt.ev_p2p_ffn_ready)
+        recv_own_0 = torch.empty(
+            (h_own, out_cols),
+            dtype=send_peer_0.dtype,
+            device=send_peer_0.device,
+        )
+        pynccl.group_start()
+        pynccl.send(send_peer_0, part.peer)
+        pynccl.recv(recv_own_0, part.peer)
+        pynccl.group_end()
+        rt.ev_p2p_ffn_done.record(comm_stream)
+
+    send_peer_1 = ffn_fn(
+        slice_quantized_activation_128(peer_linear, h_peer, part.m_peer)
+    )
+    if not send_peer_1.is_contiguous():
+        send_peer_1 = send_peer_1.contiguous()
+    send_peer_1.record_stream(comm_stream)
+    rt.ev_p2p_ffn1_ready.record(main_stream)
+
+    # Slot 4: overlap P2P(send_peer_1 -> recv_own_1) with FFN(Own_1) + Own_0 reduction.
+    with torch.cuda.stream(comm_stream):
+        comm_stream.wait_event(rt.ev_p2p_ffn1_ready)
+        recv_own_1 = torch.empty(
+            (part.m_local - h_own, out_cols),
+            dtype=send_peer_1.dtype,
+            device=send_peer_1.device,
+        )
+        pynccl.group_start()
+        pynccl.send(send_peer_1, part.peer)
+        pynccl.recv(recv_own_1, part.peer)
+        pynccl.group_end()
+        rt.ev_p2p_ffn1_done.record(comm_stream)
+
+    out_local = torch.empty(
+        (part.m_local, out_cols),
+        dtype=own_0.dtype,
+        device=own_0.device,
+    )
+    own_1 = ffn_fn(slice_quantized_activation_128(own_linear, h_own, part.m_local))
+
+    main_stream.wait_event(rt.ev_p2p_ffn_done)
+    recv_own_0.record_stream(main_stream)
+    torch.add(own_0, recv_own_0, out=out_local[:h_own])
+
+    main_stream.wait_event(rt.ev_p2p_ffn1_done)
+    recv_own_1.record_stream(main_stream)
+    torch.add(own_1, recv_own_1, out=out_local[h_own:])
+    return out_local
 
 
 def _launch_routed_prologue_gather(
@@ -562,18 +860,43 @@ def _run_peer_first_p2p_reduce_scatter(
     return own_part + recv_own
 
 
+def _resolve_gdp_hidden_carrier(
+    num_tokens: int,
+    normed_full: torch.Tensor | None,
+    linear_full: torch.Tensor | QuantizedActivation,
+    precomputed_decay_beta: torch.Tensor | None,
+) -> torch.Tensor:
+    if normed_full is not None:
+        return normed_full
+    assert precomputed_decay_beta is not None
+    if isinstance(linear_full, QuantizedActivation):
+        return torch.empty(
+            (num_tokens, 0),
+            dtype=linear_full.orig_dtype,
+            device=linear_full.data.device,
+        )
+    return linear_full
+
+
 def _run_mixer_full(
     layer: MistralLarge5DecoderLayer,
     positions: torch.Tensor,
     normed_full: torch.Tensor | None,
     linear_full: torch.Tensor | QuantizedActivation,
+    precomputed_decay_beta: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if isinstance(layer.self_attn, MistralGDPAttention):
-        assert normed_full is not None
+        hs = _resolve_gdp_hidden_carrier(
+            int(positions.shape[-1]),
+            normed_full,
+            linear_full,
+            precomputed_decay_beta,
+        )
         return layer.self_attn(
             positions,
-            normed_full,
+            hs,
             qkv_gate_input=linear_full,
+            precomputed_decay_beta=precomputed_decay_beta,
         )
     return layer.self_attn(
         linear_full,
@@ -590,14 +913,21 @@ def _run_mixer_peer_first(
     normed_full: torch.Tensor | None,
     linear_full: torch.Tensor | QuantizedActivation,
     main_stream: torch.cuda.Stream,
+    precomputed_decay_beta: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if isinstance(layer.self_attn, MistralGDPAttention):
-        assert normed_full is not None
         gdp_attn = layer.self_attn
+        hs = _resolve_gdp_hidden_carrier(
+            part.num_tokens,
+            normed_full,
+            linear_full,
+            precomputed_decay_beta,
+        )
         core_out, gate = gdp_attn.forward_pre_oproj(
             positions,
-            normed_full,
+            hs,
             qkv_gate_input=linear_full,
+            precomputed_decay_beta=precomputed_decay_beta,
         )
         return _run_peer_first_p2p_reduce_scatter(
             rt,
@@ -644,17 +974,25 @@ def forward_sp_prefill_overlap(
     main_stream = torch.cuda.current_stream()
 
     use_peer_first_ffn = _env_enabled("SPARK_M5_PREFILL_PEER_FIRST_FFN", "1")
+    use_own_first_ffn = (
+        use_peer_first_ffn
+        and _env_enabled("SPARK_M5_PREFILL_OWN_FIRST_FFN", "1")
+        and part.m0 >= 256
+        and part.m1 >= 256
+    )
     use_peer_first_mixer = _env_enabled("SPARK_M5_PREFILL_PEER_FIRST_MIXER", "1")
+    use_local_gdp_db = _env_enabled("SPARK_M5_PREFILL_LOCAL_GDP_DECAY_BETA", "1")
 
     logger.info_once(
-        "ML5 Wave 4C TP=2 M/2 SP WideResidual + 40-block PyNCCL overlap active "
-        "(min_tokens=%d, first_batch=%d, m0=%d, m1=%d, peer_first_ffn=%s, "
-        "peer_first_mixer=%s).",
+        "ML5 Wave 4E TP=2 M/2 SP WideResidual + 40-block PyNCCL overlap active "
+        "(min_tokens=%d, first_batch=%d, m0=%d, m1=%d, own_first_4slot_ffn=%s, "
+        "local_gdp_db=%s, peer_first_mixer=%s).",
         model._prefill_comm_min_tokens,
         num_tokens,
         part.m0,
         part.m1,
-        use_peer_first_ffn,
+        use_own_first_ffn,
+        use_local_gdp_db,
         use_peer_first_mixer,
     )
 
@@ -686,7 +1024,28 @@ def forward_sp_prefill_overlap(
             orig_w2 = None
         saved_flags.append((layer, orig_o, orig_moe, orig_w2))
 
+    def _gdp_db_weight_for(
+        target_layer: MistralLarge5DecoderLayer,
+        mixer_res: WideReadResult,
+    ) -> torch.Tensor | None:
+        if (
+            use_local_gdp_db
+            and isinstance(target_layer.self_attn, MistralGDPAttention)
+            and isinstance(mixer_res[1], QuantizedActivation)
+        ):
+            return target_layer.self_attn.ensure_tp2_full_decay_beta_weight(pynccl)
+        return None
+
     try:
+        # Lazily populate Track B `[96, 3072]` GDP `w_decay_beta` caches on `main_stream`
+        # before any asynchronous `comm_stream` collectives are in flight.
+        if use_local_gdp_db:
+            for lyr in layers:
+                if isinstance(lyr.self_attn, MistralGDPAttention):
+                    cached = getattr(lyr.self_attn, "_tp2_full_decay_beta_weight", None)
+                    if cached is None:
+                        lyr.self_attn.ensure_tp2_full_decay_beta_weight(pynccl)
+
         _, local_block_input = wide_reads(residual_streams, layers[0].input_reads())
         pending_mixer_gather = _launch_wide_read_gather(
             rt,
@@ -696,6 +1055,7 @@ def forward_sp_prefill_overlap(
             main_stream,
             rt.ev_ag_mixer_ready,
             rt.ev_ag_mixer_done,
+            gdp_full_db_weight=_gdp_db_weight_for(layers[0], local_block_input[0]),
         )
 
         num_layers = len(layers)
@@ -722,9 +1082,9 @@ def forward_sp_prefill_overlap(
 
                 # Stage 2: Mixer compute on main_stream || AllGather(routed_in + topk)
                 # on comm_stream, then launch ReduceScatter(mixer_partial) on comm_stream.
-                normed_full, linear_full = _join_wide_read_gather(
+                normed_full, linear_full, pre_db = _join_wide_read_gather_with_db(
                     pending_mixer_gather,
-                    num_tokens,
+                    part,
                     main_stream,
                 )
                 mixer_partial = _run_mixer_full(
@@ -732,6 +1092,7 @@ def forward_sp_prefill_overlap(
                     positions,
                     normed_full,
                     linear_full,
+                    precomputed_decay_beta=pre_db,
                 )
                 pending_mixer_rs = _launch_reduce_scatter(
                     rt,
@@ -760,8 +1121,8 @@ def forward_sp_prefill_overlap(
                     rt.ev_rs_routed_done,
                 )
 
-                # Stage 4: Local M/2 attention_wide_residual || ReduceScatter(routed)
-                # -> launch zero-reswizzle MXFP8 AllGather(ffn_in) || local M/2 MoE epilogue.
+                # Stage 4 & 5: Local M/2 attention_wide_residual || ReduceScatter(routed)
+                # -> 4-Slot Own-First zero-bubble FFN pipeline (or Wave 4C fallback).
                 mixer_reduced_local = _join_reduce_scatter(pending_mixer_rs, main_stream)
                 assert layer.ffn_wide_residual is not None
                 assert layer.post_attention_layernorm is not None
@@ -780,54 +1141,81 @@ def forward_sp_prefill_overlap(
                         reduce_update=False,
                     )
                 )
-                pending_ffn_gather = _launch_wide_read_gather(
-                    rt,
-                    pynccl,
-                    part,
-                    ffn_local_res,
-                    main_stream,
-                    rt.ev_ag_ffn_ready,
-                    rt.ev_ag_ffn_done,
-                )
 
-                routed_reduced_local = _join_reduce_scatter(
-                    pending_routed_rs, main_stream
-                )
-                routed_out_local = mlp.routed_expert_norm(routed_reduced_local)
-                routed_out_local, _ = mlp.routed_expert_up_proj(routed_out_local)
-
-                # Stage 5: Shared experts (Peer-First M0/M1 full-duplex Send/Recv).
-                _, ffn_in_full = _join_wide_read_gather(
-                    pending_ffn_gather,
-                    num_tokens,
-                    main_stream,
-                )
-                if use_peer_first_ffn:
-                    shared_reduced_local = _run_peer_first_p2p_reduce_scatter(
+                if use_own_first_ffn:
+                    pending_ffn_peer = _launch_wide_read_peer_p2p(
                         rt,
                         pynccl,
                         part,
-                        lambda s, e: mlp.shared_experts(
-                            slice_quantized_activation_128(ffn_in_full, s, e)
-                        ),
+                        ffn_local_res,
                         main_stream,
-                        rt.ev_p2p_ffn_ready,
-                        rt.ev_p2p_ffn_done,
+                        rt.ev_ag_ffn_ready,
+                        rt.ev_ag_ffn_done,
                     )
+                    routed_out_box: list[torch.Tensor] = []
+
+                    def _run_routed_epilogue() -> None:
+                        r_red = _join_reduce_scatter(pending_routed_rs, main_stream)
+                        r_norm = mlp.routed_expert_norm(r_red)
+                        r_up, _ = mlp.routed_expert_up_proj(r_norm)
+                        routed_out_box.append(r_up)
+
+                    shared_reduced_local = _run_own_first_4slot_ffn(
+                        rt,
+                        pynccl,
+                        part,
+                        pending_ffn_peer,
+                        mlp.shared_experts,
+                        main_stream,
+                        slot1_prologue_fn=_run_routed_epilogue,
+                    )
+                    routed_out_local = routed_out_box[0]
                 else:
-                    shared_partial = mlp.shared_experts(ffn_in_full)
-                    pending_shared_rs = _launch_reduce_scatter(
+                    pending_ffn_gather = _launch_wide_read_gather(
                         rt,
                         pynccl,
                         part,
-                        shared_partial,
+                        ffn_local_res,
                         main_stream,
-                        rt.ev_p2p_ffn_ready,
-                        rt.ev_p2p_ffn_done,
+                        rt.ev_ag_ffn_ready,
+                        rt.ev_ag_ffn_done,
                     )
-                    shared_reduced_local = _join_reduce_scatter(
-                        pending_shared_rs, main_stream
+                    routed_reduced_local = _join_reduce_scatter(
+                        pending_routed_rs, main_stream
                     )
+                    routed_out_local = mlp.routed_expert_norm(routed_reduced_local)
+                    routed_out_local, _ = mlp.routed_expert_up_proj(routed_out_local)
+                    _, ffn_in_full = _join_wide_read_gather(
+                        pending_ffn_gather,
+                        num_tokens,
+                        main_stream,
+                    )
+                    if use_peer_first_ffn:
+                        shared_reduced_local = _run_peer_first_p2p_reduce_scatter(
+                            rt,
+                            pynccl,
+                            part,
+                            lambda s, e: mlp.shared_experts(
+                                slice_quantized_activation_128(ffn_in_full, s, e)
+                            ),
+                            main_stream,
+                            rt.ev_p2p_ffn_ready,
+                            rt.ev_p2p_ffn_done,
+                        )
+                    else:
+                        shared_partial = mlp.shared_experts(ffn_in_full)
+                        pending_shared_rs = _launch_reduce_scatter(
+                            rt,
+                            pynccl,
+                            part,
+                            shared_partial,
+                            main_stream,
+                            rt.ev_p2p_ffn_ready,
+                            rt.ev_p2p_ffn_done,
+                        )
+                        shared_reduced_local = _join_reduce_scatter(
+                            pending_shared_rs, main_stream
+                        )
 
                 # Stage 6: Local M/2 ffn_wide_residual + next-layer mixer gather launch.
                 residual_streams, local_block_input = (
@@ -842,9 +1230,9 @@ def forward_sp_prefill_overlap(
 
             elif isinstance(layer.mlp, ClampedReLU2FeedForward):
                 dense_mlp = layer.mlp
-                normed_full, linear_full = _join_wide_read_gather(
+                normed_full, linear_full, pre_db = _join_wide_read_gather_with_db(
                     pending_mixer_gather,
-                    num_tokens,
+                    part,
                     main_stream,
                 )
                 if use_peer_first_mixer:
@@ -857,10 +1245,15 @@ def forward_sp_prefill_overlap(
                         normed_full,
                         linear_full,
                         main_stream,
+                        precomputed_decay_beta=pre_db,
                     )
                 else:
                     mixer_partial = _run_mixer_full(
-                        layer, positions, normed_full, linear_full
+                        layer,
+                        positions,
+                        normed_full,
+                        linear_full,
+                        precomputed_decay_beta=pre_db,
                     )
                     pending_mixer_rs = _launch_reduce_scatter(
                         rt,
@@ -892,46 +1285,65 @@ def forward_sp_prefill_overlap(
                         reduce_update=False,
                     )
                 )
-                pending_ffn_gather = _launch_wide_read_gather(
-                    rt,
-                    pynccl,
-                    part,
-                    ffn_local_res,
-                    main_stream,
-                    rt.ev_ag_ffn_ready,
-                    rt.ev_ag_ffn_done,
-                )
-                _, ffn_in_full = _join_wide_read_gather(
-                    pending_ffn_gather,
-                    num_tokens,
-                    main_stream,
-                )
-                if use_peer_first_ffn:
-                    dense_reduced_local = _run_peer_first_p2p_reduce_scatter(
+                if use_own_first_ffn:
+                    pending_ffn_peer = _launch_wide_read_peer_p2p(
                         rt,
                         pynccl,
                         part,
-                        lambda s, e: dense_mlp(
-                            slice_quantized_activation_128(ffn_in_full, s, e)
-                        ),
+                        ffn_local_res,
                         main_stream,
-                        rt.ev_p2p_ffn_ready,
-                        rt.ev_p2p_ffn_done,
+                        rt.ev_ag_ffn_ready,
+                        rt.ev_ag_ffn_done,
+                    )
+                    dense_reduced_local = _run_own_first_4slot_ffn(
+                        rt,
+                        pynccl,
+                        part,
+                        pending_ffn_peer,
+                        dense_mlp,
+                        main_stream,
                     )
                 else:
-                    dense_partial = dense_mlp(ffn_in_full)
-                    pending_dense_rs = _launch_reduce_scatter(
+                    pending_ffn_gather = _launch_wide_read_gather(
                         rt,
                         pynccl,
                         part,
-                        dense_partial,
+                        ffn_local_res,
                         main_stream,
-                        rt.ev_p2p_ffn_ready,
-                        rt.ev_p2p_ffn_done,
+                        rt.ev_ag_ffn_ready,
+                        rt.ev_ag_ffn_done,
                     )
-                    dense_reduced_local = _join_reduce_scatter(
-                        pending_dense_rs, main_stream
+                    _, ffn_in_full = _join_wide_read_gather(
+                        pending_ffn_gather,
+                        num_tokens,
+                        main_stream,
                     )
+                    if use_peer_first_ffn:
+                        dense_reduced_local = _run_peer_first_p2p_reduce_scatter(
+                            rt,
+                            pynccl,
+                            part,
+                            lambda s, e: dense_mlp(
+                                slice_quantized_activation_128(ffn_in_full, s, e)
+                            ),
+                            main_stream,
+                            rt.ev_p2p_ffn_ready,
+                            rt.ev_p2p_ffn_done,
+                        )
+                    else:
+                        dense_partial = dense_mlp(ffn_in_full)
+                        pending_dense_rs = _launch_reduce_scatter(
+                            rt,
+                            pynccl,
+                            part,
+                            dense_partial,
+                            main_stream,
+                            rt.ev_p2p_ffn_ready,
+                            rt.ev_p2p_ffn_done,
+                        )
+                        dense_reduced_local = _join_reduce_scatter(
+                            pending_dense_rs, main_stream
+                        )
 
                 residual_streams, local_block_input = (
                     layer.ffn_wide_residual.write_and_read(
@@ -945,9 +1357,9 @@ def forward_sp_prefill_overlap(
 
             else:
                 # Mixer-only block (`layer.mlp is None`).
-                normed_full, linear_full = _join_wide_read_gather(
+                normed_full, linear_full, pre_db = _join_wide_read_gather_with_db(
                     pending_mixer_gather,
-                    num_tokens,
+                    part,
                     main_stream,
                 )
                 if use_peer_first_mixer:
@@ -960,10 +1372,15 @@ def forward_sp_prefill_overlap(
                         normed_full,
                         linear_full,
                         main_stream,
+                        precomputed_decay_beta=pre_db,
                     )
                 else:
                     mixer_partial = _run_mixer_full(
-                        layer, positions, normed_full, linear_full
+                        layer,
+                        positions,
+                        normed_full,
+                        linear_full,
+                        precomputed_decay_beta=pre_db,
                     )
                     pending_mixer_rs = _launch_reduce_scatter(
                         rt,
@@ -989,6 +1406,7 @@ def forward_sp_prefill_overlap(
                 )
 
             if not is_last_layer:
+                next_layer = layers[rel_idx + 1]
                 pending_mixer_gather = _launch_wide_read_gather(
                     rt,
                     pynccl,
@@ -997,6 +1415,9 @@ def forward_sp_prefill_overlap(
                     main_stream,
                     rt.ev_ag_mixer_ready,
                     rt.ev_ag_mixer_done,
+                    gdp_full_db_weight=_gdp_db_weight_for(
+                        next_layer, local_block_input[0]
+                    ),
                 )
 
         # Final readout (`local_block_input[0][0]` holds `[m_local, 3072]` post-norm).

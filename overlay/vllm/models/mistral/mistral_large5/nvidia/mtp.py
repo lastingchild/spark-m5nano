@@ -18,7 +18,8 @@ from vllm.distributed import (
 from transformers import PreTrainedConfig
 
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import RowParallelLinear
@@ -57,6 +58,7 @@ from vllm.models.mistral.mistral_large5.nvidia.moe import MistralLatentMoE
 from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
     ensure_sm121_ops_loaded,
     quantize_mxfp4_linear_weight,
+    spark_zerocopy_packed_ar_enabled,
 )
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
     MistralSparseMQAAttention,
@@ -325,6 +327,57 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
             normed_attn, residual = self.input_layernorm(hidden_states, residual)
 
         shortcut_in = residual if self.has_shortcut else None
+        if (
+            self.packed_moe_allreduce
+            and isinstance(self.mlp, MistralLatentMoE)
+            and spark_zerocopy_packed_ar_enabled()
+        ):
+            out_rows = (
+                int(output_indices.shape[0])
+                if output_indices is not None
+                else int(normed_attn.shape[0])
+            )
+            packed_buf = torch.empty(
+                (out_rows, self.hidden_size + self.mlp.latent_size),
+                dtype=normed_attn.dtype,
+                device=normed_attn.device,
+            )
+            self.self_attn(
+                normed_attn,
+                output_indices=output_indices,
+                out_packed=(packed_buf, 0),
+            )
+            if output_indices is not None:
+                residual = residual.index_select(0, output_indices)
+                if shortcut_in is not None:
+                    shortcut_in = shortcut_in.index_select(0, output_indices)
+            assert shortcut_in is not None and self.mlp.shortcut_norm is not None
+            routed_in = self.mlp.shortcut_norm(shortcut_in)
+            router_logits, routed_latent = self.mlp.routed_frontend(
+                routed_in, routed_in
+            )
+            self.mlp.forward_routed_into_packed(
+                packed_buf,
+                self.hidden_size,
+                routed_latent,
+                router_logits,
+            )
+            packed_reduced = tensor_model_parallel_all_reduce(packed_buf)
+            if not residual.is_contiguous():
+                residual = residual.contiguous()
+            normed_ffn = torch.ops.vllm.sm121_strided_add_rmsnorm_from_packed(
+                packed_reduced,
+                0,
+                self.hidden_size,
+                residual,
+                self.post_attention_layernorm.weight,
+                float(self.post_attention_layernorm.variance_epsilon),
+            )
+            routed_reduced = packed_reduced[:, self.hidden_size :]
+            routed_out = self.mlp.routed_epilogue(routed_reduced, reduced=True)
+            shared_out = self.mlp.shared_experts(normed_ffn)
+            return routed_out + shared_out, residual
+
         attn_out = self.self_attn(normed_attn, output_indices=output_indices)
         if output_indices is not None:
             residual = residual.index_select(0, output_indices)
@@ -439,6 +492,7 @@ class MistralLarge5MTPModel(nn.Module):
         self.norm = RMSNorm(hidden_size, eps=config.rms_norm_eps)
         self.mtp_norm_mode = int(os.environ.get("SPARK_M5_MTP_NORM_MODE", "1"))
         self._prefill_output_indices: torch.Tensor | None = None
+        self._compiled_once: bool = False
         self._tp2_local_embed_mode: int | None = None
         self._tp2_local_embed_split: int = 0
         object.__setattr__(self, "_tp2_rank0_hi_embed", None)
@@ -526,7 +580,22 @@ class MistralLarge5MTPModel(nn.Module):
             )
         return self.embed_tokens(input_ids)
 
-    def forward(
+    def should_run_eager_prefill_compaction(self) -> bool:
+        """Bypass Dynamo-compiled MTP decode wrapper on real prefill steps (`output_indices != None`)."""
+        if (
+            not self._compiled_once
+            or self._prefill_output_indices is None
+            or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return False
+        fwd_ctx = get_forward_context()
+        return (
+            fwd_ctx.cudagraph_runtime_mode == CUDAGraphMode.NONE
+            and fwd_ctx.attn_metadata is not None
+        )
+
+    def _forward_impl(
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
@@ -561,6 +630,15 @@ class MistralLarge5MTPModel(nn.Module):
                 x = self.norm(x)
             return x
         return x + residual if residual is not None else x
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return self._forward_impl(input_ids, positions, hidden_states, inputs_embeds)
 
 
 class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
@@ -668,7 +746,14 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
         hidden_states: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return self.model(input_ids, positions, hidden_states, inputs_embeds)
+        if self.model.should_run_eager_prefill_compaction():
+            return self.model._forward_impl(
+                input_ids, positions, hidden_states, inputs_embeds
+            )
+        out = self.model(input_ids, positions, hidden_states, inputs_embeds)
+        if not torch.compiler.is_compiling():
+            self.model._compiled_once = True
+        return out
 
     def _norm_for_head(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self.model.mtp_norm_mode == 1:

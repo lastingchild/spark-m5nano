@@ -366,18 +366,14 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
         self._setup_kernel(layer, w13_weight, w2_weight, w13_scale, w2_scale)
         cast("Any", layer)._already_called_process_weights_after_loading = True
 
-    def apply(
+    def apply_into(
         self,
         layer: RoutedExperts,
         x: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
-        shared_experts: SharedExperts | None,
-        shared_experts_input: torch.Tensor | None,
-        workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        output: torch.Tensor,
     ) -> torch.Tensor:
-        del shared_experts, shared_experts_input, workspace
-        output = torch.empty_like(x)
         if x.shape[0] == 0:
             return output
         if not x.is_contiguous():
@@ -399,6 +395,20 @@ class MistralMxfp4Mxfp8BF16MoEMethod(OnlineMoEMethodBase):
             self._clamp_scale,
         )
         return output
+
+    def apply(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        shared_experts: SharedExperts | None,
+        shared_experts_input: torch.Tensor | None,
+        workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        del shared_experts, shared_experts_input, workspace
+        output = torch.empty_like(x)
+        return self.apply_into(layer, x, topk_weights, topk_ids, output)
 
 
 class MistralHopperOnlineMxfp4MoEMethod(Mxfp4OnlineMoEMethod):

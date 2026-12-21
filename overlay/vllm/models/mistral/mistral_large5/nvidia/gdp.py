@@ -237,6 +237,8 @@ _GroupWindowSlots = tuple[
     torch.Tensor, torch.Tensor, int, tuple[torch.Tensor, torch.Tensor]
 ]
 _WINDOW_SLOTS: tuple[object, list[_GroupWindowSlots]] | None = None
+_GroupNonSpecSlots = tuple[torch.Tensor, int, torch.Tensor]
+_NON_SPEC_READ_SLOTS: tuple[object, list[_GroupNonSpecSlots]] | None = None
 
 
 def group_window_slots(
@@ -265,6 +267,43 @@ def group_window_slots(
     return slots
 
 
+def group_non_spec_read_slots(
+    metadata: GDNAttentionMetadata | None,
+    slots_1d: torch.Tensor,
+) -> torch.Tensor:
+    """Build `max_width == 1` `read_slots` once per KV-cache group per forward."""
+    global _NON_SPEC_READ_SLOTS
+    num_seqs = int(slots_1d.shape[0])
+    group_slots = (
+        metadata.non_spec_state_indices_tensor
+        if metadata is not None and metadata.non_spec_state_indices_tensor is not None
+        else slots_1d
+    )
+    context = get_forward_context()
+    if _NON_SPEC_READ_SLOTS is None or _NON_SPEC_READ_SLOTS[0] is not context:
+        _NON_SPEC_READ_SLOTS = (context, [])
+    for key_slots, key_seqs, cached in _NON_SPEC_READ_SLOTS[1]:
+        if key_slots is group_slots and key_seqs == num_seqs:
+            return cached
+    s_i32 = slots_1d if slots_1d.dtype == torch.int32 else slots_1d.to(torch.int32)
+    read_slots = torch.where(s_i32 == NULL_BLOCK_ID, -1, s_i32)
+    _NON_SPEC_READ_SLOTS[1].append((group_slots, num_seqs, read_slots))
+    return read_slots
+
+
+def _zero_copy_beta_updates_4d(
+    beta_logits: torch.Tensor, batch: int, width: int
+) -> torch.Tensor:
+    """Return a zero-copy 4D `[batch, width, J, H]` view for `cake_gdp_mtp`.
+
+    `sm121_cake_gdp_mtp_kernel` indexes `beta_updates` with explicit 4D strides
+    `(bet_sb, bet_sw, bet_sj, bet_sh)`, so splitting dim 0 via `unflatten(0, (B, W))`
+    before `.transpose(2, 3)` eliminates all 32 per-step `.contiguous()` copy kernels
+    even when `beta_logits` is a strided `.split()` view (`stride(0) == 48 > 36`).
+    """
+    return beta_logits.unflatten(0, (batch, width)).transpose(2, 3)
+
+
 def gated_delta_net_decode_fp32_state_sm121(
     q: torch.Tensor,
     k_updates: torch.Tensor,
@@ -280,24 +319,25 @@ def gated_delta_net_decode_fp32_state_sm121(
     num_accepted_tokens: torch.Tensor | None,
     output: torch.Tensor,
     window_slots: tuple[torch.Tensor, torch.Tensor] | None = None,
+    non_spec_read_slots: torch.Tensor | None = None,
 ) -> None:
     """Native SM121 register-resident Cake GDP decode / MTP / ragged CopyVerify."""
     num_tokens, num_heads, key_dim = q.shape
     num_householder, value_dim = v_updates.shape[1], v_updates.shape[3]
     batch, max_width = state_indices.shape
 
-    beta_updates = beta_logits.transpose(1, 2)
-    if beta_updates.stride(-1) != 1:
-        beta_updates = beta_updates.contiguous()
-
     has_lb = decay_lower_bound is not None
     lb_val = float(decay_lower_bound) if has_lb else 0.0
 
     if max_width == 1 and num_tokens == batch:
         read_slots = (
-            state_indices[:, 0]
-            .to(torch.int32)
-            .masked_fill(state_indices[:, 0] == NULL_BLOCK_ID, -1)
+            non_spec_read_slots
+            if non_spec_read_slots is not None
+            else torch.where(
+                state_indices[:, 0] == NULL_BLOCK_ID,
+                -1,
+                state_indices[:, 0].to(torch.int32),
+            )
         )
         torch.ops.m5nano_sm121.cake_gdp_mtp(
             q.reshape(batch, 1, num_heads, key_dim),
@@ -308,7 +348,7 @@ def gated_delta_net_decode_fp32_state_sm121(
             a_log,
             decay.reshape(batch, 1, num_heads),
             dt_bias,
-            beta_updates.reshape(batch, 1, num_householder, num_heads),
+            _zero_copy_beta_updates_4d(beta_logits, batch, 1),
             None,
             None,
             output.view(batch, 1, num_heads, value_dim),
@@ -338,7 +378,7 @@ def gated_delta_net_decode_fp32_state_sm121(
                 a_log,
                 decay.reshape(batch, width, num_heads),
                 dt_bias,
-                beta_updates.reshape(batch, width, num_householder, num_heads),
+                _zero_copy_beta_updates_4d(beta_logits, batch, width),
                 snapshot_slots[:, :width],
                 None,
                 output.view(batch, width, num_heads, value_dim),
@@ -364,7 +404,7 @@ def gated_delta_net_decode_fp32_state_sm121(
         a_log,
         decay.reshape(1, num_tokens, num_heads),
         dt_bias,
-        beta_updates.reshape(1, num_tokens, num_householder, num_heads),
+        _zero_copy_beta_updates_4d(beta_logits, 1, num_tokens),
         snapshot_slots,
         qsl_i32,
         output.view(1, num_tokens, num_heads, value_dim),
@@ -492,6 +532,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             activation="silu",
         )
         self._sm121_onorm_mode: int | None = None
+        object.__setattr__(self, "_tp2_full_decay_beta_weight", None)
         set_weight_attrs(
             self.o_norm.weight, {"weight_loader": sharded_weight_loader(0)}
         )
@@ -742,7 +783,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         conv_state, conv_weight = self._conv_state_and_weight()
         weight = self.w_decay_beta.weight
         assert isinstance(weight, torch.Tensor)
-        kv_out = window_slots = None
+        kv_out = window_slots = non_spec_read_slots = None
         if num_accepted is not None and self.verify_glue:
             k_out = mixed_qkv.new_empty(
                 num_tokens, self.num_householder, self.local_k_heads, self.head_k_dim
@@ -752,6 +793,8 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             )
             kv_out = (k_out, v_out)
             window_slots = group_window_slots(metadata, state_indices, num_accepted)
+        elif num_accepted is None and self.sm121_native:
+            non_spec_read_slots = group_non_spec_read_slots(metadata, conv_slots)
         decay, beta_logits = gdn_decode_prep(
             mixed_qkv,
             conv_state,
@@ -776,6 +819,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             output[:num_tokens],
             kv_out,
             window_slots,
+            non_spec_read_slots,
         )
 
     def _forward_core(
@@ -908,6 +952,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         output: torch.Tensor,
         kv_out: tuple[torch.Tensor, torch.Tensor] | None = None,
         window_slots: tuple[torch.Tensor, torch.Tensor] | None = None,
+        non_spec_read_slots: torch.Tensor | None = None,
     ) -> None:
         q, k, v = self._split_qkv(mixed_qkv)
         ssm_state = self.kv_cache[1]
@@ -931,6 +976,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 num_accepted_tokens,
                 output,
                 window_slots,
+                non_spec_read_slots,
             )
             return
 
@@ -1083,6 +1129,11 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         if num_decode_tokens:
             num_decodes = metadata.num_decodes
             assert num_decode_tokens == num_decodes
+            non_spec_slots = (
+                group_non_spec_read_slots(metadata, state_indices[:num_decodes])
+                if self.sm121_native
+                else None
+            )
             self._decode(
                 mixed_qkv[:num_decodes],
                 decay[:num_decodes],
@@ -1091,6 +1142,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 query_start_loc[: num_decodes + 1],
                 None,
                 output[:num_decodes],
+                non_spec_read_slots=non_spec_slots,
             )
         if metadata.num_prefills:
             prefill_indices = metadata.prefill_state_indices
@@ -1145,6 +1197,34 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             output[num_decode_tokens:] = prefill_output
             ssm_state[prefill_indices] = final_state.to(ssm_state.dtype)
 
+    def ensure_tp2_full_decay_beta_weight(self, pynccl: Any) -> torch.Tensor | None:
+        """Lazily gather `[w_db_rank0; w_db_rank1]` (`[96, 3072]` BF16 = 576 KiB/layer)."""
+        cached = getattr(self, "_tp2_full_decay_beta_weight", None)
+        if isinstance(cached, torch.Tensor):
+            return cached
+        weight = getattr(self.w_decay_beta, "weight", None)
+        if (
+            self.tp_size != 2
+            or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing()
+            or isinstance(self.w_decay_beta, BaseLayerWithLoRA)
+            or not isinstance(self.w_decay_beta.quant_method, UnquantizedLinearMethod)
+            or getattr(self.w_decay_beta, "bias", None) is not None
+            or not isinstance(weight, torch.Tensor)
+            or not weight.is_cuda
+            or weight.dtype != torch.bfloat16
+        ):
+            return None
+        w_local = weight.detach().contiguous()
+        w_full = torch.empty(
+            (2 * int(w_local.shape[0]), int(w_local.shape[1])),
+            dtype=w_local.dtype,
+            device=w_local.device,
+        )
+        pynccl.all_gather(w_full, w_local)
+        object.__setattr__(self, "_tp2_full_decay_beta_weight", w_full)
+        return w_full
+
     def can_direct_mm_decay_beta(self, hidden_states: torch.Tensor) -> bool:
         weight = getattr(self.w_decay_beta, "weight", None)
         return (
@@ -1166,6 +1246,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         qkv_gate_input: torch.Tensor | QuantizedActivation,
         *,
         precomputed_decay_beta: torch.Tensor | None = None,
+        out_packed: tuple[torch.Tensor, int] | None = None,
     ) -> torch.Tensor:
         del positions
         max_small_m = sm121_bf16_small_m_max_tokens()
@@ -1219,6 +1300,60 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             layer_name=layer_name,
         )
         o_w = getattr(self.o_proj, "weight", None)
+        if out_packed is not None and not self.o_proj.reduce_results and _active_sp.get() is None:
+            packed_buf, col_offset = out_packed
+            if (
+                output.ndim == 2
+                and output.dtype == torch.bfloat16
+                and not isinstance(self.o_proj, BaseLayerWithLoRA)
+                and isinstance(self.o_proj.quant_method, UnquantizedLinearMethod)
+                and getattr(self.o_proj, "bias", None) is None
+                and isinstance(o_w, torch.Tensor)
+                and o_w.dtype == torch.bfloat16
+                and os.environ.get("SPARK_M5_FUSE_GDP_ONORM", "1") != "0"
+            ):
+                num_out = int(o_w.shape[0])
+                torch.ops.vllm.mistral_large5_gdp_o_norm_proj_into_packed(
+                    packed_buf,
+                    col_offset,
+                    num_out,
+                    output,
+                    gate,
+                    layer_name=layer_name,
+                    max_small_m=max_small_m,
+                )
+                return packed_buf.narrow(1, col_offset, num_out)
+            o_ws = getattr(self.o_proj, "weight_scale", None)
+            if (
+                output.ndim == 2
+                and output.dtype == torch.bfloat16
+                and not isinstance(self.o_proj, BaseLayerWithLoRA)
+                and isinstance(o_w, torch.Tensor)
+                and o_w.dtype == torch.float8_e4m3fn
+                and isinstance(o_ws, torch.Tensor)
+                and o_ws.dtype == torch.uint8
+                and hasattr(torch.ops.vllm, "sm121_mxfp8_linear_into_packed")
+            ):
+                from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+                    _sm121_small_m_gemv_max_tokens,
+                )
+
+                normed = self.o_norm(output, gate)
+                num_out = int(o_w.shape[0])
+                torch.ops.vllm.sm121_mxfp8_linear_into_packed(
+                    packed_buf,
+                    col_offset,
+                    num_out,
+                    normed,
+                    None,
+                    None,
+                    o_w,
+                    o_ws,
+                    getattr(self.o_proj, "bias", None),
+                    _sm121_small_m_gemv_max_tokens(),
+                )
+                return packed_buf.narrow(1, col_offset, num_out)
+
         if (
             max_small_m > 0
             and _active_sp.get() is None
@@ -1242,6 +1377,11 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 output = tensor_model_parallel_all_reduce(output)
             return output
         output, _ = call_row_parallel(self.o_proj, self.o_norm(output, gate))
+        if out_packed is not None:
+            packed_buf, col_offset = out_packed
+            dst = packed_buf.narrow(1, col_offset, int(output.shape[1]))
+            dst.copy_(output)
+            return dst
         return output
 
     def forward_pre_oproj(
@@ -1428,6 +1568,90 @@ direct_register_custom_op(
     op_name="mistral_large5_gdp_o_norm_proj",
     op_func=mistral_large5_gdp_o_norm_proj,
     fake_impl=_mistral_large5_gdp_o_norm_proj_fake,
+)
+
+
+def mistral_large5_gdp_o_norm_proj_into_packed(
+    packed_buf: torch.Tensor,
+    col_offset: int,
+    num_outputs: int,
+    output: torch.Tensor,
+    gate: torch.Tensor,
+    layer_name: LayerNameType,
+    max_small_m: int,
+) -> None:
+    layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
+    m, k = int(output.shape[0]), int(output.shape[1])
+    if m == 0 or num_outputs == 0:
+        return
+    w = layer.o_proj.weight
+    out_view = packed_buf.narrow(1, col_offset, num_outputs)
+    if (
+        1 <= m <= max_small_m
+        and 128 <= k <= 8192
+        and (k % 128) == 0
+        and output.is_cuda
+        and gate.is_cuda
+        and output.stride(1) == 1
+        and gate.stride(1) == 1
+        and w.is_contiguous()
+        and layer.o_norm.weight.is_contiguous()
+        and out_view.is_cuda
+        and out_view.dtype == torch.bfloat16
+        and out_view.stride(1) == 1
+    ):
+        mode = _calibrate_sm121_onorm_mode(layer)
+        if mode in (2, 3):
+            torch.ops.m5nano_sm121.bf16_small_m_gemv(
+                output,
+                w,
+                None,
+                layer.o_norm.weight,
+                gate,
+                float(
+                    getattr(
+                        layer.o_norm,
+                        "variance_epsilon",
+                        getattr(layer.o_norm, "eps", 1e-5),
+                    )
+                ),
+                int(layer.head_v_dim),
+                mode,
+                out_view,
+            )
+            return
+        normed = layer.o_norm(output, gate)
+        if normed.stride(1) != 1:
+            normed = normed.contiguous()
+        torch.ops.m5nano_sm121.bf16_small_m_gemv(
+            normed, w, None, None, None, 0.0, 0, 0, out_view
+        )
+        return
+    normed = layer.o_norm(output, gate)
+    if out_view.stride(1) == 1:
+        torch.mm(normed, w.t(), out=out_view)
+    else:
+        out_view.copy_(torch.mm(normed, w.t()))
+
+
+def _mistral_large5_gdp_o_norm_proj_into_packed_fake(
+    packed_buf: torch.Tensor,
+    col_offset: int,
+    num_outputs: int,
+    output: torch.Tensor,
+    gate: torch.Tensor,
+    layer_name: LayerNameType,
+    max_small_m: int,
+) -> None:
+    del packed_buf, col_offset, num_outputs, output, gate, layer_name, max_small_m
+    return None
+
+
+direct_register_custom_op(
+    op_name="mistral_large5_gdp_o_norm_proj_into_packed",
+    op_func=mistral_large5_gdp_o_norm_proj_into_packed,
+    mutates_args=["packed_buf"],
+    fake_impl=_mistral_large5_gdp_o_norm_proj_into_packed_fake,
 )
 
 

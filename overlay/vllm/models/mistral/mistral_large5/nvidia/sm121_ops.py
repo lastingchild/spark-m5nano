@@ -271,6 +271,27 @@ def ensure_sm121_ops_loaded() -> bool:
         ) -> None:
             return None
 
+    if hasattr(torch.ops.m5nano_sm121, "strided_rmsnorm_bf16"):
+        @torch.library.register_fake("m5nano_sm121::strided_rmsnorm_bf16")
+        def _strided_rmsnorm_bf16_fake(
+            out: torch.Tensor,
+            input: torch.Tensor,
+            weight: torch.Tensor,
+            eps: float,
+        ) -> None:
+            return None
+
+    if hasattr(torch.ops.m5nano_sm121, "strided_fused_add_rmsnorm_bf16"):
+        @torch.library.register_fake("m5nano_sm121::strided_fused_add_rmsnorm_bf16")
+        def _strided_fused_add_rmsnorm_bf16_fake(
+            out: torch.Tensor,
+            input: torch.Tensor,
+            residual: torch.Tensor,
+            weight: torch.Tensor,
+            eps: float,
+        ) -> None:
+            return None
+
     logger.info("Loaded SM121 native CUDA ops from %s", so_path)
     _LOADED = True
     return True
@@ -334,8 +355,18 @@ def sm121_bf16_small_m_max_tokens() -> int:
         and hasattr(torch.ops.m5nano_sm121, "bf16_small_m_gemv")
     ):
         return 0
-    raw = int(os.environ.get("SPARK_M5_BF16_SMALL_M_MAX_M", "8"))
-    return max(0, min(raw, 8))
+    raw = int(os.environ.get("SPARK_M5_BF16_SMALL_M_MAX_M", "16"))
+    return max(0, min(raw, 16))
+
+
+def spark_zerocopy_packed_ar_enabled() -> bool:
+    return os.environ.get("SPARK_M5_ZEROCOPY_PACKED_AR", "1") not in (
+        "0",
+        "false",
+        "False",
+        "off",
+        "OFF",
+    )
 
 
 def _sm121_bf16_gemv_dispatch(
@@ -534,4 +565,182 @@ direct_register_custom_op(
     op_name="sm121_bf16_rmsnorm_gemv_dispatch",
     op_func=_sm121_bf16_rmsnorm_gemv_dispatch,
     fake_impl=_sm121_bf16_rmsnorm_gemv_dispatch_fake,
+)
+
+
+def _sm121_bf16_gemv_into_packed(
+    packed_buf: torch.Tensor,
+    col_offset: int,
+    num_cols: int,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    max_small_m: int,
+) -> None:
+    m, k = int(x.shape[0]), int(x.shape[1])
+    if m == 0 or num_cols == 0:
+        return
+    out_view = packed_buf.narrow(1, col_offset, num_cols)
+    if (
+        1 <= m <= max_small_m
+        and 128 <= k <= _BF16_SMALL_M_MAX_K
+        and (k % 128) == 0
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.stride(1) == 1
+        and weight.is_cuda
+        and weight.dtype == torch.bfloat16
+        and weight.is_contiguous()
+        and out_view.is_cuda
+        and out_view.dtype == torch.bfloat16
+        and out_view.stride(1) == 1
+        and ensure_sm121_ops_loaded()
+        and hasattr(torch.ops.m5nano_sm121, "bf16_small_m_gemv")
+        and (
+            bias is None
+            or (
+                bias.is_cuda
+                and bias.dtype == torch.bfloat16
+                and bias.is_contiguous()
+                and bias.numel() == num_cols
+            )
+        )
+    ):
+        torch.ops.m5nano_sm121.bf16_small_m_gemv(
+            x, weight, bias, None, None, 0.0, 0, 0, out_view
+        )
+        return
+
+    x_c = x if x.is_contiguous() else x.contiguous()
+    if bias is None and out_view.stride(1) == 1:
+        torch.mm(x_c, weight.t(), out=out_view)
+    else:
+        out_view.copy_(F.linear(x_c, weight, bias))
+
+
+def _sm121_bf16_gemv_into_packed_fake(
+    packed_buf: torch.Tensor,
+    col_offset: int,
+    num_cols: int,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    max_small_m: int,
+) -> None:
+    del packed_buf, col_offset, num_cols, x, weight, bias, max_small_m
+    return None
+
+
+def _sm121_strided_rmsnorm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    m, d = int(x.shape[0]), int(x.shape[1])
+    out = torch.empty((m, d), dtype=x.dtype, device=x.device)
+    if m == 0 or d == 0:
+        return out
+    if (
+        x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.stride(1) == 1
+        and weight.is_cuda
+        and weight.dtype == torch.bfloat16
+        and weight.is_contiguous()
+        and ensure_sm121_ops_loaded()
+        and hasattr(torch.ops.m5nano_sm121, "strided_rmsnorm_bf16")
+    ):
+        torch.ops.m5nano_sm121.strided_rmsnorm_bf16(out, x, weight, eps)
+        return out
+    x_c = x if x.is_contiguous() else x.contiguous()
+    if x_c.is_cuda and hasattr(torch.ops, "_C") and hasattr(torch.ops._C, "rms_norm"):
+        torch.ops._C.rms_norm(out, x_c, weight, eps)
+        return out
+    xf = x_c.float()
+    rstd = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    out.copy_((xf * rstd * weight.float()).to(x.dtype))
+    return out
+
+
+def _sm121_strided_rmsnorm_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    del weight, eps
+    return torch.empty((x.shape[0], x.shape[1]), dtype=x.dtype, device=x.device)
+
+
+def _sm121_strided_add_rmsnorm_from_packed(
+    packed_buf: torch.Tensor,
+    col_offset: int,
+    num_cols: int,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    m = int(packed_buf.shape[0])
+    out = torch.empty((m, num_cols), dtype=packed_buf.dtype, device=packed_buf.device)
+    if m == 0 or num_cols == 0:
+        return out
+    x_view = packed_buf.narrow(1, col_offset, num_cols)
+    if (
+        x_view.is_cuda
+        and x_view.dtype == torch.bfloat16
+        and x_view.stride(1) == 1
+        and residual.is_cuda
+        and residual.dtype == torch.bfloat16
+        and residual.stride(1) == 1
+        and weight.is_cuda
+        and weight.dtype == torch.bfloat16
+        and weight.is_contiguous()
+        and ensure_sm121_ops_loaded()
+        and hasattr(torch.ops.m5nano_sm121, "strided_fused_add_rmsnorm_bf16")
+    ):
+        torch.ops.m5nano_sm121.strided_fused_add_rmsnorm_bf16(
+            out, x_view, residual, weight, eps
+        )
+        return out
+    z = (x_view.float() + residual.float()).to(residual.dtype)
+    residual.copy_(z)
+    zf = z.float()
+    rstd = torch.rsqrt(zf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    out.copy_((zf * rstd * weight.float()).to(packed_buf.dtype))
+    return out
+
+
+def _sm121_strided_add_rmsnorm_from_packed_fake(
+    packed_buf: torch.Tensor,
+    col_offset: int,
+    num_cols: int,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    del col_offset, residual, weight, eps
+    return torch.empty(
+        (packed_buf.shape[0], num_cols),
+        dtype=packed_buf.dtype,
+        device=packed_buf.device,
+    )
+
+
+direct_register_custom_op(
+    op_name="sm121_bf16_gemv_into_packed",
+    op_func=_sm121_bf16_gemv_into_packed,
+    mutates_args=["packed_buf"],
+    fake_impl=_sm121_bf16_gemv_into_packed_fake,
+)
+
+direct_register_custom_op(
+    op_name="sm121_strided_rmsnorm",
+    op_func=_sm121_strided_rmsnorm,
+    fake_impl=_sm121_strided_rmsnorm_fake,
+)
+
+direct_register_custom_op(
+    op_name="sm121_strided_add_rmsnorm_from_packed",
+    op_func=_sm121_strided_add_rmsnorm_from_packed,
+    mutates_args=["residual"],
+    fake_impl=_sm121_strided_add_rmsnorm_from_packed_fake,
 )

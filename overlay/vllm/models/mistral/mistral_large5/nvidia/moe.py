@@ -5,6 +5,7 @@
 from collections.abc import Callable
 from functools import partial
 from typing import Literal, assert_never
+import weakref
 
 import torch
 from torch import nn
@@ -47,6 +48,16 @@ from vllm.models.mistral.mistral_large5.nvidia.sp_residual import local_router_l
 from vllm.models.mistral.mistral_large5.nvidia.wide_residual import WideResidualReadout
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.torch_utils import (
+    LayerNameType,
+    _encode_layer_name,
+    _resolve_layer_name,
+    direct_register_custom_op,
+)
+
+_ML5_LATENT_MOE_REGISTRY: weakref.WeakValueDictionary[str, "MistralLatentMoE"] = (
+    weakref.WeakValueDictionary()
+)
 
 RouterBiasSpace = Literal["logit", "score"]
 
@@ -398,6 +409,8 @@ class MistralLatentMoE(nn.Module):
         self._top_k = int(config.num_experts_per_tok)
         self.latent_size = latent_size
         self.hidden_size = hidden_size
+        self._moe_registry_key = f"{prefix}@{id(self)}"
+        _ML5_LATENT_MOE_REGISTRY[self._moe_registry_key] = self
         self.shared_experts = ClampedReLU2FeedForward(
             hidden_size=hidden_size,
             intermediate_size=config.moe_intermediate_size * num_shared,
@@ -570,6 +583,56 @@ class MistralLatentMoE(nn.Module):
         routed_input, _ = self.routed_expert_down_proj(down_proj_input)
         return router_logits, routed_input
 
+    def forward_routed_into_packed(
+        self,
+        packed_buf: torch.Tensor,
+        col_offset: int,
+        routed_input: torch.Tensor,
+        router_logits: torch.Tensor,
+    ) -> None:
+        """Write unreduced routed-MoE partial output directly into `packed_buf[:, col_offset:]`."""
+        torch.ops.vllm.mistral_large5_routed_moe_into_packed(
+            packed_buf,
+            col_offset,
+            self.latent_size,
+            routed_input,
+            router_logits,
+            _encode_layer_name(self._moe_registry_key),
+        )
+
+    def _execute_routed_into_view(
+        self,
+        routed_input: torch.Tensor,
+        router_logits: torch.Tensor,
+        out_view: torch.Tensor,
+    ) -> None:
+        routed_experts = getattr(self.experts, "routed_experts", None)
+        qm = getattr(routed_experts, "quant_method", None)
+        if (
+            self.can_run_sp_local_routing()
+            and hasattr(qm, "apply_into")
+            and float(getattr(self.experts, "routed_scaling_factor", 1.0)) == 1.0
+            and out_view.is_cuda
+            and out_view.dtype == torch.bfloat16
+            and out_view.stride(1) == 1
+        ):
+            assert self._routing_function is not None
+            topk_weights, topk_ids = self._routing_function(
+                routed_input,
+                router_logits,
+                self._top_k,
+                True,
+            )
+            qm.apply_into(
+                routed_experts,
+                routed_input,
+                topk_weights,
+                topk_ids,
+                out_view,
+            )
+            return
+        out_view.copy_(self.experts(routed_input, router_logits))
+
     def routed_epilogue(
         self, routed_output: torch.Tensor, reduced: bool
     ) -> torch.Tensor:
@@ -586,8 +649,21 @@ class MistralLatentMoE(nn.Module):
                 max_small_m,
             )
         if not routed_output.is_contiguous():
-            routed_output = routed_output.contiguous()
-        routed_output = self.routed_expert_norm(routed_output)
+            if (
+                routed_output.is_cuda
+                and routed_output.ndim == 2
+                and routed_output.dtype == torch.bfloat16
+                and routed_output.stride(1) == 1
+            ):
+                routed_output = torch.ops.vllm.sm121_strided_rmsnorm(
+                    routed_output,
+                    self.routed_expert_norm.weight,
+                    float(self.routed_expert_norm.variance_epsilon),
+                )
+            else:
+                routed_output = self.routed_expert_norm(routed_output.contiguous())
+        else:
+            routed_output = self.routed_expert_norm(routed_output)
         routed_output, _ = self.routed_expert_up_proj(routed_output)
         return routed_output
 
@@ -614,3 +690,40 @@ class MistralLatentMoE(nn.Module):
         routed_output = self.routed_epilogue(routed_output, reduced=True)
         shared_output = self.shared_experts(ffn_input)
         return routed_output, shared_output
+
+
+def _mistral_large5_routed_moe_into_packed(
+    packed_buf: torch.Tensor,
+    col_offset: int,
+    num_cols: int,
+    routed_input: torch.Tensor,
+    router_logits: torch.Tensor,
+    layer_key: LayerNameType,
+) -> None:
+    if packed_buf.shape[0] == 0 or num_cols == 0:
+        return
+    key = _resolve_layer_name(layer_key)
+    moe = _ML5_LATENT_MOE_REGISTRY.get(key)
+    assert moe is not None, f"Missing MistralLatentMoE registry entry for {key}"
+    out_view = packed_buf.narrow(1, col_offset, num_cols)
+    moe._execute_routed_into_view(routed_input, router_logits, out_view)
+
+
+def _mistral_large5_routed_moe_into_packed_fake(
+    packed_buf: torch.Tensor,
+    col_offset: int,
+    num_cols: int,
+    routed_input: torch.Tensor,
+    router_logits: torch.Tensor,
+    layer_key: LayerNameType,
+) -> None:
+    del packed_buf, col_offset, num_cols, routed_input, router_logits, layer_key
+    return None
+
+
+direct_register_custom_op(
+    op_name="mistral_large5_routed_moe_into_packed",
+    op_func=_mistral_large5_routed_moe_into_packed,
+    mutates_args=["packed_buf"],
+    fake_impl=_mistral_large5_routed_moe_into_packed_fake,
+)

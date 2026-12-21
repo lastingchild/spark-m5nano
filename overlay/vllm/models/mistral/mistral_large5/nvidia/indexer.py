@@ -1877,6 +1877,195 @@ class MistralLarge5Indexer(nn.Module):
             )
         return res
 
+    def can_compact_prefill_rows(self, num_tokens: int) -> bool:
+        """Return True when `forward_selected_rows` can score only `output_indices`."""
+        if (
+            not self.use_fused_fp8
+            or not self._use_sm121_4h_indexer
+            or num_tokens <= 1
+            or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing()
+            or (is_deep_gemm_supported() and not _DEEP_GEMM_JIT_WARMED)
+        ):
+            return False
+        forward_context = get_forward_context()
+        attn_metadata = forward_context.attn_metadata
+        if not isinstance(attn_metadata, dict):
+            return False
+        meta = attn_metadata.get(self.k_cache.prefix)
+        if (
+            not isinstance(meta, DeepseekV32IndexerMetadata)
+            or meta.num_prefills <= 0
+            or meta.num_decodes > 0
+            or meta.prefill is None
+        ):
+            return False
+        op = self.indexer_op
+        if op.use_fp4_cache or op.use_pcp or op.dcp_world_size > 1:
+            return False
+        if forward_context.cudagraph_runtime_mode != CUDAGraphMode.FULL:
+            dense_mha_layer = op.dense_mha_metadata_layer_name
+            if dense_mha_layer:
+                mla_metadata = attn_metadata.get(dense_mha_layer)
+                prefill_mha = getattr(mla_metadata, "prefill", None)
+                if (
+                    getattr(prefill_mha, "use_dense_mha", False)
+                    and getattr(mla_metadata, "num_decode_tokens", -1) == 0
+                ):
+                    return False
+        return True
+
+    def forward_selected_rows(
+        self,
+        hidden_states: torch.Tensor,
+        output_indices: torch.Tensor,
+    ) -> torch.Tensor:
+        """Wave 4E-1: Write all `M` FP8 indexer keys, score & top-k only `output_indices`."""
+        num_tokens = int(hidden_states.shape[0])
+        k_out = int(output_indices.shape[0])
+        if k_out <= 0 or k_out >= num_tokens or not self.can_compact_prefill_rows(num_tokens):
+            full_buf = self.forward(hidden_states)
+            idx_i64 = (
+                output_indices
+                if output_indices.dtype == torch.int64
+                else output_indices.to(torch.int64)
+            )
+            return full_buf.index_select(0, idx_i64)[:, : self.topk_tokens]
+
+        dev = hidden_states.device
+        idx_i64 = (
+            output_indices
+            if output_indices.dtype == torch.int64
+            else output_indices.to(torch.int64)
+        )
+        encoded_prefix = _encode_layer_name(self.k_cache.prefix)
+
+        # 1. Populate self-addressed FP8 key cache for ALL M prompt tokens.
+        kw, _ = self.wk_weights_proj(hidden_states)
+        k, weights_all = kw.split([self.head_dim, self.n_heads], dim=-1)
+        assert self.k_norm.weight is not None and self.k_norm.bias is not None
+        torch.ops.vllm.mistral_large5_indexer_k_norm_cache_write(
+            k,
+            self.k_norm.weight,
+            self.k_norm.bias,
+            float(self.k_norm.eps),
+            self.k_cache.paged_kv_cache,
+            encoded_prefix,
+            self.k_amax_floor,
+        )
+
+        # 2. Project & quantize queries ONLY for the `k_out` request-tail tokens.
+        h_sel = hidden_states.index_select(0, idx_i64)
+        w_sel = weights_all.index_select(0, idx_i64)
+        q_in_sel = self.q_input_norm(h_sel)
+        q_sel, _ = self.wq_b(q_in_sel)
+        q_sel = q_sel.view(k_out, self.n_heads, self.head_dim)
+        compact_topk = torch.full(
+            (k_out, self.topk_tokens),
+            -1,
+            dtype=self.topk_indices_buffer.dtype,
+            device=dev,
+        )
+        q_fp8_sel, w_scaled_sel = (
+            torch.ops.vllm.mistral_large5_indexer_q_quant_scale(
+                q_sel,
+                w_sel,
+                self.n_heads_padded,
+                self.weights_scale,
+                self.q_amax_floor,
+                compact_topk,
+                encoded_prefix,
+                True,
+            )
+        )
+
+        # 3. Score & select top-k ONLY on chunks containing `output_indices`.
+        attn_metadata = get_forward_context().attn_metadata
+        assert isinstance(attn_metadata, dict)
+        meta = attn_metadata[self.k_cache.prefix]
+        assert isinstance(meta, DeepseekV32IndexerMetadata) and meta.prefill is not None
+
+        fp8_dtype = current_platform.fp8_dtype()
+        values_spec, scales_spec = _gather_workspace_shapes(
+            self.indexer_op.max_total_seq_len, self.head_dim, fp8_dtype, False
+        )
+        k_quant_full, k_scale_full = current_workspace_manager().get_simultaneous(
+            values_spec,
+            scales_spec,
+        )
+
+        pending_gather_chunk: Any = None
+        for chunk in meta.prefill.chunks:
+            if not chunk.skip_kv_gather:
+                pending_gather_chunk = chunk
+            t_start = int(chunk.token_start)
+            t_end = int(chunk.token_end)
+            in_chunk = (idx_i64 >= t_start) & (idx_i64 < t_end)
+            sel_pos = torch.nonzero(in_chunk, as_tuple=False).squeeze(-1)
+            m_sel = int(sel_pos.numel())
+            if m_sel <= 0:
+                continue
+
+            if pending_gather_chunk is not None:
+                assert pending_gather_chunk.local_cu_seq_lens is not None
+                if pending_gather_chunk.local_total_seq_lens > 0:
+                    ops.cp_gather_indexer_k_quant_cache(
+                        self.k_cache.paged_kv_cache,
+                        k_quant_full[: pending_gather_chunk.max_local_total_seq_lens],
+                        k_scale_full[: pending_gather_chunk.max_local_total_seq_lens],
+                        pending_gather_chunk.block_table,
+                        pending_gather_chunk.local_cu_seq_lens,
+                    )
+                pending_gather_chunk = None
+
+            k_quant = k_quant_full[: chunk.max_local_total_seq_lens]
+            k_scale = k_scale_full[: chunk.max_local_total_seq_lens]
+            n_kv = int(k_quant.shape[0])
+            if chunk.local_total_seq_lens == 0 or n_kv == 0:
+                continue
+
+            rel_idx = idx_i64.index_select(0, sel_pos) - t_start
+            ks_sel = chunk.cu_seqlen_ks.index_select(0, rel_idx)
+            ke_sel = chunk.cu_seqlen_ke.index_select(0, rel_idx)
+            q_sub = q_fp8_sel.index_select(0, sel_pos)[:, :4, :]
+            w_sub = w_scaled_sel.index_select(0, sel_pos)[:, :4]
+            sel_topk = torch.full(
+                (m_sel, self.topk_tokens),
+                -1,
+                dtype=compact_topk.dtype,
+                device=dev,
+            )
+            k_scale_f32 = k_scale.view(torch.float32).squeeze(-1)
+            sub_step = compute_ml5_indexer_subchunk_rows(n_kv, self._score_cap_bytes)
+            for q_off in range(0, m_sel, sub_step):
+                sub_rows = min(sub_step, m_sel - q_off)
+                ks_sub = ks_sel[q_off : q_off + sub_rows]
+                ke_sub = ke_sel[q_off : q_off + sub_rows]
+                scores_view = torch.ops.m5nano_sm121.dsa_indexer_score_4h_prefill(
+                    q_sub[q_off : q_off + sub_rows],
+                    w_sub[q_off : q_off + sub_rows],
+                    k_quant,
+                    k_scale_f32,
+                    ks_sub,
+                    ke_sub,
+                )
+                ops.top_k_per_row_prefill(
+                    scores_view,
+                    ks_sub,
+                    ke_sub,
+                    sel_topk[q_off : q_off + sub_rows],
+                    sub_rows,
+                    scores_view.stride(0),
+                    scores_view.stride(1),
+                    self.topk_tokens,
+                )
+            compact_topk.index_copy_(0, sel_pos, sel_topk)
+
+        self.topk_indices_buffer[:num_tokens, : self.topk_tokens].index_copy_(
+            0, idx_i64, compact_topk
+        )
+        return compact_topk
+
     def forward(
         self,
         hidden_states: torch.Tensor,

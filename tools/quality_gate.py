@@ -1,21 +1,28 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Quantitative quality gate for Mistral 5 Nano (greedy text + logprobs + KL/PPL diff).
+"""Quantitative quality gate for Mistral 5 Nano (greedy text + logprobs + bounded KL/PPL diff).
 
 Usage:
   python3 quality_gate.py collect --url http://127.0.0.1:8000 --out opt.json
   python3 quality_gate.py compare base.json opt.json
+  python3 quality_gate.py --compare base.json --url http://127.0.0.1:8000 --out opt.json
 """
+from __future__ import annotations
+
 import argparse
 import json
 import math
 import re
 import sys
+import tempfile
+import urllib.error
 import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bench_sparkdash_protocol import DEFAULT_MODEL, CooldownConfig, default_api_url, wait_cooldown
+
+DEFAULT_TOP_LOGPROBS = 20
 
 PROMPTS = [
     ("ko_short_1", "한국 부가가치세 간이과세자와 일반과세자의 핵심 차이 3가지를 간단히 정리해줘."),
@@ -29,6 +36,26 @@ PROMPTS = [
     ("code_2", "Write a Python class for an LRU Cache with O(1) get and put using OrderedDict. Output only the code."),
     ("code_3", "Write a SQL query to find the top 3 customers by total order amount in 2026 from tables customers(id, name) and orders(id, customer_id, amount, order_date)."),
 ]
+
+
+def _logaddexp(a: float, b: float) -> float:
+    hi, lo = (a, b) if a >= b else (b, a)
+    if not math.isfinite(lo):
+        return hi
+    return min(0.0, hi + math.log1p(math.exp(lo - hi)))
+
+
+def _extract_step_top_logprobs(top_items: list[dict]) -> dict[str, float]:
+    """Merge duplicate surface-token strings via logaddexp instead of overwriting."""
+    merged: dict[str, float] = {}
+    for item in top_items:
+        tok = item["token"]
+        lp = float(item["logprob"])
+        if tok in merged:
+            merged[tok] = _logaddexp(merged[tok], lp)
+        else:
+            merged[tok] = lp
+    return merged
 
 
 def has_repetition_loop(text: str) -> bool:
@@ -50,6 +77,18 @@ def has_repetition_loop(text: str) -> bool:
     return False
 
 
+def _post_chat_completion(url: str, payload: dict) -> dict:
+    body = json.dumps(payload).encode()
+    req = urllib.request.Request(
+        f"{url.rstrip('/')}/v1/chat/completions",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return json.loads(r.read().decode())
+
+
 def collect(
     url: str,
     model: str,
@@ -57,7 +96,11 @@ def collect(
     max_tokens: int,
     reasoning_effort: str = "none",
     cool: CooldownConfig | None = None,
+    top_logprobs: int = DEFAULT_TOP_LOGPROBS,
 ) -> None:
+    if top_logprobs < 1 or top_logprobs > 20:
+        raise ValueError(f"--top-logprobs must be in [1, 20], got {top_logprobs}")
+    active_top_k = top_logprobs
     results = []
     loops = 0
     if cool is not None:
@@ -71,19 +114,29 @@ def collect(
             "max_tokens": max_tokens,
             "temperature": 0.0,
             "logprobs": True,
-            "top_logprobs": 5,
+            "top_logprobs": active_top_k,
         }
         if reasoning_effort and reasoning_effort != "default":
             payload["reasoning_effort"] = reasoning_effort
-        body = json.dumps(payload).encode()
-        req = urllib.request.Request(
-            f"{url.rstrip('/')}/v1/chat/completions",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=120) as r:
-            resp = json.loads(r.read().decode())
+        try:
+            resp = _post_chat_completion(url, payload)
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode(errors="replace")
+            except Exception:
+                pass
+            if exc.code == 400 and active_top_k > 5 and "logprob" in err_body.lower():
+                print(
+                    f"[warn] server rejected top_logprobs={active_top_k} (HTTP 400); "
+                    f"falling back to top_logprobs=5",
+                    file=sys.stderr,
+                )
+                active_top_k = 5
+                payload["top_logprobs"] = active_top_k
+                resp = _post_chat_completion(url, payload)
+            else:
+                raise
         choice = resp["choices"][0]
         msg = choice["message"]
         r_txt = msg.get("reasoning_content") or msg.get("reasoning") or ""
@@ -91,9 +144,9 @@ def collect(
         text = (r_txt + "\n---\n" + c_txt) if r_txt else c_txt
         lp_items = (choice.get("logprobs") or {}).get("content") or []
         toks = [x["token"] for x in lp_items]
-        lps = [x["logprob"] for x in lp_items]
+        lps = [float(x["logprob"]) for x in lp_items]
         top_lps = [
-            {t["token"]: t["logprob"] for t in (x.get("top_logprobs") or [])}
+            _extract_step_top_logprobs(x.get("top_logprobs") or [])
             for x in lp_items
         ]
         ppl = math.exp(-sum(lps) / max(len(lps), 1)) if lps else float("nan")
@@ -104,6 +157,7 @@ def collect(
             "id": pid,
             "prompt_tokens": resp["usage"]["prompt_tokens"],
             "completion_tokens": resp["usage"]["completion_tokens"],
+            "top_logprobs_k": active_top_k,
             "ppl": ppl,
             "loop": loop,
             "tokens": toks,
@@ -112,10 +166,17 @@ def collect(
             "preview": text[:200].replace("\n", " "),
         })
         flag = " [LOOP!]" if loop else ""
-        print(f"[{pid:10s}] pt={resp['usage']['prompt_tokens']:3d} ct={resp['usage']['completion_tokens']:3d} ppl={ppl:.3f}{flag} | {text[:90].replace(chr(10), ' ')}")
+        print(
+            f"[{pid:10s}] pt={resp['usage']['prompt_tokens']:3d} "
+            f"ct={resp['usage']['completion_tokens']:3d} k={active_top_k:2d} "
+            f"ppl={ppl:.3f}{flag} | {text[:90].replace(chr(10), ' ')}"
+        )
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     Path(out_path).write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"\nSaved {len(results)} results to {out_path} (loops={loops}/{len(results)})")
+    print(
+        f"\nSaved {len(results)} results to {out_path} "
+        f"(top_logprobs={active_top_k}, loops={loops}/{len(results)})"
+    )
 
 
 def percentile(vals: list[float], q: float) -> float:
@@ -131,12 +192,104 @@ def percentile(vals: list[float], q: float) -> float:
     return s[lo] * (1.0 - frac) + s[hi] * frac
 
 
+def compute_step_kl(
+    pb: dict[str, float],
+    po: dict[str, float],
+    legacy_floor: float = -20.0,
+) -> tuple[float, float, int, int, float]:
+    """Compute truncation-free k-floor bounded KLD and legacy -20 cliff KLD.
+
+    For any candidate token in `pb` that slipped below top-k in `po`, its true
+    logprob in `opt` is bounded above by `k_floor = min(po.values())` (the k-th
+    rank logprob returned by `opt`) rather than an arbitrary `-20.0` cliff.
+    When `opt` leaves > 0.1% probability mass outside top-k (`sum_po < 0.999`),
+    missing tokens are further constrained by `rem_po = 1 - sum_po` via the
+    log-sum inequality, and the `(K+1)`-th remainder bucket `V \\ S_b` is added
+    so the `(K+1)`-event partition remains a valid normalized distribution.
+    """
+    if not pb:
+        return 0.0, 0.0, 0, 0, 0.0
+
+    k_floor = min(po.values()) if po else legacy_floor
+    sum_po = sum(math.exp(v) for v in po.values()) if po else 0.0
+    rem_po = max(0.0, 1.0 - sum_po)
+
+    missing = [tok for tok in pb if tok not in po]
+    oov_count = len(missing)
+    miss_base_mass = sum(math.exp(pb[tok]) for tok in missing)
+
+    use_tail_cap = (
+        oov_count > 0
+        and sum_po < 0.999
+        and rem_po > 1e-9
+        and miss_base_mass > 0.0
+    )
+    log_tail_scale = (
+        math.log(rem_po) - math.log(miss_base_mass) if use_tail_cap else 0.0
+    )
+
+    kl_bounded = 0.0
+    kl_legacy = 0.0
+    sum_pb = 0.0
+    sum_po_on_sb = 0.0
+
+    for tok, lb in pb.items():
+        p_b = math.exp(lb)
+        sum_pb += p_b
+
+        lo_leg = po.get(tok, legacy_floor)
+        kl_legacy += p_b * (lb - lo_leg)
+
+        if tok in po:
+            lo_bnd = po[tok]
+        else:
+            lo_bnd = k_floor
+            if use_tail_cap:
+                lo_bnd = min(lo_bnd, lb + log_tail_scale)
+        kl_bounded += p_b * (lb - lo_bnd)
+        sum_po_on_sb += math.exp(lo_bnd)
+
+    rem_pb = 1.0 - sum_pb
+    rem_po_sb = 1.0 - sum_po_on_sb
+    if rem_pb > 1e-4 and rem_po_sb > 1e-9:
+        kl_bounded += rem_pb * (math.log(rem_pb) - math.log(rem_po_sb))
+
+    return (
+        max(kl_bounded, 0.0),
+        max(kl_legacy, 0.0),
+        oov_count,
+        len(pb),
+        min(sum_pb, 1.0),
+    )
+
+
+def _infer_top_k(records: dict[str, dict]) -> int:
+    declared = [int(r["top_logprobs_k"]) for r in records.values() if "top_logprobs_k" in r]
+    if declared:
+        return max(declared)
+    observed = [
+        len(step)
+        for r in records.values()
+        for step in (r.get("top_logprobs") or [])
+        if step
+    ]
+    return max(observed, default=0)
+
+
 def compare(base_path: str, opt_path: str) -> None:
     base = {r["id"]: r for r in json.loads(Path(base_path).read_text(encoding="utf-8"))}
     opt = {r["id"]: r for r in json.loads(Path(opt_path).read_text(encoding="utf-8"))}
+    kb = _infer_top_k(base)
+    ko = _infer_top_k(opt)
+
     exact_matches = 0
     total_ppl_base, total_ppl_opt = [], []
-    all_kls = []
+    all_kls_bounded: list[float] = []
+    all_kls_legacy: list[float] = []
+    all_base_masses: list[float] = []
+    total_oov = 0
+    total_cands = 0
+
     for pid, b in base.items():
         o = opt[pid]
         bt, ot = b["tokens"], o["tokens"]
@@ -144,70 +297,167 @@ def compare(base_path: str, opt_path: str) -> None:
         same = bt == ot
         if same:
             exact_matches += 1
-        # Top-5 KL on shared prefix
-        kls = []
+
+        kls_bnd: list[float] = []
+        kls_leg: list[float] = []
+        prompt_oov = 0
+        prompt_cands = 0
         for i in range(first_diff):
             pb = b["top_logprobs"][i]
             po = o["top_logprobs"][i]
-            kl = 0.0
-            for tok, lb in pb.items():
-                lo = po.get(tok, -20.0)
-                kl += math.exp(lb) * (lb - lo)
-            kls.append(max(kl, 0.0))
-        all_kls.extend(kls)
-        mean_kl = sum(kls) / max(len(kls), 1)
-        kl_p50 = percentile(kls, 0.50)
-        kl_p95 = percentile(kls, 0.95)
+            kl_b, kl_l, oov_c, cand_c, b_mass = compute_step_kl(pb, po)
+            kls_bnd.append(kl_b)
+            kls_leg.append(kl_l)
+            all_base_masses.append(b_mass)
+            prompt_oov += oov_c
+            prompt_cands += cand_c
+
+        all_kls_bounded.extend(kls_bnd)
+        all_kls_legacy.extend(kls_leg)
+        total_oov += prompt_oov
+        total_cands += prompt_cands
+
+        mean_kl = sum(kls_bnd) / max(len(kls_bnd), 1)
+        kl_p50 = percentile(kls_bnd, 0.50)
+        kl_p95 = percentile(kls_bnd, 0.95)
+        kl_max = max(kls_bnd, default=0.0)
         dppl = (o["ppl"] - b["ppl"]) / max(b["ppl"], 1e-9) * 100.0
         total_ppl_base.append(b["ppl"])
         total_ppl_opt.append(o["ppl"])
         print(
             f"[{pid:10s}] exact={str(same):5s} first_diff={first_diff:3d}/{len(bt):3d} "
-            f"kl(mean/p50/p95)={mean_kl:.5f}/{kl_p50:.5f}/{kl_p95:.5f} "
+            f"kl(mean/p50/p95/max)={mean_kl:.5f}/{kl_p50:.5f}/{kl_p95:.5f}/{kl_max:.5f} "
+            f"oov={prompt_oov:2d}/{prompt_cands:4d} "
             f"dPPL={dppl:+6.2f}% loop(b/o)={int(b['loop'])}/{int(o['loop'])}"
         )
-    mb = sum(total_ppl_base) / len(total_ppl_base)
-    mo = sum(total_ppl_opt) / len(total_ppl_opt)
+
+    mb = sum(total_ppl_base) / max(len(total_ppl_base), 1)
+    mo = sum(total_ppl_opt) / max(len(total_ppl_opt), 1)
+    mean_bnd = sum(all_kls_bounded) / max(len(all_kls_bounded), 1)
+    p50_bnd = percentile(all_kls_bounded, 0.50)
+    p95_bnd = percentile(all_kls_bounded, 0.95)
+    max_bnd = max(all_kls_bounded, default=0.0)
+
+    mean_leg = sum(all_kls_legacy) / max(len(all_kls_legacy), 1)
+    p50_leg = percentile(all_kls_legacy, 0.50)
+    p95_leg = percentile(all_kls_legacy, 0.95)
+    max_leg = max(all_kls_legacy, default=0.0)
+
+    mean_mass_pct = (sum(all_base_masses) / max(len(all_base_masses), 1)) * 100.0
     print(
         f"\nSummary: exact={exact_matches}/{len(base)}, "
-        f"mean_ppl base={mb:.4f} opt={mo:.4f} (dPPL={(mo-mb)/mb*100:+.2f}%), "
-        f"KL(p50/p95/max)={percentile(all_kls, 0.50):.5f}/{percentile(all_kls, 0.95):.5f}/{max(all_kls, default=0.0):.5f} (n={len(all_kls)} tok)"
+        f"mean_ppl base={mb:.4f} opt={mo:.4f} (dPPL={(mo - mb) / max(mb, 1e-9) * 100:+.2f}%), "
+        f"KL(mean/p50/p95/max)={mean_bnd:.5f}/{p50_bnd:.5f}/{p95_bnd:.5f}/{max_bnd:.5f} "
+        f"(k_floor, top_k={kb}/{ko}, n={len(all_kls_bounded)} tok, "
+        f"oov={total_oov}/{total_cands}, mass={mean_mass_pct:.2f}%)"
+    )
+    print(
+        f"Legacy -20 cliff: "
+        f"KL_m20(mean/p50/p95/max)={mean_leg:.5f}/{p50_leg:.5f}/{p95_leg:.5f}/{max_leg:.5f}"
     )
 
 
-if __name__ == "__main__":
+def _add_collect_args(parser: argparse.ArgumentParser, out_required: bool = True) -> None:
+    parser.add_argument("--url", default=default_api_url())
+    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--out", required=out_required, default=None)
+    parser.add_argument("--max-tokens", type=int, default=256)
+    parser.add_argument(
+        "--top-logprobs",
+        type=int,
+        default=DEFAULT_TOP_LOGPROBS,
+        help="Number of top logprobs per generated token (1..20, default: 20)",
+    )
+    parser.add_argument("--reasoning-effort", default="none")
+    parser.add_argument(
+        "--cool-nodes",
+        default="",
+        help="Comma-separated SSH hosts to thermally gate (e.g. head,worker)",
+    )
+    parser.add_argument("--max-gpu-temp", type=float, default=60.0)
+    parser.add_argument("--max-cpu-temp", type=float, default=70.0)
+    parser.add_argument("--cool-poll-s", type=float, default=3.0)
+    parser.add_argument("--cool-timeout-s", type=float, default=180.0)
+
+
+def _build_cooldown(args: argparse.Namespace) -> CooldownConfig | None:
+    cool_nodes = [n.strip() for n in args.cool_nodes.split(",") if n.strip()]
+    if not cool_nodes:
+        return None
+    return CooldownConfig(
+        cooldown_s=0.0,
+        phase_cooldown_s=0.0,
+        cool_nodes=cool_nodes,
+        max_gpu_temp=args.max_gpu_temp,
+        max_cpu_temp=args.max_cpu_temp,
+        cool_poll_s=args.cool_poll_s,
+        cool_timeout_s=args.cool_timeout_s,
+    )
+
+
+def main(argv: list[str] | None = None) -> None:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] not in ("collect", "compare", "-h", "--help"):
+        # Shorthand mode: `python3 quality_gate.py --compare base.json [--out opt.json]`
+        ap_short = argparse.ArgumentParser(
+            description="Collect greedy logprobs and immediately compare against a baseline JSON."
+        )
+        ap_short.add_argument(
+            "--compare",
+            required=True,
+            metavar="BASE_JSON",
+            help="Baseline quality_gate JSON to compare against after collecting",
+        )
+        _add_collect_args(ap_short, out_required=False)
+        args = ap_short.parse_args(raw_argv)
+        cool = _build_cooldown(args)
+        if args.out:
+            collect(
+                args.url,
+                args.model,
+                args.out,
+                args.max_tokens,
+                args.reasoning_effort,
+                cool=cool,
+                top_logprobs=args.top_logprobs,
+            )
+            compare(args.compare, args.out)
+        else:
+            with tempfile.NamedTemporaryFile(prefix="quality_gate_opt_", suffix=".json", delete=True) as tf:
+                collect(
+                    args.url,
+                    args.model,
+                    tf.name,
+                    args.max_tokens,
+                    args.reasoning_effort,
+                    cool=cool,
+                    top_logprobs=args.top_logprobs,
+                )
+                compare(args.compare, tf.name)
+        return
+
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("collect")
-    c.add_argument("--url", default=default_api_url())
-    c.add_argument("--model", default=DEFAULT_MODEL)
-    c.add_argument("--out", required=True)
-    c.add_argument("--max-tokens", type=int, default=256)
-    c.add_argument("--reasoning-effort", default="none")
-    c.add_argument("--cool-nodes", default="", help="Comma-separated SSH hosts to thermally gate (e.g. head,worker)")
-    c.add_argument("--max-gpu-temp", type=float, default=60.0)
-    c.add_argument("--max-cpu-temp", type=float, default=70.0)
-    c.add_argument("--cool-poll-s", type=float, default=3.0)
-    c.add_argument("--cool-timeout-s", type=float, default=180.0)
+    _add_collect_args(c, out_required=True)
     d = sub.add_parser("compare")
     d.add_argument("base")
     d.add_argument("opt")
-    args = ap.parse_args()
+    args = ap.parse_args(raw_argv)
     if args.cmd == "collect":
-        cool_nodes = [n.strip() for n in args.cool_nodes.split(",") if n.strip()]
-        cool = (
-            CooldownConfig(
-                cooldown_s=0.0,
-                phase_cooldown_s=0.0,
-                cool_nodes=cool_nodes,
-                max_gpu_temp=args.max_gpu_temp,
-                max_cpu_temp=args.max_cpu_temp,
-                cool_poll_s=args.cool_poll_s,
-                cool_timeout_s=args.cool_timeout_s,
-            )
-            if cool_nodes
-            else None
+        cool = _build_cooldown(args)
+        collect(
+            args.url,
+            args.model,
+            args.out,
+            args.max_tokens,
+            args.reasoning_effort,
+            cool=cool,
+            top_logprobs=args.top_logprobs,
         )
-        collect(args.url, args.model, args.out, args.max_tokens, reasoning_effort=args.reasoning_effort, cool=cool)
     else:
         compare(args.base, args.opt)
+
+
+if __name__ == "__main__":
+    main()

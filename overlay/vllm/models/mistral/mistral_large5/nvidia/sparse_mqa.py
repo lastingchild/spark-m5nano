@@ -13,15 +13,31 @@ from torch import nn
 from transformers import PreTrainedConfig
 
 from vllm import _custom_ops as ops
+import torch.nn.functional as F
+
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.distributed.parallel_state import get_dcp_group
+from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
-from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
+from vllm.model_executor.layers.linear import (
+    QKVParallelLinear,
+    RowParallelLinear,
+    UnquantizedLinearMethod,
+)
+from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+    mxfp8_e4m3_quantize,
+)
 from vllm.models.mistral.mistral_large5.nvidia.indexer import MistralLarge5Indexer
-from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import ensure_sm121_ops_loaded
+from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
+    ensure_sm121_ops_loaded,
+    sm121_bf16_small_m_max_tokens,
+)
+from vllm.models.mistral.mistral_large5.nvidia.sp_residual import _active_sp
+from vllm.utils import flashinfer as vllm_flashinfer
 from vllm.models.mistral.mistral_large5.nvidia.sp_residual import call_row_parallel
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
@@ -873,12 +889,321 @@ class MistralSparseMQAAttention(nn.Module):
             "topk_indices_buffer", topk_indices_buffer, persistent=False
         )
 
+    def _apply_o_proj(
+        self,
+        attn_output: torch.Tensor,
+        out_packed: tuple[torch.Tensor, int] | None = None,
+    ) -> torch.Tensor:
+        o_w = getattr(self.o_proj, "weight", None)
+        max_small_m = sm121_bf16_small_m_max_tokens()
+        if out_packed is not None and not self.o_proj.reduce_results and _active_sp.get() is None:
+            packed_buf, col_offset = out_packed
+            if (
+                attn_output.ndim == 2
+                and attn_output.dtype == torch.bfloat16
+                and not isinstance(self.o_proj, BaseLayerWithLoRA)
+                and isinstance(self.o_proj.quant_method, UnquantizedLinearMethod)
+                and getattr(self.o_proj, "bias", None) is None
+                and isinstance(o_w, torch.Tensor)
+                and o_w.dtype == torch.bfloat16
+                and hasattr(torch.ops.vllm, "sm121_bf16_gemv_into_packed")
+            ):
+                num_out = int(o_w.shape[0])
+                torch.ops.vllm.sm121_bf16_gemv_into_packed(
+                    packed_buf,
+                    col_offset,
+                    num_out,
+                    attn_output,
+                    o_w,
+                    None,
+                    max_small_m,
+                )
+                return packed_buf.narrow(1, col_offset, num_out)
+            o_ws = getattr(self.o_proj, "weight_scale", None)
+            if (
+                attn_output.ndim == 2
+                and attn_output.dtype == torch.bfloat16
+                and not isinstance(self.o_proj, BaseLayerWithLoRA)
+                and isinstance(o_w, torch.Tensor)
+                and o_w.dtype == torch.float8_e4m3fn
+                and isinstance(o_ws, torch.Tensor)
+                and o_ws.dtype == torch.uint8
+                and hasattr(torch.ops.vllm, "sm121_mxfp8_linear_into_packed")
+            ):
+                from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+                    _sm121_small_m_gemv_max_tokens,
+                )
+
+                num_out = int(o_w.shape[0])
+                torch.ops.vllm.sm121_mxfp8_linear_into_packed(
+                    packed_buf,
+                    col_offset,
+                    num_out,
+                    attn_output,
+                    None,
+                    None,
+                    o_w,
+                    o_ws,
+                    getattr(self.o_proj, "bias", None),
+                    _sm121_small_m_gemv_max_tokens(),
+                )
+                return packed_buf.narrow(1, col_offset, num_out)
+
+        if (
+            max_small_m > 0
+            and _active_sp.get() is None
+            and attn_output.ndim == 2
+            and 1 <= int(attn_output.shape[0]) <= max_small_m
+            and attn_output.dtype == torch.bfloat16
+            and not isinstance(self.o_proj, BaseLayerWithLoRA)
+            and isinstance(self.o_proj.quant_method, UnquantizedLinearMethod)
+            and getattr(self.o_proj, "bias", None) is None
+            and isinstance(o_w, torch.Tensor)
+            and o_w.dtype == torch.bfloat16
+        ):
+            proj = torch.ops.vllm.sm121_bf16_gemv_dispatch(
+                attn_output, o_w, None, False, max_small_m
+            )
+            if self.o_proj.reduce_results and self.o_proj.tp_size > 1:
+                from vllm.distributed import tensor_model_parallel_all_reduce
+
+                proj = tensor_model_parallel_all_reduce(proj)
+            if out_packed is not None:
+                packed_buf, col_offset = out_packed
+                dst = packed_buf.narrow(1, col_offset, int(proj.shape[1]))
+                dst.copy_(proj)
+                return dst
+            return proj
+
+        output, _ = call_row_parallel(self.o_proj, attn_output)
+        if out_packed is not None:
+            packed_buf, col_offset = out_packed
+            dst = packed_buf.narrow(1, col_offset, int(output.shape[1]))
+            dst.copy_(output)
+            return dst
+        return output
+
+    def _split_project_last_token_q_and_full_kv(
+        self,
+        hidden_states: torch.Tensor | QuantizedActivation,
+        normed_hidden_states: torch.Tensor | None,
+        idx_i64: torch.Tensor,
+        num_tokens: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """Project `[wk, wv]` (`512` cols) on `num_tokens` rows and `wq` only on `idx_i64`."""
+        if (
+            isinstance(self.qkv_proj, BaseLayerWithLoRA)
+            or getattr(self.qkv_proj, "bias", None) is not None
+            or (self.q_size % 128) != 0
+            or ((self.kv_size + self.v_size) % 128) != 0
+        ):
+            return None
+        w = getattr(self.qkv_proj, "weight", None)
+        if not isinstance(w, torch.Tensor) or w.ndim != 2 or not w.is_contiguous():
+            return None
+        k_in = int(w.shape[1])
+        kv_cols = self.kv_size + self.v_size
+        if int(w.shape[0]) != self.q_size + kv_cols or (k_in % 128) != 0:
+            return None
+
+        hs_bf16 = (
+            normed_hidden_states
+            if isinstance(normed_hidden_states, torch.Tensor)
+            else (hidden_states if isinstance(hidden_states, torch.Tensor) else None)
+        )
+        if hs_bf16 is None or hs_bf16.dtype != torch.bfloat16:
+            return None
+        hs_all = hs_bf16[:num_tokens]
+        hs_sel = hs_all.index_select(0, idx_i64)
+
+        w_q = w[: self.q_size]
+        w_kv = w[self.q_size :]
+
+        if isinstance(self.qkv_proj.quant_method, UnquantizedLinearMethod) and w.dtype == torch.bfloat16:
+            kv_all = F.linear(hs_all, w_kv)
+            max_small_m = sm121_bf16_small_m_max_tokens()
+            q_sel = torch.ops.vllm.sm121_bf16_gemv_dispatch(
+                hs_sel, w_q, None, False, max_small_m
+            )
+            key, value = kv_all.split([self.kv_size, self.v_size], dim=-1)
+            return q_sel, key, value
+
+        ws = getattr(self.qkv_proj, "weight_scale", None)
+        if (
+            w.dtype == torch.float8_e4m3fn
+            and isinstance(ws, torch.Tensor)
+            and ws.dtype == torch.uint8
+            and ws.is_contiguous()
+            and ws.numel() == (self.q_size + kv_cols) * (k_in // 32)
+            and hasattr(torch.ops.vllm, "sm121_mxfp8_linear_dispatch")
+        ):
+            from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+                _sm121_small_m_gemv_max_tokens,
+            )
+
+            sc_split = self.q_size * (k_in // 32)
+            ws_q = ws[:sc_split]
+            ws_kv = ws[sc_split:]
+            if (
+                isinstance(hidden_states, QuantizedActivation)
+                and int(hidden_states.data.shape[0]) == num_tokens
+            ):
+                q_in, sc_in = hidden_states.data, hidden_states.scale
+            else:
+                q_in, sc_in = mxfp8_e4m3_quantize(
+                    hs_all, is_sf_swizzled_layout=True
+                )
+            kv_all = vllm_flashinfer.mm_mxfp8(
+                q_in,
+                w_kv.t(),
+                sc_in,
+                ws_kv,
+                out_dtype=torch.bfloat16,
+                backend="auto",
+            )
+            q_sel = torch.ops.vllm.sm121_mxfp8_linear_dispatch(
+                hs_sel,
+                None,
+                None,
+                w_q,
+                ws_q,
+                None,
+                _sm121_small_m_gemv_max_tokens(),
+            )
+            key, value = kv_all.split([self.kv_size, self.v_size], dim=-1)
+            return q_sel, key, value
+
+        return None
+
+    def _try_forward_last_token_prefill(
+        self,
+        hidden_states: torch.Tensor | QuantizedActivation,
+        normed_hidden_states: torch.Tensor | None,
+        output_indices: torch.Tensor,
+        out_packed: tuple[torch.Tensor, int] | None,
+    ) -> torch.Tensor | None:
+        """Wave 4E-1: Populate M-token MTP KV & Indexer caches, run Q/Indexer/Attn on `output_indices`."""
+        if (
+            os.environ.get("SPARK_M5_MTP_LAST_TOKEN_PREFILL", "1")
+            in ("0", "false", "False", "off", "OFF")
+            or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        fwd_ctx = get_forward_context()
+        attn_map = fwd_ctx.attn_metadata
+        if not isinstance(attn_map, dict):
+            return None
+        layer_name = getattr(self.attn, "layer_name", None)
+        if not isinstance(layer_name, str):
+            return None
+        attn_meta = attn_map.get(layer_name)
+        if not isinstance(attn_meta, SparseMQAMetadata):
+            return None
+        impl = getattr(self.attn, "impl", None)
+        if not isinstance(impl, SparseMQAImpl) or not impl.is_fp8 or impl.dcp_world_size != 1:
+            return None
+        kvc_list = getattr(self.attn, "kv_cache", None)
+        ve = int(getattr(fwd_ctx, "virtual_engine", 0))
+        if not isinstance(kvc_list, list) or ve >= len(kvc_list):
+            return None
+        kv_cache = kvc_list[ve]
+        if not isinstance(kv_cache, torch.Tensor) or kv_cache.numel() == 0:
+            return None
+
+        num_tokens = int(attn_meta.num_actual_tokens)
+        k_out = int(output_indices.shape[0])
+        if k_out <= 0 or k_out >= num_tokens:
+            return None
+        if self.indexer is not None and not self.indexer.can_compact_prefill_rows(num_tokens):
+            return None
+
+        idx_i64 = (
+            output_indices
+            if output_indices.dtype == torch.int64
+            else output_indices.to(torch.int64)
+        )
+        split_qkv = self._split_project_last_token_q_and_full_kv(
+            hidden_states, normed_hidden_states, idx_i64, num_tokens
+        )
+        if split_qkv is None:
+            return None
+        q_sel_2d, key_all, value_all = split_qkv
+
+        # 1. Populate all `num_tokens` FP8 Sparse-MQA KV cache rows.
+        impl.do_kv_cache_update(
+            self.attn,
+            key_all,
+            value_all,
+            kv_cache,
+            attn_meta.slot_mapping[:num_tokens],
+        )
+
+        # 2. Populate all `num_tokens` FP8 Indexer K cache rows & score ONLY `idx_i64`.
+        if self.indexer is not None:
+            indexer_input = (
+                normed_hidden_states
+                if normed_hidden_states is not None
+                else hidden_states
+            )
+            assert isinstance(indexer_input, torch.Tensor)
+            topk_sel = self.indexer.forward_selected_rows(
+                indexer_input[:num_tokens], idx_i64
+            )
+        else:
+            topk_sel = cast("Any", self.attn).topk_indices_buffer.index_select(
+                0, idx_i64
+            )
+
+        # 3. Run Sparse-MQA attention ONLY on `k_out` (`num_reqs`) query rows directly over FP8 KV cache.
+        page_size = int(kv_cache.shape[2])
+        rows, block_stride_rows = flat_kv_row_view(kv_cache[:, 0], page_size)
+        req_sel = attn_meta.token_to_req[:num_tokens].index_select(0, idx_i64)
+        global_indices, valid_counts = triton_convert_req_index_to_global_index(
+            req_sel,
+            attn_meta.block_table,
+            topk_sel,
+            BLOCK_SIZE=page_size,
+            BLOCK_STRIDE_ROWS=block_stride_rows,
+            NUM_TOPK_TOKENS=int(topk_sel.shape[1]),
+            HAS_PREFILL_WORKSPACE=False,
+            prefill_workspace_request_ids=None,
+            prefill_workspace_starts=None,
+            return_valid_counts=True,
+        )
+        q_sel_3d = q_sel_2d.view(k_out, self.num_heads, self.head_dim)
+        attn_out_3d = torch.empty(
+            (k_out, self.num_heads, self.v_head_dim),
+            dtype=q_sel_2d.dtype,
+            device=q_sel_2d.device,
+        )
+        impl._run_fp8_attn(
+            q_sel_3d,
+            rows.unsqueeze(1),
+            global_indices.unsqueeze(1),
+            valid_counts,
+            attn_out_3d,
+        )
+        attn_out_2d = attn_out_3d.view(k_out, self.num_heads * self.v_head_dim)
+        return self._apply_o_proj(attn_out_2d, out_packed=out_packed)
+
     def forward(
         self,
         hidden_states: torch.Tensor | QuantizedActivation,
         normed_hidden_states: torch.Tensor | None = None,
         output_indices: torch.Tensor | None = None,
+        *,
+        out_packed: tuple[torch.Tensor, int] | None = None,
     ) -> torch.Tensor:
+        if output_indices is not None:
+            fast_out = self._try_forward_last_token_prefill(
+                hidden_states,
+                normed_hidden_states,
+                output_indices,
+                out_packed,
+            )
+            if fast_out is not None:
+                return fast_out
         qkv, _ = self.qkv_proj(hidden_states)
         query, key, value = qkv.split([self.q_size, self.kv_size, self.v_size], dim=-1)
         if self.indexer is not None:
@@ -892,8 +1217,7 @@ class MistralSparseMQAAttention(nn.Module):
         attn_output = self.attn(query, key, value)
         if output_indices is not None:
             attn_output = attn_output.index_select(0, output_indices)
-        output, _ = call_row_parallel(self.o_proj, attn_output)
-        return output
+        return self._apply_o_proj(attn_output, out_packed=out_packed)
 
     def forward_pre_oproj(
         self,
