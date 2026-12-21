@@ -19,15 +19,15 @@ API_HOST="${API_HOST:-0.0.0.0}"
 API_PORT="${API_PORT:-8000}"
 MODEL="${MODEL:-/models/NemoChonk-Nano-95B-A7B-Preview}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-mistralai/NemoChonk-Nano-95B-A7B-Preview}"
-PROFILE="${PROFILE:-default}"
+PROFILE="${PROFILE:-lossless}"
 case "${PROFILE,,}" in
-  default|lossless|bf16)
+  lossless|default|bf16)
     ;;
   fast|mxfp8)
     SPARK_M5_QUANTIZE_TRUNK_MXFP8=1
     ;;
   *)
-    echo "ERROR: unknown PROFILE='${PROFILE}' (expected 'default' or 'fast')" >&2
+    echo "ERROR: unknown PROFILE='${PROFILE}' (expected 'lossless' or 'fast')" >&2
     exit 2
     ;;
 esac
