@@ -451,7 +451,7 @@ def _check_1_zero_spills_smem_and_symbols(so_path: Path) -> None:
 def _check_2_gdp_rmsnorm_gated_mxfp8(dev: torch.device) -> None:
     print("[2/5] Verifying fused strided GDP o_norm (+ Track B F8_128x4 MXFP8) parity & latency ...")
     from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
-    from vllm.model_executor.layers.mamba.ops.layernorm_gated import RMSNormGated
+    from vllm.model_executor.layers.layernorm import RMSNormGated
     from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
         mxfp8_e4m3_quantize,
     )
@@ -494,8 +494,18 @@ def _check_2_gdp_rmsnorm_gated_mxfp8(dev: torch.device) -> None:
                         torch.sum(fr * fg) / (torch.linalg.norm(fr) * torch.linalg.norm(fg) + 1e-12)
                     )
                     max_abs = float((fr - fg).abs().max().item())
-                    assert cos > 0.999999 and max_abs < 2e-2, (
-                        f"BF16 mismatch cols={cols} gs={gs} nbg={nbg} rows={rows}: cos={cos} max_abs={max_abs}"
+                    max_ulp = int(
+                        (
+                            ref_bf16.detach().view(torch.uint16).int()
+                            - got_bf16.detach().view(torch.uint16).int()
+                        )
+                        .abs()
+                        .max()
+                        .item()
+                    )
+                    assert cos > 0.999999 and max_ulp <= 1, (
+                        f"BF16 mismatch cols={cols} gs={gs} nbg={nbg} rows={rows}: "
+                        f"cos={cos} max_abs={max_abs} max_ulp={max_ulp}"
                     )
 
                     got_qa = sm121_gdp_rmsnorm_gated_mxfp8(
@@ -995,10 +1005,13 @@ def main() -> None:
     )
 
     _check_1_zero_spills_smem_and_symbols(so_path)
-    _check_2_gdp_rmsnorm_gated_mxfp8(dev)
-    _check_3_clamped_relu2_mxfp8(dev)
-    _check_4_all40_zerocopy_peer_first_mixer_and_4slot_ffn(dev)
-    _check_5_sparse_mqa_register_q_and_fp8_qk(dev)
+    from vllm.config import VllmConfig, set_current_vllm_config
+
+    with set_current_vllm_config(VllmConfig()):
+        _check_2_gdp_rmsnorm_gated_mxfp8(dev)
+        _check_3_clamped_relu2_mxfp8(dev)
+        _check_4_all40_zerocopy_peer_first_mixer_and_4slot_ffn(dev)
+        _check_5_sparse_mqa_register_q_and_fp8_qk(dev)
     print("\nALL 5 WAVE 5C GPU PARITY & THROUGHPUT GATES PASSED.")
 
 

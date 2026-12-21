@@ -39,12 +39,6 @@ architectural ideas from the following upstream open-source projects:
   independently in csrc/m5nano_sm121_ops.cu and overlay/vllm/ for Mistral 5
   Nano's non-gated clamped_relu2 Shortcut-Latent-MoE; no ds41-fast code copied).
 
-- Basalt, MIT
-  By Jesus Gulfo. Reference DGX Spark GB10 benchmark baseline for NemoChonk and
-  algorithmic inspiration for vocabulary-sharded SafePrefixTopP exact top-p
-  prefix screening (reimplemented independently in csrc/m5nano_sm121_ops.cu and
-  overlay/vllm/).
-
 - local-inference-lab/vllm (https://github.com/local-inference-lab/vllm) and
   vllm-project/vllm (https://github.com/vllm-project/vllm), Apache-2.0
   Core vLLM V1 serving engine, Mistral Large 5 model overlay base, speculative
