@@ -8,6 +8,7 @@
    - `m5nano_sm121::gdp_prefill_in_pool`: 96-CTA × 4-warp 16-token SMEM-batched register-resident GDP prefill kernel with packed 16-token prefix-cache state snapshots.
    - `m5nano_sm121::mxfp4_linear`: fused BF16->MXFP8 dynamic quant + `MXFP4 × MXFP8` Tensor Core GEMM for the stream-quantized MTP draft `lm_head`.
    - `m5nano_sm121::wide_write_read_rmsnorm_mxfp8`: 0-spill 384-thread (`12` warps × `uint4`) fused 3-stream Wide-Residual write + dual readout + RMSNorm + 4-lane subgroup MXFP8 quantization (`F8_128x4` swizzled `UE8M0` scales).
+   - `m5nano_sm121::bf16_small_m_gemv` & `bf16_dual_gemv`: 0-spill `M <= 8` streaming BF16 GEMV with strided input support, optional inline full-row `RMSNorm` (`routed_expert_norm + up_proj`) and grouped SiLU-gated `RMSNorm` (`gdp.o_norm + o_proj`), plus single-launch dual-matrix `(gate [FP32], routed_expert_down_proj [BF16])` GEMV (`SPARK_M5_BF16_SMALL_M_GEMV=1`).
 2. **`overlay/vllm/`** (copied at the end of `Dockerfile` for ~7-second Python-only incremental rebuilds) + **Chris Owen's `dgx-spark-networking` (`sparknet`) `v0.9.4`** (`6838c9b796f3`, RoCE ABI v10) + **`mistral-common 2.0.0rc1`**.
 
 ## Overlay Package Breakdown

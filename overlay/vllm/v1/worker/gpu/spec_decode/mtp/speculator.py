@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import copy
 import os
 from typing import Any
 
@@ -621,6 +622,9 @@ class MTPSpeculator(AutoRegressiveSpeculator):
             draft_model.model, "set_prefill_output_indices"
         ) and getattr(draft_model.model, "supports_mtp_prefill_compaction", True)
 
+        if hasattr(draft_model.model, "setup_tp2_local_embedding"):
+            draft_model.model.setup_tp2_local_embedding()
+
         target_head = getattr(target_model, "lm_head", None)
         if target_head is None and hasattr(target_model, "language_model"):
             target_head = getattr(target_model.language_model, "lm_head", None)
@@ -629,12 +633,41 @@ class MTPSpeculator(AutoRegressiveSpeculator):
         return draft_model
 
     def _setup_tail_extension(self) -> None:
-        raw_neural = int(os.environ.get("SPARK_M5_MTP_NEURAL_STEPS", "5"))
+        raw_neural = int(os.environ.get("SPARK_M5_MTP_NEURAL_STEPS", "3"))
         self._mtp_neural_steps = (
             raw_neural
             if 0 < raw_neural < self.num_speculative_steps
             else self.num_speculative_steps
         )
+        self._mtp_default_neural_steps = self._mtp_neural_steps
+        self._av_ref: Any = getattr(self, "_av_ref", None)
+        self._mtp_multi_depth_enabled = (
+            os.environ.get("SPARK_M5_MTP_MULTI_DEPTH", "1")
+            not in ("0", "false", "False", "off", "OFF")
+            and self.num_speculative_steps >= 3
+        )
+        raw_depths = os.environ.get("SPARK_M5_MTP_MULTI_DEPTHS", "2,3,4")
+        parsed_depths: list[int] = []
+        for tok in raw_depths.split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            d = int(tok)
+            if 2 <= d <= self.num_speculative_steps and d not in parsed_depths:
+                parsed_depths.append(d)
+        if self._mtp_default_neural_steps >= 2 and (
+            self._mtp_default_neural_steps not in parsed_depths
+        ):
+            parsed_depths.append(self._mtp_default_neural_steps)
+        parsed_depths.sort()
+        self._mtp_multi_depths: tuple[int, ...] = tuple(parsed_depths)
+        if len(self._mtp_multi_depths) < 2:
+            self._mtp_multi_depth_enabled = False
+        self._mtp_cg_init_mode: Any = None
+        self._mtp_cg_init_attrs: tuple[str, ...] = ()
+        self._mtp_cg_tracked_keys: tuple[str | tuple[str, str], ...] = ()
+        self._mtp_depth_cg_state: dict[int, dict[str | tuple[str, str], Any]] = {}
+        self._mtp_active_depth: int = self._mtp_default_neural_steps
         self._tail_ext_enabled = (
             os.environ.get("SPARK_M5_TAIL_EXT", "1") != "0"
             and self._mtp_neural_steps < self.num_speculative_steps
@@ -969,6 +1002,172 @@ class MTPSpeculator(AutoRegressiveSpeculator):
                 for attn_group in attn_groups:
                     attn_group.update_draft_decode_metadata(attn_metadata)
 
+    def init_cudagraph_manager(self, cudagraph_mode: Any) -> None:
+        self._mtp_cg_init_mode = cudagraph_mode
+        before_ids = {k: id(v) for k, v in self.__dict__.items()}
+        super().init_cudagraph_manager(cudagraph_mode)
+        changed = [
+            k
+            for k, v in self.__dict__.items()
+            if not k.startswith("_mtp_")
+            and k != "_av_ref"
+            and v is not None
+            and not isinstance(v, (bool, int, float, str, tuple, frozenset))
+            and before_ids.get(k) != id(v)
+        ]
+        self._mtp_cg_init_attrs = tuple(changed)
+
+    def _activate_mtp_depth(self, depth: int) -> None:
+        self._mtp_neural_steps = depth
+        self._mtp_active_depth = depth
+        state = self._mtp_depth_cg_state.get(depth)
+        if state is not None:
+            for key, val in state.items():
+                if isinstance(key, tuple):
+                    parent_obj = getattr(self, key[0], None)
+                    if parent_obj is not None:
+                        setattr(parent_obj, key[1], val)
+                else:
+                    setattr(self, key, val)
+
+    def select_dynamic_neural_depth(
+        self, num_reqs: int, has_prefill: bool, verified_drafts: int | None = None
+    ) -> int:
+        if (
+            not self._mtp_multi_depth_enabled
+            or not self._mtp_depth_cg_state
+            or has_prefill
+            or num_reqs != 1
+        ):
+            return self._mtp_default_neural_steps
+        if verified_drafts is None:
+            av = getattr(self, "_av_ref", None)
+            if av is None or not hasattr(av, "step_steps"):
+                return self._mtp_default_neural_steps
+            verified_drafts = int(av.step_steps)
+
+        depths = self._mtp_multi_depths
+        min_d = depths[0]
+        max_d = depths[-1]
+        mid_d = self._mtp_default_neural_steps
+        if mid_d not in self._mtp_depth_cg_state:
+            mid_d = depths[len(depths) // 2]
+
+        cur_d = self._mtp_active_depth
+        if verified_drafts <= 1:
+            target_d = min_d
+        elif verified_drafts > max_d + 1:
+            # Suffix-copy / CopyDrafter streak active: anchor=mid_d (3) + fallback=2 covers full tail
+            target_d = mid_d
+        elif verified_drafts >= cur_d:
+            # All proposed neural drafts survived the confidence budget: promote one rung
+            higher = [d for d in depths if d > cur_d]
+            target_d = higher[0] if higher else max_d
+        else:
+            # Partial survival (e.g., 2 of 3 or 2 of 4): match the surviving neural count
+            cands = [d for d in depths if d >= verified_drafts]
+            target_d = cands[0] if cands else min_d
+
+        return target_d if target_d in self._mtp_depth_cg_state else self._mtp_default_neural_steps
+
+    def _read_cg_key(self, key: str | tuple[str, str]) -> Any:
+        if isinstance(key, tuple):
+            return getattr(getattr(self, key[0]), key[1])
+        return getattr(self, key)
+
+    def capture(self) -> None:
+        if not (
+            self._mtp_multi_depth_enabled
+            and bool(getattr(self, "use_fused_multi_step_decode", False))
+            and len(self._mtp_multi_depths) >= 2
+        ):
+            self._mtp_neural_steps = self._mtp_default_neural_steps
+            super().capture()
+            return
+
+        pre_containers = {
+            k: copy.copy(v)
+            for k, v in self.__dict__.items()
+            if not k.startswith("_mtp_")
+            and isinstance(v, (dict, list))
+        }
+        pre_lens = {k: len(v) for k, v in pre_containers.items()}
+        pre_ids = {k: id(v) for k, v in self.__dict__.items() if not k.startswith("_mtp_")}
+
+        child_pre_containers: dict[tuple[str, str], Any] = {}
+        child_pre_lens: dict[tuple[str, str], int] = {}
+        for k, obj in self.__dict__.items():
+            if (
+                k.startswith("_mtp_")
+                or k in ("model", "_av_ref", "_req_states")
+                or k in self._mtp_cg_init_attrs
+            ):
+                continue
+            obj_dict = getattr(obj, "__dict__", None)
+            if isinstance(obj_dict, dict) and (
+                "graph" in k.lower() or "cg" in k.lower()
+            ):
+                for ck, cv in obj_dict.items():
+                    if isinstance(cv, (dict, list)):
+                        child_pre_containers[(k, ck)] = copy.copy(cv)
+                        child_pre_lens[(k, ck)] = len(cv)
+
+        d0 = self._mtp_multi_depths[0]
+        self._mtp_neural_steps = d0
+        super().capture()
+
+        tracked: list[str | tuple[str, str]] = list(self._mtp_cg_init_attrs)
+        for k, v in self.__dict__.items():
+            if k.startswith("_mtp_") or k == "_av_ref" or k in tracked:
+                continue
+            if isinstance(v, (dict, list)) and pre_lens.get(k) != len(v):
+                tracked.append(k)
+            elif (
+                not isinstance(v, (bool, int, float, str, tuple, frozenset))
+                and pre_ids.get(k) != id(v)
+            ):
+                tracked.append(k)
+        for (pk, ck), old_len in child_pre_lens.items():
+            if pk in tracked:
+                continue
+            cur_v = getattr(getattr(self, pk, None), ck, None)
+            if isinstance(cur_v, (dict, list)) and len(cur_v) != old_len:
+                tracked.append((pk, ck))
+
+        if not tracked:
+            # Could not isolate graph holder; re-capture default depth cleanly.
+            self._mtp_multi_depth_enabled = False
+            self._mtp_neural_steps = self._mtp_default_neural_steps
+            super().capture()
+            return
+
+        self._mtp_cg_tracked_keys = tuple(tracked)
+        self._mtp_depth_cg_state[d0] = {k: self._read_cg_key(k) for k in tracked}
+
+        for d in self._mtp_multi_depths[1:]:
+            for key in tracked:
+                if isinstance(key, tuple) and key in child_pre_containers:
+                    setattr(
+                        getattr(self, key[0]),
+                        key[1],
+                        copy.copy(child_pre_containers[key]),
+                    )
+                elif isinstance(key, str) and key in pre_containers:
+                    setattr(self, key, copy.copy(pre_containers[key]))
+            if self._mtp_cg_init_attrs and self._mtp_cg_init_mode is not None:
+                super().init_cudagraph_manager(self._mtp_cg_init_mode)
+            self._mtp_neural_steps = d
+            super().capture()
+            self._mtp_depth_cg_state[d] = {k: self._read_cg_key(k) for k in tracked}
+
+        self._activate_mtp_depth(self._mtp_default_neural_steps)
+        logger.info_once(
+            "MTP multi-depth fused decode CUDA graphs captured: depths=%s, default=%d, attrs=%s.",
+            self._mtp_multi_depths,
+            self._mtp_default_neural_steps,
+            self._mtp_cg_tracked_keys,
+        )
+
     @torch.inference_mode()
     def propose(
         self,
@@ -1017,12 +1216,17 @@ class MTPSpeculator(AutoRegressiveSpeculator):
                 is_profile=is_profile,
             )
 
-        inner_steps = (
-            self.num_speculative_steps
-            if self.use_fused_multi_step_decode
-            else min(target_steps, neural_cap)
-        )
         if dummy_run or is_profile:
+            neural_cap = getattr(
+                self, "_mtp_default_neural_steps", self._mtp_neural_steps
+            )
+            if self._mtp_depth_cg_state:
+                self._activate_mtp_depth(neural_cap)
+            inner_steps = (
+                self.num_speculative_steps
+                if self.use_fused_multi_step_decode
+                else min(target_steps, neural_cap)
+            )
             out = super().propose(
                 input_batch,
                 attn_metadata,
@@ -1043,6 +1247,18 @@ class MTPSpeculator(AutoRegressiveSpeculator):
                 is_profile=is_profile,
             )
             return out[:, :target_steps]
+
+        dyn_depth = self.select_dynamic_neural_depth(
+            int(input_batch.num_reqs), bool(input_batch.has_prefill)
+        )
+        if self._mtp_depth_cg_state:
+            self._activate_mtp_depth(dyn_depth)
+        neural_cap = getattr(self, "_mtp_neural_steps", self.num_speculative_steps)
+        inner_steps = (
+            self.num_speculative_steps
+            if self.use_fused_multi_step_decode
+            else min(target_steps, neural_cap)
+        )
 
         super().propose(
             input_batch,

@@ -76,6 +76,9 @@ from vllm.models.mistral.common.layer_pattern import (
     blocks_of_sublayers,
     get_ml5_layer_specs,
 )
+from vllm.models.mistral.mistral_large5.nvidia.fp8_scales import (
+    spark_quantize_trunk_mxfp8_enabled,
+)
 from vllm.models.mistral.mistral_large5.nvidia.all_reduce_wide_residual import (
     is_fused_allreduce_wide_residual_enabled,
     warmup_fused_allreduce_wide_residual,
@@ -153,6 +156,44 @@ def mxfp8_scale_exponents(scale: torch.Tensor) -> torch.Tensor:
         return exp.to(torch.uint8)
     # On accelerator, avoid per-tensor host syncs during 77k-tensor loads.
     return ((bits >> 23) & 0xFF).to(torch.uint8)
+
+
+def quantize_unscaled_bf16_weight_to_mxfp8(
+    weight: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize an unscaled BF16 `[M, K]` weight to SM121 block-32 MXFP8 `(E4M3, UE8M0)`."""
+    rows, cols = int(weight.shape[0]), int(weight.shape[1])
+    assert cols % 32 == 0, (
+        f"Unscaled BF16 -> MXFP8 quantization requires K % 32 == 0, got {tuple(weight.shape)}"
+    )
+    if (
+        weight.device.type == "cpu"
+        and current_platform.is_cuda()
+        and torch.cuda.is_initialized()
+    ):
+        dev = torch.device("cuda", current_platform.current_device())
+        w_dev = weight.to(dev, non_blocking=True)
+    else:
+        w_dev = weight
+    y = w_dev.float().reshape(rows, cols // 32, 32)
+    amax = y.abs().amax(dim=-1)
+    bits = (amax * (1.0 / 448.0)).view(torch.int32)
+    exponent = (bits >> 23) & 0xFF
+    mantissa = bits & 0x7FFFFF
+    round_up = ((mantissa != 0) & ((exponent != 0) | (mantissa > 0x400000))).to(
+        torch.int32
+    )
+    e8m0_i32 = torch.clamp(exponent + round_up, min=1, max=254)
+    e8m0_i32 = torch.where(amax == 0.0, torch.full_like(e8m0_i32, 127), e8m0_i32)
+    scale_f32 = (e8m0_i32 << 23).view(torch.float32)
+    finfo = torch.finfo(MXFP8_VALUE_DTYPE)
+    qweight = (
+        (y / scale_f32.unsqueeze(-1))
+        .clamp(finfo.min, finfo.max)
+        .to(MXFP8_VALUE_DTYPE)
+        .reshape(rows, cols)
+    )
+    return qweight, e8m0_i32.to(torch.uint8)
 
 
 def quantize_weight_to_mxfp8(
@@ -401,7 +442,30 @@ class MistralLarge5DecoderLayer(nn.Module):
                     reduce_results=not self.fuse_wide_ar,
                 )
 
-        mixer_reduce = self.routed_moe_overlap is None and not self.fuse_wide_ar
+        self.packed_moe_allreduce = (
+            spec.is_moe
+            and isinstance(self.mlp, MistralLatentMoE)
+            and self.routed_moe_overlap is None
+            and not self.fuse_wide_ar
+            and vllm_config.parallel_config.tensor_parallel_size > 1
+            and os.environ.get("VLLM_MISTRAL_SP_RESIDUAL", "0")
+            in ("0", "", "false", "False", "off", "OFF")
+            and os.environ.get("SPARK_M5_PACKED_MOE_ALLREDUCE", "1")
+            not in ("0", "false", "False", "off", "OFF")
+        )
+        if self.packed_moe_allreduce:
+            assert isinstance(self.mlp, MistralLatentMoE)
+            self.mlp.experts.moe_config.skip_final_all_reduce = True
+            logger.info_once(
+                "ML5 Shortcut-Latent-MoE packed [mixer(3072) | routed(1024)] "
+                "single RoCE AllReduce enabled (eliminating 28 target RDMA "
+                "round-trips/step, bit-exact KL=0)."
+            )
+        mixer_reduce = (
+            self.routed_moe_overlap is None
+            and not self.fuse_wide_ar
+            and not self.packed_moe_allreduce
+        )
         self.self_attn: MistralGDPAttention | MistralSparseMQAAttention
         if spec.is_linear_attention:
             self.self_attn = MistralGDPAttention(
@@ -562,6 +626,52 @@ class MistralLarge5DecoderLayer(nn.Module):
             )
         else:
             mixer_output = self.self_attn(linear_input, normed_hidden_states=normed)
+
+        if self.packed_moe_allreduce and gather is None and scatter is None:
+            assert isinstance(self.mlp, MistralLatentMoE)
+            assert self.ffn_wide_residual is not None
+            assert self.post_attention_layernorm is not None
+            shortcut_opt, down_proj_input = block_input[1]
+            assert shortcut_opt is not None
+            router_logits, routed_input = self.mlp.routed_frontend(
+                shortcut_opt, down_proj_input
+            )
+            routed_partial = self.mlp.experts(routed_input, router_logits)
+            packed_reduced = tensor_model_parallel_all_reduce(
+                torch.cat((mixer_output, routed_partial), dim=-1)
+            )
+            mixer_reduced = packed_reduced[:, : self.hidden_size]
+            routed_reduced = packed_reduced[:, self.hidden_size :]
+            ffn_read = WideRead(
+                self.ffn_wide_residual,
+                self.post_attention_layernorm,
+                self.mlp.shared_experts.w1,
+                store_normed=False,
+            )
+            residual_streams, (ffn_result,) = (
+                self.attention_wide_residual.write_and_read(
+                    residual_streams,
+                    mixer_reduced,
+                    None,
+                    (ffn_read,),
+                    reduce_update=False,
+                )
+            )
+            routed_output = self.mlp.routed_epilogue(routed_reduced, reduced=True)
+            shared_output = self.mlp.shared_experts(ffn_result[1])
+            connection = self.ffn_wide_residual
+            if self.next_wide_reads is None:
+                return (
+                    connection.write(residual_streams, routed_output + shared_output),
+                    None,
+                )
+            return connection.write_and_read(
+                residual_streams,
+                routed_output,
+                shared_output,
+                reads_for(self.next_wide_reads()),
+                reduce_update=False,
+            )
 
         connection = self.attention_wide_residual
         update = (
@@ -1479,6 +1589,25 @@ def prepare_ml5_weights(
                 continue
 
         yield mapped_name, tensor
+
+    if pending_bf16 and spark_quantize_trunk_mxfp8_enabled():
+        num_dyn = len(pending_bf16)
+        saved_bytes = 0
+        for layer_key in sorted(list(pending_bf16.keys())):
+            bf16_w = pending_bf16.pop(layer_key)
+            qweight, qscale = quantize_unscaled_bf16_weight_to_mxfp8(bf16_w)
+            saved_bytes += max(
+                0, int(bf16_w.nbytes) - int(qweight.nbytes + qscale.nbytes)
+            )
+            del bf16_w
+            yield f"{layer_key}.weight", qweight
+            yield f"{layer_key}.weight_scale", qscale
+        logger.info_once(
+            "SPARK_M5_QUANTIZE_TRUNK_MXFP8=1: stream-quantized %d unscaled BF16 "
+            "trunk/draft tensors to SM121 block-32 MXFP8 (freed ~%.1f MiB/rank).",
+            num_dyn,
+            saved_bytes / (1024.0 * 1024.0),
+        )
 
     assert not pending_bf16, (
         f"MXFP8 target layers missing qscale_weight: {sorted(pending_bf16)[:8]}"

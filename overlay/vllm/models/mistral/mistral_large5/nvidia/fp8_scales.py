@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """BF16 serving of ML5 modules stored without FP8 weight scales in MXFP8 checkpoints."""
 
+import os
 from pathlib import Path
 
 from vllm.config import ModelConfig, VllmConfig
@@ -21,6 +22,15 @@ _LATENT_PROJECTIONS = ("routed_expert_down_proj", "routed_expert_up_proj")
 _LOAD_FORMATS_WITHOUT_CHECKPOINT = ("sharded_state", "runai_streamer_sharded")
 
 
+def spark_quantize_trunk_mxfp8_enabled() -> bool:
+    return os.environ.get("SPARK_M5_QUANTIZE_TRUNK_MXFP8", "0").strip().lower() in (
+        "1",
+        "true",
+        "on",
+        "yes",
+    )
+
+
 def _is_mxfp8_hf_quant_dict(qcfg: object) -> bool:
     if not isinstance(qcfg, dict):
         return False
@@ -34,6 +44,15 @@ def _is_mxfp8_hf_quant_dict(qcfg: object) -> bool:
 
 def exclude_ml5_modules_without_fp8_scales(vllm_config: VllmConfig) -> None:
     """Add ML5 modules without FP8 weight scales to `exclude_modules`."""
+    if spark_quantize_trunk_mxfp8_enabled():
+        logger.info_once(
+            "SPARK_M5_QUANTIZE_TRUNK_MXFP8=1 enabled: serving ML5 GDP projections "
+            "(wqkv_gate, o_proj) and Latent-MoE projections "
+            "(routed_expert_down_proj, routed_expert_up_proj) in SM121 MXFP8 "
+            "(preserving calibrated qscale_weight shards and stream-quantizing "
+            "unscaled BF16 shards to block-32 UE8M0 + E4M3 at load time)."
+        )
+        return
     model_config = vllm_config.model_config
     if model_config is None:
         return
@@ -109,6 +128,8 @@ def exclude_ml5_draft_latent_projections_without_fp8_scales(
     load_format: str,
 ) -> None:
     """Serve an ML5 draft head's latent-MoE projections in BF16 when unscaled."""
+    if spark_quantize_trunk_mxfp8_enabled():
+        return
     if not isinstance(quant_config, ModelOptMxFp8Config) or isinstance(
         quant_config, MistralBf16Mxfp4Mxfp8RoutedExpertsConfig
     ):

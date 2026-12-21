@@ -7,6 +7,8 @@
 //   5. m5nano_sm121::lm_head_exact_screen_*  (Certified Lossless 6-Bit Planar Upper-Bound Screen + Exact BF16 Argmax, KL=0)
 //   6. m5nano_sm121::mxfp8_small_m_gemv      (M <= 8 Launch-Free Inline-Quant & Swizzled-QA MXFP8 GEMV)
 //   7. m5nano_sm121::dsa_indexer_score_4h_*  (4-Head SM121 FP8 TC ReLU Indexer + 36 MiB Static Sub-Chunk Buffer)
+//   8. m5nano_sm121::bf16_small_m_gemv       (M <= 8 Streaming BF16 GEMV + Fused RMSNorm / Gated-RMSNorm Prologues)
+//   9. m5nano_sm121::bf16_dual_gemv          (M <= 8 Single-Launch Dual-Matrix BF16 GEMV for Router+DownProj)
 
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -6943,6 +6945,583 @@ torch::Tensor dsa_indexer_score_4h_prefill_op(
     return scores_view;
 }
 
+
+// ============================================================================
+// Part 10: SM121 Native BF16 Small-M (M <= 8) Streaming GEMV & Fused Dual/Norm
+//   - Eliminates generic cuBLAS skinny-M dispatch & split-K workspace overhead
+//     on the unquantized BF16 trunk (wqkv_gate, w_decay_beta, o_proj, gate,
+//     routed_expert_down_proj, routed_expert_up_proj)
+//   - Supports strided x (stride(1) == 1) directly from packed [M, 4096] RoCE
+//     AllReduce slices with zero .contiguous() copy
+//   - Optional inline full-row RMSNorm (kNormMode == 1) and grouped SiLU-gated
+//     RMSNorm (kNormMode == 2, group_size in {64, 128})
+//   - Fused single-launch bf16_dual_gemv for (gate [FP32], down_proj [BF16])
+//   - Named scalar / scoped float4 registers only (STACK = 0, LOCAL = 0)
+// ============================================================================
+
+constexpr int kBf16SmallMMax = 8;
+constexpr int kBf16SmallKMax = 8192;
+
+M5_DEVICE float4 m5_bf16x4_u64_to_f4(uint32_t lo, uint32_t hi) noexcept {
+    return make_float4(
+        bf16_u16_to_f32(static_cast<uint16_t>(lo & 0xFFFFU)),
+        bf16_u16_to_f32(static_cast<uint16_t>(lo >> 16)),
+        bf16_u16_to_f32(static_cast<uint16_t>(hi & 0xFFFFU)),
+        bf16_u16_to_f32(static_cast<uint16_t>(hi >> 16))
+    );
+}
+
+M5_DEVICE uint32_t m5_pack_f2_to_bf16x2_u32(float a, float b) noexcept {
+    const uint32_t lo = static_cast<uint32_t>(f32_to_bf16_u16(a));
+    const uint32_t hi = static_cast<uint32_t>(f32_to_bf16_u16(b));
+    return lo | (hi << 16);
+}
+
+M5_DEVICE uint4 m5_load_bf16x8_safe(const uint16_t* ptr) noexcept {
+    if ((reinterpret_cast<uintptr_t>(ptr) & 15ULL) == 0ULL) {
+        return *reinterpret_cast<const uint4*>(ptr);
+    }
+    const uint32_t w0 = static_cast<uint32_t>(ptr[0]) | (static_cast<uint32_t>(ptr[1]) << 16);
+    const uint32_t w1 = static_cast<uint32_t>(ptr[2]) | (static_cast<uint32_t>(ptr[3]) << 16);
+    const uint32_t w2 = static_cast<uint32_t>(ptr[4]) | (static_cast<uint32_t>(ptr[5]) << 16);
+    const uint32_t w3 = static_cast<uint32_t>(ptr[6]) | (static_cast<uint32_t>(ptr[7]) << 16);
+    return make_uint4(w0, w1, w2, w3);
+}
+
+M5_DEVICE float m5_silu_f32(float x) noexcept {
+    return __fdiv_rn(x, 1.0f + expf(-x));
+}
+
+template <int TILE_M, int kNormMode>
+__global__ void __launch_bounds__(256, (TILE_M <= 4 ? 3 : 2)) sm121_bf16_small_m_gemv_kernel(
+    const uint16_t* __restrict__ x_bf16,
+    int64_t stride_x_m,
+    const uint16_t* __restrict__ gate_bf16,
+    int64_t stride_gate_m,
+    const uint16_t* __restrict__ norm_w_bf16,
+    const uint16_t* __restrict__ w_bf16,
+    const uint16_t* __restrict__ bias_bf16,
+    uint16_t* __restrict__ out_bf16,
+    float* __restrict__ out_fp32,
+    int M,
+    int N,
+    int K,
+    int row_offset,
+    float eps,
+    int group_size,
+    bool norm_before_gate
+) {
+    extern __shared__ uint4 smem_bf16_u4[];
+    const uint32_t n_u4 = static_cast<uint32_t>(K >> 3);
+    uint4* s_x_u4 = smem_bf16_u4;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31U;
+    const int row_n = static_cast<int>(blockIdx.x * 8U + wid);
+    const int valid_m = (M < TILE_M) ? M : TILE_M;
+
+    if constexpr (kNormMode == 0) {
+        const uint32_t total_u4 = static_cast<uint32_t>(valid_m) * n_u4;
+        for (uint32_t idx = tid; idx < total_u4; idx += 256U) {
+            const uint32_t m = idx / n_u4;
+            const uint32_t col_u4 = idx - m * n_u4;
+            const uint16_t* x_ptr =
+                x_bf16 + static_cast<int64_t>(row_offset + static_cast<int>(m)) * stride_x_m + (col_u4 << 3);
+            s_x_u4[idx] = m5_load_bf16x8_safe(x_ptr);
+        }
+    } else if constexpr (kNormMode == 1) {
+        float* s_red = reinterpret_cast<float*>(s_x_u4 + static_cast<size_t>(TILE_M) * n_u4);
+        const float inv_k = 1.0f / static_cast<float>(K);
+        for (int m = 0; m < valid_m; ++m) {
+            const uint16_t* x_row =
+                x_bf16 + static_cast<int64_t>(row_offset + m) * stride_x_m;
+            float sq = 0.0f;
+            for (uint32_t c = tid; c < n_u4; c += 256U) {
+                const uint4 xv = m5_load_bf16x8_safe(x_row + (c << 3));
+                const float4 f0 = m5_bf16x4_u64_to_f4(xv.x, xv.y);
+                const float4 f1 = m5_bf16x4_u64_to_f4(xv.z, xv.w);
+                sq = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, fmaf(f0.z, f0.z, fmaf(f0.w, f0.w, sq))));
+                sq = fmaf(f1.x, f1.x, fmaf(f1.y, f1.y, fmaf(f1.z, f1.z, fmaf(f1.w, f1.w, sq))));
+            }
+            sq += __shfl_xor_sync(0xFFFFFFFFU, sq, 16);
+            sq += __shfl_xor_sync(0xFFFFFFFFU, sq, 8);
+            sq += __shfl_xor_sync(0xFFFFFFFFU, sq, 4);
+            sq += __shfl_xor_sync(0xFFFFFFFFU, sq, 2);
+            sq += __shfl_xor_sync(0xFFFFFFFFU, sq, 1);
+            if (lane == 0U) {
+                s_red[wid] = sq;
+            }
+            __syncthreads();
+            if (wid == 0U) {
+                float v = (lane < 8U) ? s_red[lane] : 0.0f;
+                v += __shfl_xor_sync(0xFFFFFFFFU, v, 4);
+                v += __shfl_xor_sync(0xFFFFFFFFU, v, 2);
+                v += __shfl_xor_sync(0xFFFFFFFFU, v, 1);
+                if (lane == 0U) {
+                    s_red[0] = rsqrtf(v * inv_k + eps);
+                }
+            }
+            __syncthreads();
+            const float rstd = s_red[0];
+            uint4* dst_row = s_x_u4 + static_cast<uint32_t>(m) * n_u4;
+            for (uint32_t c = tid; c < n_u4; c += 256U) {
+                const uint4 xv = m5_load_bf16x8_safe(x_row + (c << 3));
+                const uint4 nw = m5_load_bf16x8_safe(norm_w_bf16 + (c << 3));
+                const float4 xf0 = m5_bf16x4_u64_to_f4(xv.x, xv.y);
+                const float4 xf1 = m5_bf16x4_u64_to_f4(xv.z, xv.w);
+                const float4 wf0 = m5_bf16x4_u64_to_f4(nw.x, nw.y);
+                const float4 wf1 = m5_bf16x4_u64_to_f4(nw.z, nw.w);
+                dst_row[c] = make_uint4(
+                    m5_pack_f2_to_bf16x2_u32(xf0.x * rstd * wf0.x, xf0.y * rstd * wf0.y),
+                    m5_pack_f2_to_bf16x2_u32(xf0.z * rstd * wf0.z, xf0.w * rstd * wf0.w),
+                    m5_pack_f2_to_bf16x2_u32(xf1.x * rstd * wf1.x, xf1.y * rstd * wf1.y),
+                    m5_pack_f2_to_bf16x2_u32(xf1.z * rstd * wf1.z, xf1.w * rstd * wf1.w)
+                );
+            }
+            __syncthreads();
+        }
+    } else {
+        // kNormMode == 2: Grouped SiLU-gated RMSNorm (group_size == 64 -> 8 lanes, or 128 -> 16 lanes)
+        const uint32_t total_u4 = static_cast<uint32_t>(valid_m) * n_u4;
+        const float inv_gs = 1.0f / static_cast<float>(group_size);
+        const bool gs128 = (group_size == 128);
+        for (uint32_t base = 0U; base < total_u4; base += 256U) {
+            const uint32_t idx = base + tid;
+            const bool active = (idx < total_u4);
+            float4 xf0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 xf1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 gf0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 gf1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            uint32_t col_u4 = 0U;
+            if (active) {
+                const uint32_t m = idx / n_u4;
+                col_u4 = idx - m * n_u4;
+                const int64_t r_idx = static_cast<int64_t>(row_offset + static_cast<int>(m));
+                const uint4 xv = m5_load_bf16x8_safe(x_bf16 + r_idx * stride_x_m + (col_u4 << 3));
+                const uint4 gv = m5_load_bf16x8_safe(gate_bf16 + r_idx * stride_gate_m + (col_u4 << 3));
+                xf0 = m5_bf16x4_u64_to_f4(xv.x, xv.y);
+                xf1 = m5_bf16x4_u64_to_f4(xv.z, xv.w);
+                gf0 = make_float4(
+                    m5_silu_f32(bf16_u16_to_f32(static_cast<uint16_t>(gv.x & 0xFFFFU))),
+                    m5_silu_f32(bf16_u16_to_f32(static_cast<uint16_t>(gv.x >> 16))),
+                    m5_silu_f32(bf16_u16_to_f32(static_cast<uint16_t>(gv.y & 0xFFFFU))),
+                    m5_silu_f32(bf16_u16_to_f32(static_cast<uint16_t>(gv.y >> 16)))
+                );
+                gf1 = make_float4(
+                    m5_silu_f32(bf16_u16_to_f32(static_cast<uint16_t>(gv.z & 0xFFFFU))),
+                    m5_silu_f32(bf16_u16_to_f32(static_cast<uint16_t>(gv.z >> 16))),
+                    m5_silu_f32(bf16_u16_to_f32(static_cast<uint16_t>(gv.w & 0xFFFFU))),
+                    m5_silu_f32(bf16_u16_to_f32(static_cast<uint16_t>(gv.w >> 16)))
+                );
+                if (!norm_before_gate) {
+                    xf0 = make_float4(xf0.x * gf0.x, xf0.y * gf0.y, xf0.z * gf0.z, xf0.w * gf0.w);
+                    xf1 = make_float4(xf1.x * gf1.x, xf1.y * gf1.y, xf1.z * gf1.z, xf1.w * gf1.w);
+                }
+            }
+            float sq = fmaf(xf0.x, xf0.x, fmaf(xf0.y, xf0.y, fmaf(xf0.z, xf0.z, xf0.w * xf0.w)));
+            sq = fmaf(xf1.x, xf1.x, fmaf(xf1.y, xf1.y, fmaf(xf1.z, xf1.z, fmaf(xf1.w, xf1.w, sq))));
+            if (gs128) {
+                sq += __shfl_xor_sync(0xFFFFFFFFU, sq, 8);
+            }
+            sq += __shfl_xor_sync(0xFFFFFFFFU, sq, 4);
+            sq += __shfl_xor_sync(0xFFFFFFFFU, sq, 2);
+            sq += __shfl_xor_sync(0xFFFFFFFFU, sq, 1);
+            const float rstd = rsqrtf(sq * inv_gs + eps);
+            if (active) {
+                const uint4 nw = m5_load_bf16x8_safe(norm_w_bf16 + (col_u4 << 3));
+                float4 wf0 = m5_bf16x4_u64_to_f4(nw.x, nw.y);
+                float4 wf1 = m5_bf16x4_u64_to_f4(nw.z, nw.w);
+                if (norm_before_gate) {
+                    wf0 = make_float4(wf0.x * gf0.x, wf0.y * gf0.y, wf0.z * gf0.z, wf0.w * gf0.w);
+                    wf1 = make_float4(wf1.x * gf1.x, wf1.y * gf1.y, wf1.z * gf1.z, wf1.w * gf1.w);
+                }
+                s_x_u4[idx] = make_uint4(
+                    m5_pack_f2_to_bf16x2_u32(xf0.x * rstd * wf0.x, xf0.y * rstd * wf0.y),
+                    m5_pack_f2_to_bf16x2_u32(xf0.z * rstd * wf0.z, xf0.w * rstd * wf0.w),
+                    m5_pack_f2_to_bf16x2_u32(xf1.x * rstd * wf1.x, xf1.y * rstd * wf1.y),
+                    m5_pack_f2_to_bf16x2_u32(xf1.z * rstd * wf1.z, xf1.w * rstd * wf1.w)
+                );
+            }
+        }
+    }
+    __syncthreads();
+
+    if (row_n >= N) return;
+
+    const auto* w_row_u4 = reinterpret_cast<const uint4*>(w_bf16 + static_cast<size_t>(row_n) * K);
+
+    float acc[TILE_M];
+    #pragma unroll
+    for (int m = 0; m < TILE_M; ++m) {
+        acc[m] = 0.0f;
+    }
+
+    for (uint32_t u4_idx = lane; u4_idx < n_u4; u4_idx += 32U) {
+        const uint4 wv = moe_ld_u4_cs(w_row_u4 + u4_idx);
+        const float4 wf0 = m5_bf16x4_u64_to_f4(wv.x, wv.y);
+        const float4 wf1 = m5_bf16x4_u64_to_f4(wv.z, wv.w);
+
+        #pragma unroll
+        for (int m = 0; m < TILE_M; ++m) {
+            if (m < valid_m) {
+                const uint4 xv = s_x_u4[static_cast<uint32_t>(m) * n_u4 + u4_idx];
+                {
+                    const float4 xf0 = m5_bf16x4_u64_to_f4(xv.x, xv.y);
+                    acc[m] = fmaf(wf0.x, xf0.x, fmaf(wf0.y, xf0.y, fmaf(wf0.z, xf0.z, fmaf(wf0.w, xf0.w, acc[m]))));
+                }
+                {
+                    const float4 xf1 = m5_bf16x4_u64_to_f4(xv.z, xv.w);
+                    acc[m] = fmaf(wf1.x, xf1.x, fmaf(wf1.y, xf1.y, fmaf(wf1.z, xf1.z, fmaf(wf1.w, xf1.w, acc[m]))));
+                }
+            }
+        }
+    }
+
+    const float bias_val = (bias_bf16 != nullptr) ? bf16_u16_to_f32(bias_bf16[row_n]) : 0.0f;
+    #pragma unroll
+    for (int m = 0; m < TILE_M; ++m) {
+        if (m < valid_m) {
+            float sum = acc[m];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                sum += __shfl_down_sync(0xFFFFFFFFU, sum, off);
+            }
+            if (lane == 0U) {
+                const size_t out_idx = static_cast<size_t>(row_offset + m) * static_cast<size_t>(N) + static_cast<size_t>(row_n);
+                const float final_val = sum + bias_val;
+                if (out_fp32 != nullptr) {
+                    out_fp32[out_idx] = final_val;
+                } else {
+                    out_bf16[out_idx] = f32_to_bf16_u16(final_val);
+                }
+            }
+        }
+    }
+}
+
+template <int TILE_M>
+__global__ void __launch_bounds__(256, (TILE_M <= 4 ? 3 : 2)) sm121_bf16_dual_gemv_kernel(
+    const uint16_t* __restrict__ x_bf16,
+    int64_t stride_x_m,
+    const uint16_t* __restrict__ w0_bf16,
+    const uint16_t* __restrict__ w1_bf16,
+    uint16_t* __restrict__ out0_bf16,
+    float* __restrict__ out0_fp32,
+    uint16_t* __restrict__ out1_bf16,
+    int M,
+    int N0,
+    int N1,
+    int K,
+    int row_offset,
+    uint32_t grid0
+) {
+    extern __shared__ uint4 smem_dual_u4[];
+    const uint32_t n_u4 = static_cast<uint32_t>(K >> 3);
+    uint4* s_x_u4 = smem_dual_u4;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31U;
+    const int valid_m = (M < TILE_M) ? M : TILE_M;
+
+    const uint32_t total_u4 = static_cast<uint32_t>(valid_m) * n_u4;
+    for (uint32_t idx = tid; idx < total_u4; idx += 256U) {
+        const uint32_t m = idx / n_u4;
+        const uint32_t col_u4 = idx - m * n_u4;
+        const uint16_t* x_ptr =
+            x_bf16 + static_cast<int64_t>(row_offset + static_cast<int>(m)) * stride_x_m + (col_u4 << 3);
+        s_x_u4[idx] = m5_load_bf16x8_safe(x_ptr);
+    }
+    __syncthreads();
+
+    const bool is_mat0 = (blockIdx.x < grid0);
+    const int row_n = is_mat0
+        ? static_cast<int>(blockIdx.x * 8U + wid)
+        : static_cast<int>((blockIdx.x - grid0) * 8U + wid);
+    const int cur_N = is_mat0 ? N0 : N1;
+    if (row_n >= cur_N) return;
+
+    const uint16_t* w_base = is_mat0 ? w0_bf16 : w1_bf16;
+    const auto* w_row_u4 = reinterpret_cast<const uint4*>(w_base + static_cast<size_t>(row_n) * K);
+
+    float acc[TILE_M];
+    #pragma unroll
+    for (int m = 0; m < TILE_M; ++m) {
+        acc[m] = 0.0f;
+    }
+
+    for (uint32_t u4_idx = lane; u4_idx < n_u4; u4_idx += 32U) {
+        const uint4 wv = moe_ld_u4_cs(w_row_u4 + u4_idx);
+        const float4 wf0 = m5_bf16x4_u64_to_f4(wv.x, wv.y);
+        const float4 wf1 = m5_bf16x4_u64_to_f4(wv.z, wv.w);
+
+        #pragma unroll
+        for (int m = 0; m < TILE_M; ++m) {
+            if (m < valid_m) {
+                const uint4 xv = s_x_u4[static_cast<uint32_t>(m) * n_u4 + u4_idx];
+                {
+                    const float4 xf0 = m5_bf16x4_u64_to_f4(xv.x, xv.y);
+                    acc[m] = fmaf(wf0.x, xf0.x, fmaf(wf0.y, xf0.y, fmaf(wf0.z, xf0.z, fmaf(wf0.w, xf0.w, acc[m]))));
+                }
+                {
+                    const float4 xf1 = m5_bf16x4_u64_to_f4(xv.z, xv.w);
+                    acc[m] = fmaf(wf1.x, xf1.x, fmaf(wf1.y, xf1.y, fmaf(wf1.z, xf1.z, fmaf(wf1.w, xf1.w, acc[m]))));
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < TILE_M; ++m) {
+        if (m < valid_m) {
+            float sum = acc[m];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                sum += __shfl_down_sync(0xFFFFFFFFU, sum, off);
+            }
+            if (lane == 0U) {
+                const size_t out_idx =
+                    static_cast<size_t>(row_offset + m) * static_cast<size_t>(cur_N) + static_cast<size_t>(row_n);
+                if (is_mat0) {
+                    if (out0_fp32 != nullptr) {
+                        out0_fp32[out_idx] = sum;
+                    } else {
+                        out0_bf16[out_idx] = f32_to_bf16_u16(sum);
+                    }
+                } else {
+                    out1_bf16[out_idx] = f32_to_bf16_u16(sum);
+                }
+            }
+        }
+    }
+}
+
+void bf16_small_m_gemv_op(
+    torch::Tensor x_bf16,
+    torch::Tensor weight,
+    std::optional<torch::Tensor> bias,
+    std::optional<torch::Tensor> norm_weight,
+    std::optional<torch::Tensor> gate,
+    double eps,
+    int64_t group_size,
+    int64_t norm_mode,
+    torch::Tensor output
+) {
+    TORCH_CHECK(x_bf16.is_cuda() && weight.is_cuda() && output.is_cuda(), "bf16_small_m_gemv tensors must be on CUDA");
+    TORCH_CHECK(x_bf16.dim() == 2 && x_bf16.scalar_type() == torch::kBFloat16 && x_bf16.stride(1) == 1,
+                "x_bf16 must be [M, K] CUDA bfloat16 with stride(1) == 1");
+    TORCH_CHECK(weight.dim() == 2 && weight.is_contiguous() && weight.scalar_type() == torch::kBFloat16,
+                "weight must be contiguous [N, K] CUDA bfloat16");
+    TORCH_CHECK(output.dim() == 2 && output.is_contiguous() &&
+                (output.scalar_type() == torch::kBFloat16 || output.scalar_type() == torch::kFloat32),
+                "output must be contiguous [M, N] CUDA bfloat16 or float32");
+
+    const int64_t M = x_bf16.size(0);
+    const int64_t K = x_bf16.size(1);
+    const int64_t N = weight.size(0);
+    if (M == 0 || N == 0) return;
+
+    TORCH_CHECK(weight.size(1) == K && output.size(0) == M && output.size(1) == N, "bf16_small_m_gemv shape mismatch");
+    TORCH_CHECK(M >= 1 && M <= kBf16SmallMMax, "bf16_small_m_gemv supports M in 1..8, got ", M);
+    TORCH_CHECK(K >= 128 && K <= kBf16SmallKMax && (K % 128) == 0,
+                "bf16_small_m_gemv requires 128 <= K <= 8192 and K % 128 == 0, got ", K);
+
+    const uint16_t* b_ptr = nullptr;
+    if (bias.has_value()) {
+        TORCH_CHECK(bias->is_cuda() && bias->is_contiguous() &&
+                    bias->scalar_type() == torch::kBFloat16 && bias->numel() == N,
+                    "bias must be contiguous CUDA bfloat16[N]");
+        b_ptr = reinterpret_cast<const uint16_t*>(bias->data_ptr());
+    }
+
+    const uint16_t* nw_ptr = nullptr;
+    const uint16_t* g_ptr = nullptr;
+    int64_t stride_g_m = 0;
+    bool norm_before_gate = false;
+    if (norm_mode != 0) {
+        TORCH_CHECK(norm_weight.has_value() && norm_weight->is_cuda() && norm_weight->is_contiguous() &&
+                    norm_weight->scalar_type() == torch::kBFloat16 && norm_weight->numel() == K,
+                    "norm_weight must be contiguous CUDA bfloat16[K]");
+        nw_ptr = reinterpret_cast<const uint16_t*>(norm_weight->data_ptr());
+        if (norm_mode == 2 || norm_mode == 3) {
+            TORCH_CHECK(gate.has_value() && gate->is_cuda() && gate->dim() == 2 &&
+                        gate->scalar_type() == torch::kBFloat16 && gate->size(0) == M &&
+                        gate->size(1) == K && gate->stride(1) == 1,
+                        "gate must be [M, K] CUDA bfloat16 with stride(1) == 1");
+            TORCH_CHECK(group_size == 64 || group_size == 128, "grouped gated RMSNorm supports group_size in {64, 128}");
+            g_ptr = reinterpret_cast<const uint16_t*>(gate->data_ptr());
+            stride_g_m = gate->stride(0);
+            norm_before_gate = (norm_mode == 2);
+        } else {
+            TORCH_CHECK(norm_mode == 1, "norm_mode must be 0, 1, 2, or 3");
+        }
+    }
+
+    const bool out_is_f32 = (output.scalar_type() == torch::kFloat32);
+    uint16_t* out_bf16_ptr = out_is_f32 ? nullptr : reinterpret_cast<uint16_t*>(output.data_ptr());
+    float* out_fp32_ptr = out_is_f32 ? output.data_ptr<float>() : nullptr;
+
+    const int dev = weight.get_device();
+    c10::cuda::CUDAGuard guard(dev);
+    cudaStream_t st = c10::cuda::getCurrentCUDAStream(dev).stream();
+    const uint32_t grid_n = static_cast<uint32_t>((N + 7) / 8);
+    const size_t row_smem = static_cast<size_t>(K) * sizeof(uint16_t);
+    const size_t extra_smem = (norm_mode == 1) ? 64ULL : 0ULL;
+
+    auto launch_slice = [&](auto tm_tag, auto nm_tag, int64_t m_off, int64_t m_cnt) {
+        constexpr int kTM = decltype(tm_tag)::value;
+        constexpr int kNM = decltype(nm_tag)::value;
+        const size_t smem_bytes = static_cast<size_t>(kTM) * row_smem + extra_smem;
+        sm121_bf16_small_m_gemv_kernel<kTM, kNM><<<grid_n, 256, smem_bytes, st>>>(
+            reinterpret_cast<const uint16_t*>(x_bf16.data_ptr()),
+            x_bf16.stride(0),
+            g_ptr,
+            stride_g_m,
+            nw_ptr,
+            reinterpret_cast<const uint16_t*>(weight.data_ptr()),
+            b_ptr,
+            out_bf16_ptr,
+            out_fp32_ptr,
+            static_cast<int>(m_cnt),
+            static_cast<int>(N),
+            static_cast<int>(K),
+            static_cast<int>(m_off),
+            static_cast<float>(eps),
+            static_cast<int>(group_size),
+            norm_before_gate
+        );
+    };
+
+    if (norm_mode == 0) {
+        constexpr auto nm = std::integral_constant<int, 0>{};
+        if (M == 1) {
+            launch_slice(std::integral_constant<int, 1>{}, nm, 0, 1);
+        } else if (M == 2) {
+            launch_slice(std::integral_constant<int, 2>{}, nm, 0, 2);
+        } else if (M <= 4) {
+            launch_slice(std::integral_constant<int, 4>{}, nm, 0, M);
+        } else if (M <= 6 && 6ULL * row_smem <= kSm121DefaultDynSmemMax) {
+            launch_slice(std::integral_constant<int, 6>{}, nm, 0, M);
+        } else if (8ULL * row_smem <= kSm121DefaultDynSmemMax) {
+            launch_slice(std::integral_constant<int, 8>{}, nm, 0, M);
+        } else {
+            launch_slice(std::integral_constant<int, 4>{}, nm, 0, 4);
+            launch_slice(std::integral_constant<int, 4>{}, nm, 4, M - 4);
+        }
+    } else if (norm_mode == 1) {
+        constexpr auto nm = std::integral_constant<int, 1>{};
+        if (M == 1) {
+            launch_slice(std::integral_constant<int, 1>{}, nm, 0, 1);
+        } else if (M == 2) {
+            launch_slice(std::integral_constant<int, 2>{}, nm, 0, 2);
+        } else if (M <= 4) {
+            launch_slice(std::integral_constant<int, 4>{}, nm, 0, M);
+        } else if (8ULL * row_smem + extra_smem <= kSm121DefaultDynSmemMax) {
+            launch_slice(std::integral_constant<int, 8>{}, nm, 0, M);
+        } else {
+            launch_slice(std::integral_constant<int, 4>{}, nm, 0, 4);
+            launch_slice(std::integral_constant<int, 4>{}, nm, 4, M - 4);
+        }
+    } else {
+        constexpr auto nm = std::integral_constant<int, 2>{};
+        if (M == 1) {
+            launch_slice(std::integral_constant<int, 1>{}, nm, 0, 1);
+        } else if (M == 2) {
+            launch_slice(std::integral_constant<int, 2>{}, nm, 0, 2);
+        } else if (M <= 4) {
+            launch_slice(std::integral_constant<int, 4>{}, nm, 0, M);
+        } else if (8ULL * row_smem <= kSm121DefaultDynSmemMax) {
+            launch_slice(std::integral_constant<int, 8>{}, nm, 0, M);
+        } else {
+            launch_slice(std::integral_constant<int, 4>{}, nm, 0, 4);
+            launch_slice(std::integral_constant<int, 4>{}, nm, 4, M - 4);
+        }
+    }
+}
+
+void bf16_dual_gemv_op(
+    torch::Tensor x_bf16,
+    torch::Tensor w0,
+    torch::Tensor w1,
+    torch::Tensor out0,
+    torch::Tensor out1
+) {
+    TORCH_CHECK(x_bf16.is_cuda() && w0.is_cuda() && w1.is_cuda() && out0.is_cuda() && out1.is_cuda(),
+                "bf16_dual_gemv tensors must be on CUDA");
+    TORCH_CHECK(x_bf16.dim() == 2 && x_bf16.scalar_type() == torch::kBFloat16 && x_bf16.stride(1) == 1,
+                "x_bf16 must be [M, K] CUDA bfloat16 with stride(1) == 1");
+    TORCH_CHECK(w0.dim() == 2 && w0.is_contiguous() && w0.scalar_type() == torch::kBFloat16 &&
+                w1.dim() == 2 && w1.is_contiguous() && w1.scalar_type() == torch::kBFloat16,
+                "w0 and w1 must be contiguous 2D CUDA bfloat16");
+    TORCH_CHECK(out0.dim() == 2 && out0.is_contiguous() &&
+                (out0.scalar_type() == torch::kBFloat16 || out0.scalar_type() == torch::kFloat32),
+                "out0 must be contiguous 2D CUDA bfloat16 or float32");
+    TORCH_CHECK(out1.dim() == 2 && out1.is_contiguous() && out1.scalar_type() == torch::kBFloat16,
+                "out1 must be contiguous 2D CUDA bfloat16");
+
+    const int64_t M = x_bf16.size(0);
+    const int64_t K = x_bf16.size(1);
+    const int64_t N0 = w0.size(0);
+    const int64_t N1 = w1.size(0);
+    if (M == 0 || (N0 == 0 && N1 == 0)) return;
+
+    TORCH_CHECK(w0.size(1) == K && w1.size(1) == K &&
+                out0.size(0) == M && out0.size(1) == N0 &&
+                out1.size(0) == M && out1.size(1) == N1,
+                "bf16_dual_gemv shape mismatch");
+    TORCH_CHECK(M >= 1 && M <= kBf16SmallMMax, "bf16_dual_gemv supports M in 1..8, got ", M);
+    TORCH_CHECK(K >= 128 && K <= kBf16SmallKMax && (K % 128) == 0,
+                "bf16_dual_gemv requires 128 <= K <= 8192 and K % 128 == 0, got ", K);
+
+    const bool out0_is_f32 = (out0.scalar_type() == torch::kFloat32);
+    uint16_t* out0_bf16_ptr = out0_is_f32 ? nullptr : reinterpret_cast<uint16_t*>(out0.data_ptr());
+    float* out0_fp32_ptr = out0_is_f32 ? out0.data_ptr<float>() : nullptr;
+
+    const int dev = w0.get_device();
+    c10::cuda::CUDAGuard guard(dev);
+    cudaStream_t st = c10::cuda::getCurrentCUDAStream(dev).stream();
+    const uint32_t grid0 = static_cast<uint32_t>((N0 + 7) / 8);
+    const uint32_t grid1 = static_cast<uint32_t>((N1 + 7) / 8);
+    const uint32_t grid_total = grid0 + grid1;
+    const size_t row_smem = static_cast<size_t>(K) * sizeof(uint16_t);
+
+    auto launch_slice = [&](auto tm_tag, int64_t m_off, int64_t m_cnt) {
+        constexpr int kTM = decltype(tm_tag)::value;
+        const size_t smem_bytes = static_cast<size_t>(kTM) * row_smem;
+        sm121_bf16_dual_gemv_kernel<kTM><<<grid_total, 256, smem_bytes, st>>>(
+            reinterpret_cast<const uint16_t*>(x_bf16.data_ptr()),
+            x_bf16.stride(0),
+            reinterpret_cast<const uint16_t*>(w0.data_ptr()),
+            reinterpret_cast<const uint16_t*>(w1.data_ptr()),
+            out0_bf16_ptr,
+            out0_fp32_ptr,
+            reinterpret_cast<uint16_t*>(out1.data_ptr()),
+            static_cast<int>(m_cnt),
+            static_cast<int>(N0),
+            static_cast<int>(N1),
+            static_cast<int>(K),
+            static_cast<int>(m_off),
+            grid0
+        );
+    };
+
+    if (M == 1) {
+        launch_slice(std::integral_constant<int, 1>{}, 0, 1);
+    } else if (M == 2) {
+        launch_slice(std::integral_constant<int, 2>{}, 0, 2);
+    } else if (M <= 4) {
+        launch_slice(std::integral_constant<int, 4>{}, 0, M);
+    } else if (M <= 6 && 6ULL * row_smem <= kSm121DefaultDynSmemMax) {
+        launch_slice(std::integral_constant<int, 6>{}, 0, M);
+    } else if (8ULL * row_smem <= kSm121DefaultDynSmemMax) {
+        launch_slice(std::integral_constant<int, 8>{}, 0, M);
+    } else {
+        launch_slice(std::integral_constant<int, 4>{}, 0, 4);
+        launch_slice(std::integral_constant<int, 4>{}, 4, M - 4);
+    }
+}
+
 } // namespace
 } // namespace spark_m5nano
 
@@ -6993,6 +7572,12 @@ TORCH_LIBRARY(m5nano_sm121, m) {
     m.def(
         "dsa_indexer_score_4h_prefill(Tensor q_fp8, Tensor weights, Tensor k_quant, Tensor k_scale, Tensor cu_seqlen_ks, Tensor cu_seqlen_ke) -> Tensor"
     );
+    m.def(
+        "bf16_small_m_gemv(Tensor x_bf16, Tensor weight, Tensor? bias, Tensor? norm_weight, Tensor? gate, float eps, int group_size, int norm_mode, Tensor(a!) output) -> ()"
+    );
+    m.def(
+        "bf16_dual_gemv(Tensor x_bf16, Tensor w0, Tensor w1, Tensor(a!) out0, Tensor(a!) out1) -> ()"
+    );
 }
 
 TORCH_LIBRARY_IMPL(m5nano_sm121, CUDA, m) {
@@ -7006,4 +7591,6 @@ TORCH_LIBRARY_IMPL(m5nano_sm121, CUDA, m) {
     m.impl("lm_head_exact_screen_argmax", &spark_m5nano::lm_head_exact_screen_argmax_op);
     m.impl("mxfp8_small_m_gemv", &spark_m5nano::mxfp8_small_m_gemv_op);
     m.impl("dsa_indexer_score_4h_prefill", &spark_m5nano::dsa_indexer_score_4h_prefill_op);
+    m.impl("bf16_small_m_gemv", &spark_m5nano::bf16_small_m_gemv_op);
+    m.impl("bf16_dual_gemv", &spark_m5nano::bf16_dual_gemv_op);
 }

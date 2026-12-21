@@ -958,6 +958,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 and getattr(self.speculator, "use_confidence_head", False)
             ),
         )
+        if self.speculator is not None:
+            self.speculator._av_ref = self.adaptive_verification
         if self.copy_drafter is not None and self.adaptive_verification is None:
             # The draft budget decides how many of a copy's drafts a step
             # verifies: a drafter whose checkpoint has no confidence head has

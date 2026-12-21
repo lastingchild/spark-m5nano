@@ -6,9 +6,11 @@ import os
 from pathlib import Path
 
 import torch
+import torch.nn.functional as F
 
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
 
@@ -208,6 +210,32 @@ def ensure_sm121_ops_loaded() -> bool:
             device=q_fp8.device,
         )
 
+    if hasattr(torch.ops.m5nano_sm121, "bf16_small_m_gemv"):
+        @torch.library.register_fake("m5nano_sm121::bf16_small_m_gemv")
+        def _bf16_small_m_gemv_fake(
+            x_bf16: torch.Tensor,
+            weight: torch.Tensor,
+            bias: torch.Tensor | None,
+            norm_weight: torch.Tensor | None,
+            gate: torch.Tensor | None,
+            eps: float,
+            group_size: int,
+            norm_mode: int,
+            output: torch.Tensor,
+        ) -> None:
+            return None
+
+    if hasattr(torch.ops.m5nano_sm121, "bf16_dual_gemv"):
+        @torch.library.register_fake("m5nano_sm121::bf16_dual_gemv")
+        def _bf16_dual_gemv_fake(
+            x_bf16: torch.Tensor,
+            w0: torch.Tensor,
+            w1: torch.Tensor,
+            out0: torch.Tensor,
+            out1: torch.Tensor,
+        ) -> None:
+            return None
+
     logger.info("Loaded SM121 native CUDA ops from %s", so_path)
     _LOADED = True
     return True
@@ -247,3 +275,228 @@ def quantize_mxfp4_linear_weight(
             | (sf4[..., 3].to(torch.int64) << 24)
         ).to(torch.uint32)
     return packed, sf_packed
+
+
+_BF16_SMALL_M_MAX_K = 8192
+
+
+def sm121_bf16_small_m_max_tokens() -> int:
+    if os.environ.get("SPARK_M5_BF16_SMALL_M_GEMV", "1") in (
+        "0",
+        "false",
+        "False",
+        "off",
+        "OFF",
+    ):
+        return 0
+    if not (
+        current_platform.is_cuda()
+        and current_platform.is_device_capability_family(120)
+    ):
+        return 0
+    if not (
+        ensure_sm121_ops_loaded()
+        and hasattr(torch.ops.m5nano_sm121, "bf16_small_m_gemv")
+    ):
+        return 0
+    raw = int(os.environ.get("SPARK_M5_BF16_SMALL_M_MAX_M", "8"))
+    return max(0, min(raw, 8))
+
+
+def _sm121_bf16_gemv_dispatch(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    out_fp32: bool,
+    max_small_m: int,
+) -> torch.Tensor:
+    m, k = int(x.shape[0]), int(x.shape[1])
+    n = int(weight.shape[0])
+    out_dtype = torch.float32 if out_fp32 else torch.bfloat16
+    if m == 0:
+        return torch.empty((0, n), dtype=out_dtype, device=weight.device)
+    if (
+        1 <= m <= max_small_m
+        and 128 <= k <= _BF16_SMALL_M_MAX_K
+        and (k % 128) == 0
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.stride(1) == 1
+        and weight.is_cuda
+        and weight.dtype == torch.bfloat16
+        and weight.is_contiguous()
+        and (
+            bias is None
+            or (
+                bias.is_cuda
+                and bias.dtype == torch.bfloat16
+                and bias.is_contiguous()
+                and bias.numel() == n
+            )
+        )
+    ):
+        out = torch.empty((m, n), dtype=out_dtype, device=weight.device)
+        torch.ops.m5nano_sm121.bf16_small_m_gemv(
+            x, weight, bias, None, None, 0.0, 0, 0, out
+        )
+        return out
+
+    x_c = x if x.is_contiguous() else x.contiguous()
+    if out_fp32:
+        if x_c.is_cuda:
+            res = torch.mm(x_c, weight.t(), out_dtype=torch.float32)
+        else:
+            res = torch.mm(x_c.float(), weight.float().t())
+        if bias is not None:
+            res = res + bias.float()
+        return res
+    return F.linear(x_c, weight, bias)
+
+
+def _sm121_bf16_gemv_dispatch_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    out_fp32: bool,
+    max_small_m: int,
+) -> torch.Tensor:
+    del bias, max_small_m
+    out_dtype = torch.float32 if out_fp32 else torch.bfloat16
+    return torch.empty((x.shape[0], weight.shape[0]), dtype=out_dtype, device=weight.device)
+
+
+def _sm121_bf16_dual_gemv_dispatch(
+    x: torch.Tensor,
+    w0: torch.Tensor,
+    w1: torch.Tensor,
+    out0_fp32: bool,
+    max_small_m: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = int(x.shape[0]), int(x.shape[1])
+    n0, n1 = int(w0.shape[0]), int(w1.shape[0])
+    dt0 = torch.float32 if out0_fp32 else torch.bfloat16
+    if m == 0:
+        return (
+            torch.empty((0, n0), dtype=dt0, device=w0.device),
+            torch.empty((0, n1), dtype=torch.bfloat16, device=w1.device),
+        )
+    if (
+        1 <= m <= max_small_m
+        and 128 <= k <= _BF16_SMALL_M_MAX_K
+        and (k % 128) == 0
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.stride(1) == 1
+        and w0.is_cuda
+        and w1.is_cuda
+        and w0.dtype == torch.bfloat16
+        and w1.dtype == torch.bfloat16
+        and w0.is_contiguous()
+        and w1.is_contiguous()
+        and hasattr(torch.ops.m5nano_sm121, "bf16_dual_gemv")
+    ):
+        out0 = torch.empty((m, n0), dtype=dt0, device=w0.device)
+        out1 = torch.empty((m, n1), dtype=torch.bfloat16, device=w1.device)
+        torch.ops.m5nano_sm121.bf16_dual_gemv(x, w0, w1, out0, out1)
+        return out0, out1
+
+    x_c = x if x.is_contiguous() else x.contiguous()
+    if out0_fp32:
+        out0 = (
+            torch.mm(x_c, w0.t(), out_dtype=torch.float32)
+            if x_c.is_cuda
+            else torch.mm(x_c.float(), w0.float().t())
+        )
+    else:
+        out0 = torch.mm(x_c, w0.t())
+    out1 = torch.mm(x_c, w1.t())
+    return out0, out1
+
+
+def _sm121_bf16_dual_gemv_dispatch_fake(
+    x: torch.Tensor,
+    w0: torch.Tensor,
+    w1: torch.Tensor,
+    out0_fp32: bool,
+    max_small_m: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del max_small_m
+    dt0 = torch.float32 if out0_fp32 else torch.bfloat16
+    return (
+        torch.empty((x.shape[0], w0.shape[0]), dtype=dt0, device=w0.device),
+        torch.empty((x.shape[0], w1.shape[0]), dtype=torch.bfloat16, device=w1.device),
+    )
+
+
+def _sm121_bf16_rmsnorm_gemv_dispatch(
+    x: torch.Tensor,
+    norm_weight: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    max_small_m: int,
+) -> torch.Tensor:
+    m, k = int(x.shape[0]), int(x.shape[1])
+    n = int(weight.shape[0])
+    if m == 0:
+        return torch.empty((0, n), dtype=torch.bfloat16, device=weight.device)
+    if (
+        1 <= m <= max_small_m
+        and 128 <= k <= _BF16_SMALL_M_MAX_K
+        and (k % 128) == 0
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.stride(1) == 1
+        and norm_weight.is_cuda
+        and norm_weight.dtype == torch.bfloat16
+        and norm_weight.is_contiguous()
+        and weight.is_cuda
+        and weight.dtype == torch.bfloat16
+        and weight.is_contiguous()
+    ):
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=weight.device)
+        torch.ops.m5nano_sm121.bf16_small_m_gemv(
+            x, weight, None, norm_weight, None, eps, 0, 1, out
+        )
+        return out
+
+    x_c = x if x.is_contiguous() else x.contiguous()
+    if x_c.is_cuda and hasattr(torch.ops, "_C") and hasattr(torch.ops._C, "rms_norm"):
+        normed = torch.empty_like(x_c)
+        torch.ops._C.rms_norm(normed, x_c, norm_weight, eps)
+    else:
+        xf = x_c.float()
+        rstd = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+        normed = (xf * rstd * norm_weight.float()).to(x_c.dtype)
+    return torch.mm(normed, weight.t())
+
+
+def _sm121_bf16_rmsnorm_gemv_dispatch_fake(
+    x: torch.Tensor,
+    norm_weight: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    max_small_m: int,
+) -> torch.Tensor:
+    del norm_weight, eps, max_small_m
+    return torch.empty(
+        (x.shape[0], weight.shape[0]), dtype=torch.bfloat16, device=weight.device
+    )
+
+
+direct_register_custom_op(
+    op_name="sm121_bf16_gemv_dispatch",
+    op_func=_sm121_bf16_gemv_dispatch,
+    fake_impl=_sm121_bf16_gemv_dispatch_fake,
+)
+
+direct_register_custom_op(
+    op_name="sm121_bf16_dual_gemv_dispatch",
+    op_func=_sm121_bf16_dual_gemv_dispatch,
+    fake_impl=_sm121_bf16_dual_gemv_dispatch_fake,
+)
+
+direct_register_custom_op(
+    op_name="sm121_bf16_rmsnorm_gemv_dispatch",
+    op_func=_sm121_bf16_rmsnorm_gemv_dispatch,
+    fake_impl=_sm121_bf16_rmsnorm_gemv_dispatch_fake,
+)

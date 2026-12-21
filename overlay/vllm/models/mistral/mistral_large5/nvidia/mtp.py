@@ -9,7 +9,12 @@ from typing import ClassVar
 
 import regex as re
 import torch
+import torch.nn.functional as F
 from torch import nn
+from vllm.distributed import (
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
+)
 from transformers import PreTrainedConfig
 
 from vllm.compilation.decorators import support_torch_compile
@@ -270,14 +275,23 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
             raise ValueError(
                 "MistralLarge5MTP requires mtp.dsa with index_topk configured"
             )
+        self.hidden_size = config.hidden_size
+        self.has_shortcut = bool(getattr(config, "latent_moe_shortcut", False))
+        self.packed_moe_allreduce = (
+            is_moe
+            and self.has_shortcut
+            and vllm_config.parallel_config.tensor_parallel_size > 1
+            and os.environ.get("SPARK_M5_PACKED_MOE_ALLREDUCE", "1")
+            not in ("0", "false", "False", "off", "OFF")
+        )
         self.self_attn = MistralSparseMQAAttention(
             vllm_config=vllm_config,
             config=config,
             has_indexer=True,
             topk_indices_buffer=topk_indices_buffer,
             prefix=f"{prefix}.self_attn",
+            reduce_results=not self.packed_moe_allreduce,
         )
-        self.has_shortcut = bool(getattr(config, "latent_moe_shortcut", False))
         self.mlp: MistralLatentMoE | ClampedReLU2FeedForward
         if is_moe:
             self.mlp = MistralLatentMoE(
@@ -287,6 +301,8 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
                 has_shortcut=self.has_shortcut,
                 uses_wide_residual=False,
             )
+            if self.packed_moe_allreduce:
+                self.mlp.experts.moe_config.skip_final_all_reduce = True
         else:
             self.mlp = ClampedReLU2FeedForward(
                 hidden_size=config.hidden_size,
@@ -314,6 +330,24 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
             residual = residual.index_select(0, output_indices)
             if shortcut_in is not None:
                 shortcut_in = shortcut_in.index_select(0, output_indices)
+
+        if self.packed_moe_allreduce and isinstance(self.mlp, MistralLatentMoE):
+            assert shortcut_in is not None and self.mlp.shortcut_norm is not None
+            routed_in = self.mlp.shortcut_norm(shortcut_in)
+            router_logits, routed_latent = self.mlp.routed_frontend(
+                routed_in, routed_in
+            )
+            routed_partial = self.mlp.experts(routed_latent, router_logits)
+            packed_reduced = tensor_model_parallel_all_reduce(
+                torch.cat((attn_out, routed_partial), dim=-1)
+            )
+            attn_reduced = packed_reduced[:, : self.hidden_size].contiguous()
+            routed_reduced = packed_reduced[:, self.hidden_size :]
+            normed_ffn, residual = self.post_attention_layernorm(attn_reduced, residual)
+            routed_out = self.mlp.routed_epilogue(routed_reduced, reduced=True)
+            shared_out = self.mlp.shared_experts(normed_ffn)
+            return routed_out + shared_out, residual
+
         normed_ffn, residual = self.post_attention_layernorm(attn_out, residual)
 
         if isinstance(self.mlp, MistralLatentMoE):
@@ -405,12 +439,91 @@ class MistralLarge5MTPModel(nn.Module):
         self.norm = RMSNorm(hidden_size, eps=config.rms_norm_eps)
         self.mtp_norm_mode = int(os.environ.get("SPARK_M5_MTP_NORM_MODE", "1"))
         self._prefill_output_indices: torch.Tensor | None = None
+        self._tp2_local_embed_mode: int | None = None
+        self._tp2_local_embed_split: int = 0
+        object.__setattr__(self, "_tp2_rank0_hi_embed", None)
+
+    def setup_tp2_local_embedding(self) -> bool:
+        """Eliminate MTP VocabParallelEmbedding RDMA AllReduce at TP=2.
+
+        In `MistralLarge5MTPInputProjection` (`[inputs_embeds, hidden_states]`),
+        `tp_rank == 0` consumes only `inputs_embeds` and `tp_rank == 1` consumes
+        only `hidden_states`. Caching Rank 1's half of `embed_tokens` on Rank 0
+        (+384 MiB on Rank 0, 0 MiB on Rank 1) makes MTP embedding lookup and
+        `norm_e`/`norm_h` 100% local and bit-identical without RDMA AllReduce.
+        """
+        if os.environ.get("SPARK_M5_MTP_LOCAL_EMBED", "1") in (
+            "0",
+            "false",
+            "False",
+            "off",
+            "OFF",
+        ):
+            return False
+        if (
+            not self.eagle_linear.input_is_parallel
+            or self.eagle_linear.tp_size != 2
+            or not hasattr(self.embed_tokens, "weight")
+        ):
+            return False
+        si = getattr(self.embed_tokens, "shard_indices", None)
+        w = self.embed_tokens.weight
+        if (
+            si is None
+            or not isinstance(w, torch.Tensor)
+            or not w.is_cuda
+            or si.num_org_vocab_padding != 0
+            or si.num_added_elements != 0
+            or int(si.num_org_elements) * 2 != int(self.config.vocab_size)
+        ):
+            return False
+        local_v = int(si.num_org_elements)
+        tp_rank = int(self.eagle_linear.tp_rank)
+        gathered = tensor_model_parallel_all_gather(w.data[:local_v].contiguous(), dim=0)
+        if tp_rank == 0:
+            hi_shard = gathered[local_v : 2 * local_v].contiguous().clone()
+            object.__setattr__(self, "_tp2_rank0_hi_embed", hi_shard)
+            self._tp2_local_embed_mode = 0
+        else:
+            self._tp2_local_embed_mode = 1
+        self._tp2_local_embed_split = local_v
+        del gathered
+        logger.info_once(
+            "MTP TP=2 zero-AllReduce local embedding enabled (rank=%d, mode=%d, "
+            "extra_rank_mib=%.1f).",
+            tp_rank,
+            self._tp2_local_embed_mode,
+            (local_v * int(self.config.hidden_size) * w.element_size()) / (1024.0 * 1024.0)
+            if tp_rank == 0
+            else 0.0,
+        )
+        return True
 
     def set_prefill_output_indices(self, output_indices: torch.Tensor | None) -> None:
         """Compact request-tail rows right after populating the MTP attention cache."""
         self._prefill_output_indices = output_indices
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        mode = self._tp2_local_embed_mode
+        if mode == 0:
+            split_v = self._tp2_local_embed_split
+            lo_w = self.embed_tokens.weight[:split_v]
+            hi_w = self._tp2_rank0_hi_embed
+            assert isinstance(hi_w, torch.Tensor)
+            is_hi = input_ids >= split_v
+            lo_ids = torch.clamp(torch.where(is_hi, 0, input_ids), min=0, max=split_v - 1)
+            hi_ids = torch.clamp(input_ids - split_v, min=0, max=split_v - 1)
+            return torch.where(
+                is_hi.unsqueeze(-1),
+                F.embedding(hi_ids, hi_w),
+                F.embedding(lo_ids, lo_w),
+            )
+        if mode == 1:
+            return torch.zeros(
+                (*input_ids.shape, self.config.hidden_size),
+                dtype=self.embed_tokens.weight.dtype,
+                device=input_ids.device,
+            )
         return self.embed_tokens(input_ids)
 
     def forward(
@@ -421,12 +534,18 @@ class MistralLarge5MTPModel(nn.Module):
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
         del positions
+        mode = self._tp2_local_embed_mode
         if inputs_embeds is None:
             inputs_embeds = self.embed_input_ids(input_ids)
         if self.norm_e is not None:
             assert self.norm_h is not None
-            inputs_embeds = self.norm_e(inputs_embeds)
-            hidden_states = self.norm_h(hidden_states)
+            if mode == 0:
+                inputs_embeds = self.norm_e(inputs_embeds)
+            elif mode == 1:
+                hidden_states = self.norm_h(hidden_states)
+            else:
+                inputs_embeds = self.norm_e(inputs_embeds)
+                hidden_states = self.norm_h(hidden_states)
 
         x = self.eagle_linear(inputs_embeds, hidden_states)
         residual: torch.Tensor | None = None

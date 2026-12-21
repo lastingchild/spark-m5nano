@@ -47,7 +47,14 @@ from vllm.models.mistral.mistral_large5.nvidia.gdp_decode_prep import (
 )
 from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import ensure_sm121_ops_loaded
 from vllm.models.mistral.mistral_large5.nvidia.ytree import get_ml5_ytree_ctrl
-from vllm.models.mistral.mistral_large5.nvidia.sp_residual import call_row_parallel
+from vllm.distributed import tensor_model_parallel_all_reduce
+from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
+    sm121_bf16_small_m_max_tokens,
+)
+from vllm.models.mistral.mistral_large5.nvidia.sp_residual import (
+    _active_sp,
+    call_row_parallel,
+)
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops import (
     chunk_gated_delta_rule,
@@ -484,6 +491,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             norm_before_gate=False,
             activation="silu",
         )
+        self._sm121_onorm_mode: int | None = None
         set_weight_attrs(
             self.o_norm.weight, {"weight_loader": sharded_weight_loader(0)}
         )
@@ -668,6 +676,21 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             weight = self.w_decay_beta.weight
             assert isinstance(weight, torch.Tensor)
             return _ll_bf16_linear(hidden_states, weight, LL_BF16_DISPATCH_MAX_TOKENS)
+        max_small_m = sm121_bf16_small_m_max_tokens()
+        db_w = getattr(self.w_decay_beta, "weight", None)
+        if (
+            max_small_m > 0
+            and hidden_states.ndim == 2
+            and hidden_states.dtype == torch.bfloat16
+            and not isinstance(self.w_decay_beta, BaseLayerWithLoRA)
+            and isinstance(self.w_decay_beta.quant_method, UnquantizedLinearMethod)
+            and getattr(self.w_decay_beta, "bias", None) is None
+            and isinstance(db_w, torch.Tensor)
+            and db_w.dtype == torch.bfloat16
+        ):
+            return torch.ops.vllm.sm121_bf16_gemv_dispatch(
+                hidden_states, db_w, None, False, max_small_m
+            )
         decay_beta, _ = self.w_decay_beta(hidden_states)
         return decay_beta
 
@@ -1087,7 +1110,24 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         precomputed_decay_beta: torch.Tensor | None = None,
     ) -> torch.Tensor:
         del positions
-        qkv_gate, _ = self.wqkv_gate(qkv_gate_input)
+        max_small_m = sm121_bf16_small_m_max_tokens()
+        wqkv_w = getattr(self.wqkv_gate, "weight", None)
+        if (
+            max_small_m > 0
+            and isinstance(qkv_gate_input, torch.Tensor)
+            and qkv_gate_input.ndim == 2
+            and qkv_gate_input.dtype == torch.bfloat16
+            and not isinstance(self.wqkv_gate, BaseLayerWithLoRA)
+            and isinstance(self.wqkv_gate.quant_method, UnquantizedLinearMethod)
+            and getattr(self.wqkv_gate, "bias", None) is None
+            and isinstance(wqkv_w, torch.Tensor)
+            and wqkv_w.dtype == torch.bfloat16
+        ):
+            qkv_gate = torch.ops.vllm.sm121_bf16_gemv_dispatch(
+                qkv_gate_input, wqkv_w, None, False, max_small_m
+            )
+        else:
+            qkv_gate, _ = self.wqkv_gate(qkv_gate_input)
         mixed_qkv, gate = qkv_gate.split(
             [
                 (self.q_dim + self.k_dim + self.v_dim) // self.tp_size,
@@ -1120,6 +1160,29 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             output,
             layer_name=layer_name,
         )
+        o_w = getattr(self.o_proj, "weight", None)
+        if (
+            max_small_m > 0
+            and _active_sp.get() is None
+            and output.ndim == 2
+            and output.dtype == torch.bfloat16
+            and not isinstance(self.o_proj, BaseLayerWithLoRA)
+            and isinstance(self.o_proj.quant_method, UnquantizedLinearMethod)
+            and getattr(self.o_proj, "bias", None) is None
+            and isinstance(o_w, torch.Tensor)
+            and o_w.dtype == torch.bfloat16
+            and os.environ.get("SPARK_M5_FUSE_GDP_ONORM", "1") != "0"
+        ):
+            output = torch.ops.vllm.mistral_large5_gdp_o_norm_proj(
+                output,
+                gate,
+                layer_name=layer_name,
+                num_outputs=int(o_w.shape[0]),
+                max_small_m=max_small_m,
+            )
+            if self.o_proj.reduce_results and self.tp_size > 1:
+                output = tensor_model_parallel_all_reduce(output)
+            return output
         output, _ = call_row_parallel(self.o_proj, self.o_norm(output, gate))
         return output
 
@@ -1144,6 +1207,118 @@ direct_register_custom_op(
     op_name="mistral_large5_gdp_decay_beta",
     op_func=mistral_large5_gdp_decay_beta,
     fake_impl=_mistral_large5_gdp_decay_beta_fake,
+)
+
+
+def _calibrate_sm121_onorm_mode(layer: MistralGDPAttention) -> int:
+    if layer._sm121_onorm_mode is not None:
+        return layer._sm121_onorm_mode
+    if (
+        torch.cuda.is_current_stream_capturing()
+        or layer.head_v_dim not in (64, 128)
+        or not hasattr(torch.ops.m5nano_sm121, "bf16_small_m_gemv")
+    ):
+        return 0
+    k = int(layer.o_proj.weight.shape[1])
+    if k < 128 or k > 8192 or (k % 128) != 0:
+        layer._sm121_onorm_mode = 0
+        return 0
+    dev = layer.o_proj.weight.device
+    gen = torch.Generator(device=dev)
+    gen.manual_seed(20261221)
+    px = torch.randn((1, k), generator=gen, device=dev, dtype=torch.bfloat16)
+    pg = torch.randn((1, k), generator=gen, device=dev, dtype=torch.bfloat16)
+    ref_normed = layer.o_norm(px, pg)
+    ref_out = torch.mm(ref_normed, layer.o_proj.weight.t())
+    best_mode = 0
+    best_err = 1e9
+    for cand_mode in (3, 2):
+        cand_out = torch.empty_like(ref_out)
+        torch.ops.m5nano_sm121.bf16_small_m_gemv(
+            px,
+            layer.o_proj.weight,
+            None,
+            layer.o_norm.weight,
+            pg,
+            float(layer.o_norm.variance_epsilon),
+            int(layer.head_v_dim),
+            cand_mode,
+            cand_out,
+        )
+        err = float((cand_out.float() - ref_out.float()).abs().max().item())
+        if err < best_err:
+            best_err = err
+            best_mode = cand_mode
+    rel_tol = max(2e-2, 5e-3 * float(ref_out.float().abs().max().item() + 1.0))
+    layer._sm121_onorm_mode = best_mode if best_err <= rel_tol else 0
+    return layer._sm121_onorm_mode
+
+
+def mistral_large5_gdp_o_norm_proj(
+    output: torch.Tensor,
+    gate: torch.Tensor,
+    layer_name: LayerNameType,
+    num_outputs: int,
+    max_small_m: int,
+) -> torch.Tensor:
+    layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
+    m, k = int(output.shape[0]), int(output.shape[1])
+    w = layer.o_proj.weight
+    if m == 0:
+        return output.new_empty((0, num_outputs))
+    if (
+        1 <= m <= max_small_m
+        and 128 <= k <= 8192
+        and (k % 128) == 0
+        and output.is_cuda
+        and gate.is_cuda
+        and output.stride(1) == 1
+        and gate.stride(1) == 1
+        and w.is_contiguous()
+        and layer.o_norm.weight.is_contiguous()
+    ):
+        mode = _calibrate_sm121_onorm_mode(layer)
+        if mode in (2, 3):
+            proj_out = output.new_empty((m, num_outputs))
+            torch.ops.m5nano_sm121.bf16_small_m_gemv(
+                output,
+                w,
+                None,
+                layer.o_norm.weight,
+                gate,
+                float(layer.o_norm.variance_epsilon),
+                int(layer.head_v_dim),
+                mode,
+                proj_out,
+            )
+            return proj_out
+        normed = layer.o_norm(output, gate)
+        if normed.stride(1) != 1:
+            normed = normed.contiguous()
+        proj_out = output.new_empty((m, num_outputs))
+        torch.ops.m5nano_sm121.bf16_small_m_gemv(
+            normed, w, None, None, None, 0.0, 0, 0, proj_out
+        )
+        return proj_out
+    normed = layer.o_norm(output, gate)
+    return torch.mm(normed, w.t())
+
+
+def _mistral_large5_gdp_o_norm_proj_fake(
+    output: torch.Tensor,
+    gate: torch.Tensor,
+    layer_name: LayerNameType,
+    num_outputs: int,
+    max_small_m: int,
+) -> torch.Tensor:
+    del gate, layer_name, max_small_m
+    return output.new_empty((output.shape[0], num_outputs))
+
+
+direct_register_custom_op(
+    op_name="mistral_large5_gdp_o_norm_proj",
+    op_func=mistral_large5_gdp_o_norm_proj,
+    fake_impl=_mistral_large5_gdp_o_norm_proj_fake,
 )
 
 

@@ -30,7 +30,13 @@ from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
 )
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.linear import (
+    ReplicatedLinear,
+    UnquantizedLinearMethod,
+)
+from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
+    sm121_bf16_small_m_max_tokens,
+)
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.models.mistral.mistral_large5.nvidia.mlp import ClampedReLU2FeedForward
@@ -434,12 +440,95 @@ class MistralLatentMoE(nn.Module):
         routed_input, _ = self.routed_expert_down_proj(shortcut)
         return routed_input, router_logits
 
+    def _can_fuse_bf16_router_down_proj(
+        self,
+        router_input: torch.Tensor,
+        down_proj_input: torch.Tensor | QuantizedActivation,
+    ) -> bool:
+        gate_w = getattr(self.gate, "weight", None)
+        down_w = getattr(self.routed_expert_down_proj, "weight", None)
+        return (
+            isinstance(down_proj_input, torch.Tensor)
+            and down_proj_input.data_ptr() == router_input.data_ptr()
+            and router_input.ndim == 2
+            and router_input.dtype == torch.bfloat16
+            and isinstance(
+                self.routed_expert_down_proj.quant_method, UnquantizedLinearMethod
+            )
+            and getattr(self.routed_expert_down_proj, "bias", None) is None
+            and getattr(self.gate, "bias", None) is None
+            and isinstance(gate_w, torch.Tensor)
+            and isinstance(down_w, torch.Tensor)
+            and gate_w.dtype == torch.bfloat16
+            and down_w.dtype == torch.bfloat16
+        )
+
+    def _can_fuse_bf16_norm_up_proj(self, x: torch.Tensor) -> bool:
+        up_w = getattr(self.routed_expert_up_proj, "weight", None)
+        norm_w = getattr(self.routed_expert_norm, "weight", None)
+        return (
+            x.ndim == 2
+            and x.dtype == torch.bfloat16
+            and isinstance(
+                self.routed_expert_up_proj.quant_method, UnquantizedLinearMethod
+            )
+            and getattr(self.routed_expert_up_proj, "bias", None) is None
+            and isinstance(up_w, torch.Tensor)
+            and isinstance(norm_w, torch.Tensor)
+            and up_w.dtype == torch.bfloat16
+            and norm_w.dtype == torch.bfloat16
+        )
+
+    def routed_frontend(
+        self,
+        router_input: torch.Tensor,
+        down_proj_input: torch.Tensor | QuantizedActivation,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        max_small_m = sm121_bf16_small_m_max_tokens()
+        if max_small_m > 0 and self._can_fuse_bf16_router_down_proj(
+            router_input, down_proj_input
+        ):
+            return torch.ops.vllm.sm121_bf16_dual_gemv_dispatch(
+                router_input,
+                self.gate.weight,
+                self.routed_expert_down_proj.weight,
+                True,
+                max_small_m,
+            )
+        gate_w = getattr(self.gate, "weight", None)
+        if (
+            max_small_m > 0
+            and router_input.ndim == 2
+            and router_input.dtype == torch.bfloat16
+            and getattr(self.gate, "bias", None) is None
+            and isinstance(gate_w, torch.Tensor)
+            and gate_w.dtype == torch.bfloat16
+        ):
+            router_logits = torch.ops.vllm.sm121_bf16_gemv_dispatch(
+                router_input, gate_w, None, True, max_small_m
+            )
+        else:
+            router_logits, _ = self.gate(router_input)
+        routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+        return router_logits, routed_input
+
     def routed_epilogue(
         self, routed_output: torch.Tensor, reduced: bool
     ) -> torch.Tensor:
         """All-reduce if needed, apply latent norm, and project back to hidden_size."""
         if not reduced:
             routed_output = tensor_model_parallel_all_reduce(routed_output)
+        max_small_m = sm121_bf16_small_m_max_tokens()
+        if max_small_m > 0 and self._can_fuse_bf16_norm_up_proj(routed_output):
+            return torch.ops.vllm.sm121_bf16_rmsnorm_gemv_dispatch(
+                routed_output,
+                self.routed_expert_norm.weight,
+                self.routed_expert_up_proj.weight,
+                float(self.routed_expert_norm.variance_epsilon),
+                max_small_m,
+            )
+        if not routed_output.is_contiguous():
+            routed_output = routed_output.contiguous()
         routed_output = self.routed_expert_norm(routed_output)
         routed_output, _ = self.routed_expert_up_proj(routed_output)
         return routed_output
@@ -458,12 +547,12 @@ class MistralLatentMoE(nn.Module):
             routed_input, _ = self.routed_expert_down_proj(down_proj_input)
             routed_input = gather_routed(routed_input)
         else:
-            router_logits, _ = self.gate(router_input)
-            routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+            router_logits, routed_input = self.routed_frontend(
+                router_input, down_proj_input
+            )
         routed_output = self.experts(routed_input, router_logits)
         if scatter is not None:
             routed_output = scatter(routed_output)
-        routed_output = self.routed_expert_norm(routed_output)
-        routed_output, _ = self.routed_expert_up_proj(routed_output)
+        routed_output = self.routed_epilogue(routed_output, reduced=True)
         shared_output = self.shared_experts(ffn_input)
         return routed_output, shared_output
