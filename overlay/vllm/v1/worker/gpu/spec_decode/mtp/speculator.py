@@ -1075,7 +1075,7 @@ class MTPSpeculator(AutoRegressiveSpeculator):
         min_d = depths[0]
         max_d = depths[-1]
         if verified_drafts is None:
-            if num_reqs > 1 and scheduled_tokens_np is not None:
+            if scheduled_tokens_np is not None:
                 drafts_per_req = [
                     max(0, int(x) - 1) for x in scheduled_tokens_np[:num_reqs]
                 ]
