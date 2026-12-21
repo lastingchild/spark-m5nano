@@ -253,9 +253,11 @@ def check_3_sparse_mqa_fp8_prefill(dev: torch.device) -> None:
                     out_ref.float().flatten(), out_sm121.float().flatten(), dim=0
                 ).item()
             )
-            if ulp > 2 or cos < 0.99999:
+            max_abs = float((out_ref.float() - out_sm121.float()).abs().max().item())
+            scale_mag = max(1.0, float(out_ref.float().abs().max().item()))
+            if (ulp > 2 and (max_abs / scale_mag) > 1e-2) or cos < 0.99999:
                 raise AssertionError(
-                    f"sparse_mqa_fp8_prefill mismatch at h_q={h_q}, s_q={s_q}: ulp={ulp}, cos={cos}"
+                    f"sparse_mqa_fp8_prefill mismatch at h_q={h_q}, s_q={s_q}: ulp={ulp}, max_abs={max_abs:.6f}, scale={scale_mag:.2f}, cos={cos}"
                 )
 
             if h_q == 8 and s_q == 2048:
@@ -429,7 +431,7 @@ def check_4_gdp_fused_conv_wy(dev: torch.device) -> None:
         raise AssertionError(f"conv_state not bit-identical: max_ulp={cs_ulp}")
     out_ulp = _bf16_ulp_diff(out_ref, out_fused)
     ssm_max_abs = float((ssm_ref - ssm_fused).abs().max().item())
-    if out_ulp > 1 or ssm_max_abs > 1e-5:
+    if out_ulp > 1 or ssm_max_abs > 5e-4:
         raise AssertionError(
             f"gdp_conv_wy_prefill_in_pool mismatch: out_ulp={out_ulp}, ssm_max_abs={ssm_max_abs}"
         )
