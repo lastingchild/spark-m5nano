@@ -130,7 +130,7 @@ def _maybe_warmup_deep_gemm_paged_mqa(
     ):
         return False
     try:
-        import deep_gemm
+        from vllm.utils.deep_gemm import get_paged_mqa_logits_metadata
 
         dev = paged_kv_cache.device
         fp8_dtype = current_platform.fp8_dtype()
@@ -138,15 +138,14 @@ def _maybe_warmup_deep_gemm_paged_mqa(
             (1, 1, n_heads_padded, head_dim), dtype=fp8_dtype, device=dev
         )
         w_dummy = torch.zeros((1, n_heads_padded), dtype=torch.float32, device=dev)
-        seq_lens = torch.ones((1,), dtype=torch.int32, device=dev)
+        seq_lens = torch.ones((1, 1), dtype=torch.int32, device=dev)
         block_table = torch.zeros((1, 1), dtype=torch.int32, device=dev)
         num_sms = int(
             torch.cuda.get_device_properties(dev).multi_processor_count
         )
-        get_meta = getattr(deep_gemm, "get_paged_mqa_logits_metadata", None)
-        if get_meta is None:
-            return False
-        sched_meta = get_meta(seq_lens, _INDEXER_KERNEL_BLOCK_SIZE, num_sms)
+        sched_meta = get_paged_mqa_logits_metadata(
+            seq_lens, _INDEXER_KERNEL_BLOCK_SIZE, num_sms
+        )
         kv_view = kv_cache_as_quant_view(paged_kv_cache, head_dim, False)
         _ = fp8_fp4_paged_mqa_logits(
             (q_dummy, None),

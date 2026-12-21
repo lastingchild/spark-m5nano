@@ -169,12 +169,13 @@ def verify_ytree_observation_and_m8_cap() -> None:
         5,  # max_alt_len
         8,  # max_sched_m -> caps alt_len <= 8 - 1 - 5 = 2!
         0.15,
+        0.99,  # alt_conf_fill
         2,  # hist_min_match
         2048,
         64,
         HAS_COPY_STATE=False,
-        MAX_WINDOW=128,
-        BLOCK_SCAN=64,
+        MAX_WINDOW=8192,
+        BLOCK_SCAN=128,
         MAX_NEURAL=8,
         num_warps=4,
     )
@@ -212,15 +213,15 @@ def verify_deep_gemm_cudagraph_capture() -> None:
         "_maybe_warmup_deep_gemm_paged_mqa failed to warm DeepGEMM eagerly"
     )
 
-    import deep_gemm
+    from vllm.utils.deep_gemm import get_paged_mqa_logits_metadata
 
     fp8_dtype = current_platform.fp8_dtype()
     q = torch.zeros((1, 1, 32, 128), dtype=fp8_dtype, device=dev)
     w = torch.ones((1, 32), dtype=torch.float32, device=dev) * 0.1
-    seq_lens = torch.tensor([16], dtype=torch.int32, device=dev)
+    seq_lens = torch.tensor([[16]], dtype=torch.int32, device=dev)
     block_table = torch.zeros((1, 1), dtype=torch.int32, device=dev)
     num_sms = int(torch.cuda.get_device_properties(dev).multi_processor_count)
-    sched_meta = deep_gemm.get_paged_mqa_logits_metadata(seq_lens, 64, num_sms)
+    sched_meta = get_paged_mqa_logits_metadata(seq_lens, 64, num_sms)
     kv_view = kv_cache_as_quant_view(paged_kv, 128, False)
 
     # Capture directly on a fresh non-default stream WITHOUT a second uncaptured call
