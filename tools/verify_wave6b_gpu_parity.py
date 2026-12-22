@@ -159,17 +159,32 @@ def check_gate2_moe_prefill_determinism_and_w2_parity(dev: Any) -> None:
         for rep in range(6):
             out_col = torch.empty((m_tok, k_lat), device=dev, dtype=torch.bfloat16)
             if rep >= 3:
-                perm = torch.randperm(top_k, device=dev)
-                ids_run = ids_i32[:, perm].contiguous()
-                w_run = weights[:, perm].contiguous()
+                prev_ro = os.environ.get("SPARK_M5_MOE_TMA_ROUTER_ORDER")
+                os.environ["SPARK_M5_MOE_TMA_ROUTER_ORDER"] = "0"
+                try:
+                    out_ticket_ref = torch.empty((m_tok, k_lat), device=dev, dtype=torch.bfloat16)
+                    torch.ops.m5nano_sm121.moe_mxfp4_forward(
+                        out_ticket_ref, x, None, w1, w1_sc_cute, w2_row, w2_sc_cute, weights, ids_i32, clamp_scale
+                    )
+                    perm = torch.randperm(top_k, device=dev)
+                    ids_run = ids_i32[:, perm].contiguous()
+                    w_run = weights[:, perm].contiguous()
+                    torch.ops.m5nano_sm121.moe_mxfp4_forward(
+                        out_col, x, None, w1, w1_sc_cute, w2_col, w2_col_sc, w_run, ids_run, clamp_scale
+                    )
+                finally:
+                    if prev_ro is None:
+                        os.environ.pop("SPARK_M5_MOE_TMA_ROUTER_ORDER", None)
+                    else:
+                        os.environ["SPARK_M5_MOE_TMA_ROUTER_ORDER"] = prev_ro
+                ref_cmp = out_ticket_ref
             else:
-                ids_run = ids_i32
-                w_run = weights
-            torch.ops.m5nano_sm121.moe_mxfp4_forward(
-                out_col, x, None, w1, w1_sc_cute, w2_col, w2_col_sc, w_run, ids_run, clamp_scale
-            )
-            if not torch.equal(out_col.view(torch.uint16), out_row.view(torch.uint16)):
-                diff_cnt = int((out_col.view(torch.uint16) != out_row.view(torch.uint16)).sum().item())
+                torch.ops.m5nano_sm121.moe_mxfp4_forward(
+                    out_col, x, None, w1, w1_sc_cute, w2_col, w2_col_sc, weights, ids_i32, clamp_scale
+                )
+                ref_cmp = out_row
+            if not torch.equal(out_col.view(torch.uint16), ref_cmp.view(torch.uint16)):
+                diff_cnt = int((out_col.view(torch.uint16) != ref_cmp.view(torch.uint16)).sum().item())
                 raise AssertionError(
                     f"MoE prefill non-determinism or w2_col!=w2_row at M={m_tok}, rep={rep}: "
                     f"{diff_cnt} BF16 elements differ!"
