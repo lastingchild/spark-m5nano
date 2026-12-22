@@ -1,0 +1,83 @@
+{
+  "model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+  "protocol": "Enntity/sparkmodelbench fidelity (v2, skip_tokens=32, /v1/completions echo=true logprobs=1)",
+  "corpus_sha256": "123bf1032502b16d02e0c01ba0f8939c204de16c8a2fa1b87e1921aa439e7fa2",
+  "recorded_at": "2026-12-22",
+  "references": {
+    "vanilla_vllm_fp8_kv": {
+      "description": "Upstream vLLM reference path (TP=1, NO_SPEC=1, all SM121 custom prefill/decode/MoE/GDP/Sparse-MQA/Indexer/WideRes kernels disabled, --kv-cache-dtype fp8_ds_mla matching params.json fp8_kv_cache=true)",
+      "kv_cache_dtype": "fp8_ds_mla",
+      "short": {
+        "chunks": 46,
+        "scored_tokens": 22711,
+        "mean_nll": 1.452346,
+        "ppl": 4.2731,
+        "non_finite": 0
+      },
+      "long_32k": {
+        "prompt_tokens": 29705,
+        "scored_tokens": 29673,
+        "mean_nll": 0.646937,
+        "ppl": 1.9097,
+        "non_finite": 0
+      },
+      "overall": {
+        "chunks": 47,
+        "scored_tokens": 52384,
+        "mean_nll": 0.996121,
+        "ppl": 2.7078,
+        "non_finite": 0
+      }
+    },
+    "sparkmodelbench_bf16_kv_anchor": {
+      "description": "SparkModelBench leaderboard reference manifest (nemochonk-nano-95b-a7b-sparkchonk-030-strict-dgx-spark-tp1-2200, pure BF16 KV cache)",
+      "kv_cache_dtype": "bf16",
+      "short": {
+        "chunks": 46,
+        "scored_tokens": 22711,
+        "mean_nll": 1.448716,
+        "ppl": 4.2576,
+        "non_finite": 0
+      },
+      "long_32k": {
+        "prompt_tokens": 29705,
+        "scored_tokens": 29673,
+        "mean_nll": 0.645611,
+        "ppl": 1.9072,
+        "non_finite": 0
+      },
+      "overall": {
+        "chunks": 47,
+        "scored_tokens": 52384,
+        "mean_nll": 0.993796,
+        "ppl": 2.7015,
+        "non_finite": 0
+      }
+    }
+  },
+  "verified_runs": {
+    "wave5d_tp1_lossless_w2_col": {
+      "kv_cache_dtype": "fp8_ds_mla",
+      "short_mean_nll": 1.453010,
+      "long_32k_mean_nll": 0.646275,
+      "overall_mean_nll": 0.996034,
+      "delta_vs_vanilla_vllm_overall": -0.000087,
+      "delta_vs_sparkmodelbench_short": 0.004294,
+      "delta_vs_sparkmodelbench_long_32k": 0.000664
+    },
+    "wave5d_tp1_lossless_w2_col_mr0": {
+      "kv_cache_dtype": "fp8_ds_mla",
+      "short_mean_nll": 1.452620,
+      "long_32k_mean_nll": 0.646773,
+      "overall_mean_nll": 0.996147,
+      "delta_vs_vanilla_vllm_overall": 0.000026
+    },
+    "wave5c_tp1_lossless_w2_row": {
+      "kv_cache_dtype": "fp8_ds_mla",
+      "short_mean_nll": 1.453184,
+      "long_32k_mean_nll": 0.646893,
+      "overall_mean_nll": 0.996459,
+      "delta_vs_vanilla_vllm_overall": 0.000338
+    }
+  }
+}
