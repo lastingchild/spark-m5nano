@@ -56,6 +56,16 @@
     }
   },
   "verified_runs": {
+    "wave6e_tp1_lossless_final": {
+      "kv_cache_dtype": "fp8_ds_mla",
+      "short_mean_nll": 1.452017,
+      "long_32k_mean_nll": 0.647109,
+      "overall_mean_nll": 0.996076,
+      "delta_vs_vanilla_vllm_short": -0.000329,
+      "delta_vs_vanilla_vllm_long_32k": 0.000172,
+      "delta_vs_vanilla_vllm_overall": -0.000045,
+      "repeatability_max_chunk_diff": 0.000000
+    },
     "wave6c_tp1_lossless_ozaki2_router_order": {
       "kv_cache_dtype": "fp8_ds_mla",
       "short_mean_nll": 1.452017,
@@ -65,6 +75,15 @@
       "delta_vs_vanilla_vllm_long_32k": -0.000247,
       "delta_vs_vanilla_vllm_overall": -0.000283,
       "repeatability_max_chunk_diff": 0.000000
+    },
+    "wave6a_tp1_fast_mxfp8": {
+      "kv_cache_dtype": "fp8_ds_mla",
+      "short_mean_nll": 1.456565,
+      "long_32k_mean_nll": 0.648111,
+      "overall_mean_nll": 0.998615,
+      "delta_vs_vanilla_vllm_short": 0.004219,
+      "delta_vs_vanilla_vllm_long_32k": 0.001174,
+      "delta_vs_vanilla_vllm_overall": 0.002494
     },
     "wave5d_tp1_lossless_w2_col": {
       "kv_cache_dtype": "fp8_ds_mla",

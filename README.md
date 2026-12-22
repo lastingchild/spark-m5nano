@@ -10,7 +10,7 @@ Standalone vLLM + native SM121 CUDA runtime for serving **`mistralai/NemoChonk-N
 | **Lossless Speculative & Fast Profile** | Lossless speculative decoding (`PROFILE=lossless`) & opt-in `MXFP8` trunk (`PROFILE=fast`): `dNLL = 0.0000` vs upstream vLLM (`docs/lossless-standard.md`), 2-stage 0-ULP target screen, `Q2` MTP draft head + `K=1..5` adaptive depth, `T>0` stochastic MTP + `SafePrefixTopP`, and `CopyDrafter`. |
 | **GLP Weightless Co-Serving** | `spark-ds41f` / `vllm.weightless`: serve stock (0-ULP lossless) and GLP-steered aliases simultaneously from one engine with `0 B` extra weights and isolated KV prefix-cache hashes. |
 
-## Verified Release Benchmarks (`8f3312602-m5nano`, Wave 5D + GLP, `2026-12-21`)
+## Verified Release Benchmarks (`8f3312602-m5nano`, Wave 6E + GLP, `2026-12-22`)
 
 Standard benchmark protocol and criteria follow [`spark-ernie55`](https://github.com/lastingchild/spark-ernie55) (`tools/bench_sparkdash_protocol.py`, `tools/bench_m5nano.py`, and `tools/quality_gate.py`: clocks unlocked, automatic thermal gating `GPU <= 60C, CPU <= 70C` via `.env.local`, `DEV_TREE=0 DEV_UNFREEZE=0`, default **`1M` (`1,048,576`) context** with `24 GiB` KV pool cap, measured with GLP co-serving enabled on the stock alias).
 
@@ -18,12 +18,12 @@ Standard benchmark protocol and criteria follow [`spark-ernie55`](https://github
 
 | Context | Prompt Tokens | Lossless Default (Raw / Calibrated med) | Fast (`MXFP8`, Raw / Calibrated med) | Lossless / Fast Median TTFT | Repeats |
 | --- | ---: | ---: | ---: | ---: | :---: |
-| **4K** | `4,061` | **`6,594.8`** / `7,824.9 tok/s` | **`6,694.1`** / `8,108.3 tok/s` | `0.616 s` / **`0.607 s`** | 3 |
-| **8K** | `8,161` | **`7,142.3`** / `7,803.4 tok/s` | **`7,628.2`** / `8,465.4 tok/s` | `1.143 s` / **`1.070 s`** | 3 |
-| **16K** | `16,361` | **`7,364.9`** / `7,700.4 tok/s` | **`7,967.1`** / `8,399.9 tok/s` | `2.221 s` / **`2.054 s`** | 3 |
-| **32K** | `32,736` | **`7,320.4`** / `7,482.4 tok/s` | `7,021.4` / `7,184.4 tok/s` | **`4.472 s`** / `4.662 s` | 3 |
-| **64K** | `65,511` | **`7,051.9`** / `7,126.2 tok/s` | `6,428.6` / `6,496.0 tok/s` | **`9.290 s`** / `10.191 s` | 2 |
-| **128K** | `131,036` | **`6,522.5`** / `6,554.1 tok/s` | `5,814.5` / `5,841.9 tok/s` | **`20.090 s`** / `22.536 s` | 2 |
+| **4K** | `4,061` | `6,241.8` / `7,332.3 tok/s` | **`6,427.4`** / `7,675.5 tok/s` | `0.651 s` / **`0.632 s`** | 3 |
+| **8K** | `8,161` | `6,212.6` / `6,706.7 tok/s` | **`7,179.6`** / `7,893.1 tok/s` | `1.314 s` / **`1.137 s`** | 3 |
+| **16K** | `16,361` | `6,742.6` / `7,022.6 tok/s` | **`7,244.1`** / `7,589.3 tok/s` | `2.427 s` / **`2.259 s`** | 3 |
+| **32K** | `32,736` | **`6,798.3`** / `6,937.7 tok/s` | `6,561.0` / `6,699.0 tok/s` | **`4.815 s`** / `4.989 s` | 3 |
+| **64K** | `65,511` | **`6,595.9`** / `6,660.8 tok/s` | `6,067.2` / `6,125.5 tok/s` | **`9.932 s`** / `10.798 s` | 2 |
+| **128K** | `131,036` | **`6,120.8`** / `6,148.6 tok/s` | `5,528.0` / `5,552.1 tok/s` | **`21.408 s`** / `23.704 s` | 2 |
 
 > *Warm prefix-cache replay (`bench_m5nano.py`, `BLOCK_SIZE=256`, `retention=16896`): Lossless `8K` **`18,105.2 tok/s`** (`0.464 s`, `hit=6,144`), `16K` **`26,625.2 tok/s`** (`0.608 s`, `hit=13,824`).*
 
@@ -31,19 +31,19 @@ Standard benchmark protocol and criteria follow [`spark-ernie55`](https://github
 
 **Lossless Profile (Default, BF16 trunk, `PROFILE=lossless`):**
 
-| Prompt Type | `C=1` (avg / med) | `C=4` (per-stream / agg) | `C=8` (per-stream / agg) | `C=1` TTFT (`p50`/`p95`) / ITL (`p50`/`p95`) |
+| Prompt Type | `C=1` (avg / med) | `C=4` (per-stream med / agg med) | `C=8` (per-stream med / agg med) | `C=1` TTFT (`p50`/`p95`) / ITL (`p50`/`p95`) |
 | --- | ---: | ---: | ---: | ---: |
-| **`structured`** (`count 1->200`) | **`120.1`** / `120.0 tok/s` | `96.7` / **`387.2 tok/s`** (`avg 386.6`) | `84.5` / **`657.5 tok/s`** (`avg 654.8`) | `100.9 / 108.6 ms` ; `32.0 / 37.0 ms` |
-| **`code`** | **`92.6`** / `92.6 tok/s` | `66.3` / **`249.2 tok/s`** (`avg 237.0`) | `51.1` / **`374.8 tok/s`** (`avg 377.9`) | `91.0 / 149.4 ms` ; `32.8 / 44.3 ms` |
-| **`prose`** | **`54.3`** / `53.7 tok/s` | `41.1` / **`141.6 tok/s`** (`avg 137.3`) | `34.1` / **`221.3 tok/s`** (`avg 215.9`) | `89.1 / 107.8 ms` ; `31.6 / 37.0 ms` |
+| **`structured`** (`count 1->200`) | **`126.3`** / `126.4 tok/s` | `99.5` / **`396.7 tok/s`** (`avg 398.7`) | `87.4` / **`692.8 tok/s`** (`avg 692.3`) | `94.9 / 104.9 ms` ; `30.5 / 34.9 ms` |
+| **`code`** | **`96.6`** / `97.0 tok/s` | `68.4` / **`258.8 tok/s`** (`avg 259.0`) | `52.4` / **`392.6 tok/s`** (`avg 391.9`) | `91.2 / 109.6 ms` ; `31.3 / 43.1 ms` |
+| **`prose`** | **`57.4`** / `57.5 tok/s` | `42.3` / **`138.5 tok/s`** (`avg 138.6`) | `35.0` / **`204.2 tok/s`** (`avg 197.3`) | `88.7 / 111.8 ms` ; `30.2 / 35.0 ms` |
 
 **Fast Profile (Opt-In `MXFP8` trunk, `PROFILE=fast`):**
 
-| Prompt Type | `C=1` (avg / med) | `C=4` (per-stream / agg) | `C=8` (per-stream / agg) | `C=1` TTFT (`p50`/`p95`) / ITL (`p50`/`p95`) |
+| Prompt Type | `C=1` (avg / med) | `C=4` (per-stream med / agg med) | `C=8` (per-stream med / agg med) | `C=1` TTFT (`p50`/`p95`) / ITL (`p50`/`p95`) |
 | --- | ---: | ---: | ---: | ---: |
-| **`structured`** (`count 1->200`) | **`139.1`** / `138.8 tok/s` | `110.0` / **`440.7 tok/s`** (`avg 438.4`) | `93.1` / **`730.2 tok/s`** (`avg 734.2`) | `101.2 / 210.0 ms` ; `27.9 / 32.0 ms` |
-| **`code`** | **`105.5`** / `105.3 tok/s` | `72.9` / **`278.2 tok/s`** (`avg 278.5`) | `56.9` / **`397.8 tok/s`** (`avg 396.4`) | `89.5 / 230.8 ms` ; `28.4 / 39.6 ms` |
-| **`prose`** | **`63.6`** / `63.2 tok/s` | `47.8` / **`143.8 tok/s`** (`avg 143.8`) | `37.5` / **`227.9 tok/s`** (`avg 233.3`) | `89.0 / 162.0 ms` ; `27.2 / 32.7 ms` |
+| **`structured`** (`count 1->200`) | **`148.1`** / `148.5 tok/s` | `113.0` / **`450.7 tok/s`** (`avg 451.3`) | `96.4` / **`760.0 tok/s`** (`avg 759.1`) | `92.6 / 108.7 ms` ; `25.9 / 29.7 ms` |
+| **`code`** | **`110.6`** / `110.6 tok/s` | `73.5` / **`276.8 tok/s`** (`avg 276.7`) | `55.7` / **`414.5 tok/s`** (`avg 412.2`) | `83.6 / 107.0 ms` ; `26.9 / 38.0 ms` |
+| **`prose`** | **`68.7`** / `68.5 tok/s` | `47.7` / **`149.9 tok/s`** (`avg 155.3`) | `38.2` / **`172.7 tok/s`** (`avg 183.7`) | `87.4 / 116.0 ms` ; `25.7 / 31.1 ms` |
 
 ### Single-Node TP=1 Benchmarks (1x DGX Spark GB10, `scripts/tp1.sh`, `1M` context, `T=1.0`, `top_p=0.95`)
 
@@ -51,31 +51,32 @@ Standard benchmark protocol and criteria follow [`spark-ernie55`](https://github
 
 | Context | Prompt Tokens | TP=1 Lossless Default (Raw / Cal med) | TP=1 Fast `MXFP8` (Raw / Cal med) | Lossless / Fast Median TTFT |
 | --- | ---: | ---: | ---: | ---: |
-| **4K** | `4,061` | `4,124.3` / `4,959.8 tok/s` | **`4,463.2`** / `5,321.4 tok/s` | `0.985 s` / `0.910 s` |
-| **8K** | `8,161` | **`4,519.6`** / `4,976.8 tok/s` | **`4,965.3`** / `5,452.1 tok/s` | `1.806 s` / `1.644 s` |
-| **16K** | `16,361` | `4,401.4` / `4,607.0 tok/s` | **`4,709.2`** / `4,916.9 tok/s` | `3.717 s` / `3.474 s` |
-| **32K** | `32,736` | `4,294.0` / `4,389.5 tok/s` | **`4,548.0`** / `4,642.7 tok/s` | `7.624 s` / `7.198 s` |
-| **64K** | `65,511` | `4,104.7` / `4,147.8 tok/s` | **`4,308.4`** / `4,350.4 tok/s` | `15.960 s` / `15.206 s` |
-| **128K** | `131,036` | `3,731.6` / `3,749.3 tok/s` | **`3,892.3`** / `3,909.4 tok/s` | `35.116 s` / `33.665 s` |
+| **4K** | `4,061` | `3,854.3` / `4,563.4 tok/s` | **`4,145.5`** / `4,881.6 tok/s` | `1.054 s` / `0.980 s` |
+| **8K** | `8,161` | `4,205.4` / `4,592.9 tok/s` | **`4,464.5`** / `4,856.9 tok/s` | `1.941 s` / `1.828 s` |
+| **16K** | `16,361` | `4,103.0` / `4,278.7 tok/s` | **`4,325.4`** / `4,501.2 tok/s` | `3.988 s` / `3.783 s` |
+| **32K** | `32,736` | `4,002.2` / `4,083.9 tok/s` | **`4,178.0`** / `4,258.3 tok/s` | `8.180 s` / `7.835 s` |
+| **64K** | `65,511` | `3,824.7` / `3,861.7 tok/s` | **`3,974.1`** / `4,010.0 tok/s` | `17.128 s` / `16.484 s` |
+| **128K** | `131,036` | `3,488.0` / `3,503.3 tok/s` | **`3,608.8`** / `3,623.6 tok/s` | `37.567 s` / `36.310 s` |
 
 **TP=1 Decode Throughput (`sparkDash DecodeBench`, aggregate med):**
 
 | Prompt Type | TP=1 Lossless `C=1` / `C=4` / `C=8` | TP=1 Fast `C=1` / `C=4` / `C=8` | TP=1 Lossless / Fast `C=1` ITL (`p50`) |
 | --- | ---: | ---: | ---: |
-| **`structured`** | `64.7` / `199.7` / **`358.4 tok/s`** | `76.0` / `236.2` / **`399.5 tok/s`** | `57.0 ms` / `49.0 ms` |
-| **`code`** | `50.9` / `134.7` / **`219.3 tok/s`** | `58.3` / `152.4` / **`230.2 tok/s`** | `57.9 ms` / `49.9 ms` |
-| **`prose`** | `30.6` / `72.5` / **`104.2 tok/s`** | `36.0` / `83.9` / **`131.1 tok/s`** | `56.0 ms` / `47.9 ms` |
+| **`structured`** | **`69.9`** / `205.8` / **`365.2 tok/s`** | **`82.5`** / `241.8` / **`402.2 tok/s`** | `53.6 ms` / `45.0 ms` |
+| **`code`** | **`52.6`** / `133.7` / **`217.9 tok/s`** | **`61.4`** / `140.0` / **`233.1 tok/s`** | `55.0 ms` / `46.0 ms` |
+| **`prose`** | **`32.3`** / `67.6` / **`118.7 tok/s`** | **`38.9`** / `87.8` / **`130.8 tok/s`** | `53.0 ms` / `44.9 ms` |
 
-> *ITL = inter-chunk SSE verify-step latency under MTP speculative decoding (`SPEC_K=15`, dynamic `NEURAL_K in {2,3,4}`, `SPARK_M5_MTP_NORM_MODE=1`, `SPARK_M5_VP_BF16_RESCORE=1`, `CopyDrafter max_drafts=31`). Full Wave 5A--5D & GLP logs are recorded in [docs/sessions/2026-12-21-wave5a-directmesh-16k-embed-rs-lpt-csr.md](docs/sessions/2026-12-21-wave5a-directmesh-16k-embed-rs-lpt-csr.md), [docs/sessions/2026-12-21-wave5b-tma-moe-128x256-3band-rs-smqa.md](docs/sessions/2026-12-21-wave5b-tma-moe-128x256-3band-rs-smqa.md), [docs/sessions/2026-12-21-wave5c-gdp-onorm-mxfp8-zerocopy-p2p-smqa.md](docs/sessions/2026-12-21-wave5c-gdp-onorm-mxfp8-zerocopy-p2p-smqa.md), and [docs/sessions/2026-12-21-wave5d-relu2-sparse-w2-col-and-glp-coserving.md](docs/sessions/2026-12-21-wave5d-relu2-sparse-w2-col-and-glp-coserving.md).*
+> *`Enntity/sparkmodelbench --lanes decode` (`T=0.0, reasoning_effort=low`, 15/15 PASS, TP=1): **Lossless** `PROSE 53.8 / CODE 49.0 / STRUCTURED 56.8 tok/s`; **Fast** `PROSE 60.3 / CODE 57.3 / STRUCTURED 68.2 tok/s`.*
+> *ITL = inter-chunk SSE verify-step latency under MTP speculative decoding (`SPEC_K=15`, dynamic `NEURAL_K in {1..5}` at `C=1` / `{2..4}` at `C>1`, `Q2` draft head + Top-4 BF16 rescore, `CopyDrafter max_drafts=31`). Full Wave 5A--6E & GLP logs are recorded in [docs/sessions/2026-12-22-wave6-lossless-0dnll-and-decode-release.md](docs/sessions/2026-12-22-wave6-lossless-0dnll-and-decode-release.md) and prior session logs under `docs/sessions/`.*
 
 ### Memory Footprint (`TP=1` vs `TP=2`, `123.18 GiB` UMA / Node, `1M` Context, `24 GiB` KV Cap)
 
 | Deployment Mode | Weights / Node | KV Cache Pool (`24 GiB` Cap) | Workspace + CUDA Graphs + DirectMesh/Runtime | Total Occupied / Node (Steady) | Free `MemAvailable` / Node (Steady) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **TP=2 Lossless** (`scripts/tp2.sh`, default) | `32.66 GiB` | `24.00 GiB` (**`3,463,366` tok**, `3.30x` @ `1M`) | `~14-17 GiB` (`ws`, `cg`, `896 MiB` DirectMesh, vLLM/RoCE) | **`~70-74 GiB`** | **`48 GiB`** (`head`), **`53 GiB`** (`worker`) |
-| **TP=2 Fast** (`PROFILE=fast`, `MXFP8`) | `~30.7 GiB` | `24.00 GiB` (**`3,463,366` tok**, `3.30x` @ `1M`) | `~14-17 GiB` | **`~68-73 GiB`** | **`49 GiB`** (`head`), **`54 GiB`** (`worker`) |
-| **TP=1 Lossless** (`scripts/tp1.sh`, default) | `61.24 GiB` | `24.00 GiB` (**`3,147,772` tok**, `3.00x` @ `1M`) | `~16.4 GiB` (`ws 2.06`, `cg 2.31`, non-torch/vLLM `12.0`) | **`~101 GiB`** | **`22 GiB`** (`free_memory 22.67 GiB`) |
-| **TP=1 Fast** (`PROFILE=fast`, `MXFP8`) | `59.35 GiB` | `24.00 GiB` (**`3,147,772` tok**, `3.00x` @ `1M`) | `~15.3 GiB` (`ws 2.06`, `cg 3.75`, non-torch/vLLM `9.48`) | **`~96 GiB`** | **`26 GiB`** (`free_memory 27.40 GiB`) |
+| **TP=2 Lossless** (`scripts/tp2.sh`, default) | `32.91 GiB` | `24.00 GiB` (**`3,463,366` tok**, `3.30x` @ `1M`) | `~16.1 GiB` (`ws 2.06`, `cg`, `896 MiB` DirectMesh, vLLM/RoCE) | **`~73 GiB`** | **`48.4 GiB`** (`head`), **`53 GiB`** (`worker`) |
+| **TP=2 Fast** (`PROFILE=fast`, `MXFP8`) | `31.94 GiB` | `24.00 GiB` (**`3,463,366` tok**, `3.30x` @ `1M`) | `~16.2 GiB` (`ws 2.06`, `cg`, `896 MiB` DirectMesh, vLLM/RoCE) | **`~72 GiB`** | **`49.4 GiB`** (`head`), **`54 GiB`** (`worker`) |
+| **TP=1 Lossless** (`scripts/tp1.sh`, default) | `61.06 GiB` | `24.00 GiB` (**`3,147,772` tok**, `3.00x` @ `1M`) | `~14.2 GiB` (`ws 2.06`, `cg 0.68`, non-torch/vLLM `11.5`) | **`~100 GiB`** | **`22.8 GiB`** (`free_memory`) |
+| **TP=1 Fast** (`PROFILE=fast`, `MXFP8`) | `~59.1 GiB` | `24.00 GiB` (**`3,147,772` tok**, `3.00x` @ `1M`) | `~14.2 GiB` | **`~97 GiB`** | **`26+ GiB`** (`free_memory`) |
 
 > *Both `scripts/tp2.sh` and `scripts/tp1.sh` enforce coexistence-safe `min(KV_CACHE_MAX_BYTES=24 GiB, GPU_MEM_UTIL_LIMIT=0.89)`: when `allowable_kv >= 24 GiB`, the KV pool is capped at `24 GiB` to preserve `~22-54 GiB` of UMA headroom; when coexisting with another engine (`allowable_kv < 24 GiB`), it automatically falls back to `--gpu-memory-utilization 0.89` profiling with `memguard` active (`4 GiB` startup / `3 GiB` steady, `0` trips).*
 
@@ -83,21 +84,19 @@ Standard benchmark protocol and criteria follow [`spark-ernie55`](https://github
 
 | Metric | Result |
 | --- | --- |
-| TP=2 Lossless `quality_gate` (`top_logprobs=20`, vs Wave 5C Lossless) | `mean_ppl=1.1681` (`dPPL=+0.62%`), **`KL(mean/p50/p95)=0.00217/0.00000/0.01380`**, `loops=0/10` |
-| TP=2 Fast `quality_gate` (`top_logprobs=20`, vs TP=2 Lossless) | `mean_ppl=1.1636` (`dPPL=-0.39%`), **`KL(mean/p50/p95)=0.00506/0.00003/0.02731`**, `loops=0/10` |
-| TP=1 Lossless `quality_gate` (`top_logprobs=20`, vs TP=2 Lossless) | `mean_ppl=1.1653` (`dPPL=-0.24%`), **`KL(mean/p50/p95)=0.00196/0.00000/0.01301`**, `loops=0/10` |
-| TP=1 Fast `quality_gate` (`top_logprobs=20`, vs TP=1 Lossless) | `mean_ppl=1.1686` (`dPPL=+0.28%`), **`KL(mean/p50/p95)=0.00605/0.00001/0.03119`**, `loops=0/10` |
-| Teacher-Forced Prompt NLL (`sparkmodelbench --lanes fidelity`, `52,384` tok) | Upstream `vanilla_vllm` (`fp8_ds_mla`): `overall=0.996121` (`short=1.452346`, `32K=0.646937`); Wave 5D Lossless: `overall=0.996034` (**`dNLL=-0.000087`**, `mr=0`: **`+0.000026`**) |
+| Teacher-Forced Prompt NLL (`tools/quality_gate.py fidelity --repeats 2`, `52,384` tok) | Upstream `vanilla_vllm` (`fp8_ds_mla`): `overall=0.996121` (`short=1.452346`, `32K=0.646937`); **Wave 6E Lossless**: `overall=0.996076` (**`dNLL=-0.000045`**, `0.0000` @ 4dp, **`repeatability=0.000000 / 0.000000`**, `non_finite=0` -> **PASS**); **Fast (`MXFP8`)**: `overall=0.998615` (`dNLL=+0.002494`) |
+| TP=2 Lossless vs TP=1 Lossless `quality_gate` (`top_logprobs=20`) | `mean_ppl=1.1629` vs `1.1539` (`dPPL=-0.77%`), **`KL(mean/p50/p95)=0.00313/0.00000/0.01797`**, `loops=0/10` |
+| TP=2 Fast vs TP=2 Lossless `quality_gate` (`top_logprobs=20`) | `mean_ppl=1.1648` vs `1.1629` (`dPPL=+0.16%`), **`KL(mean/p50/p95)=0.00547/0.00002/0.03011`**, `loops=0/10` |
 | GLP Weightless Co-Serving (`C=8` mixed stock + steered, TP=2 & TP=1) | `24/24` kernel parity PASS; `C=8` mixed wave (`short + 2.4K SP-prefill + T=0/1.0`) 8/8 OK; stock 0-ULP pre/post match & KV prefix-cache isolation PASS |
-| SM121 Kernel & GPU Parity Gates (`verify_wave5d/5c/5b/5a_gpu_parity.py`) | **`227` SM121 kernels `STACK=0, LOCAL=0` (`max_reg=132`)**; `5/5` Wave 5D + `6/6` Wave 5C/TP1 + `5/5` Wave 5B + `5/5` Wave 5A GPU parity gates **PASSED** |
+| SM121 Kernel & GPU Parity Gates (`verify_wave6a..6e` + `5a..5d`) | **`258` SM121 kernels `STACK=0, LOCAL=0` (`max_reg=165`)**; all Wave 6A--6E & Wave 5A--5D GPU parity gates **PASSED** |
 
 #### Lossless Standard (`PROFILE=lossless`)
 
-`PROFILE=lossless` (default) enforces **`dNLL = 0.0000`** vs the upstream vLLM serving recipe (`--kv-cache-dtype fp8_ds_mla`, matching `params.json`'s `"fp8_kv_cache": true`):
+`PROFILE=lossless` (default) enforces **`dNLL <= +0.00005` (`0.0000` at 4dp, zero degradation)** and **`repeatability = 0.000000`** vs the upstream vLLM serving recipe (`--kv-cache-dtype fp8_ds_mla`, matching `params.json`'s `"fp8_kv_cache": true`):
 
 - **Unmodified target weights**: `BF16` trunk + `MXFP4` routed MoE + untouched `BF16` target `lm_head` (zero target weight requantization; draft-only quantization is verified via Sun et al. lossless block verification).
-- **Teacher-forced Prompt NLL gate** (independent of MTP and greedy branching, frozen in [`docs/nll_reference.json`](docs/nll_reference.json)): Wave 5D Lossless achieves **`dNLL = -0.000087`** (`mr=0`: **`+0.000026`**) vs upstream `vanilla_vllm` across `52,384` tokens, and `+0.0043` (`short`) / `+0.0007` (`32K`) vs SparkModelBench's pure-`bf16`-KV anchor (full `4/4` credit, threshold `+0.015`).
-- **Greedy `quality_gate` note**: Under `VLLM_BATCH_INVARIANT=0`, `+-1 ULP` BF16 reduction-order variance across dynamic verification batch sizes and TP AllReduce can cause `+-0.2-0.6%` `dPPL` fluctuation on near-tie greedy tokens while median **`KL p50 = 0.00000`**. Any weight-quantizing optimization (`MXFP8` trunk) is isolated under opt-in **`PROFILE=fast`**. See [`docs/lossless-standard.md`](docs/lossless-standard.md) for the full contract.
+- **Teacher-forced Prompt NLL gate** (enforced by `tools/quality_gate.py fidelity --repeats 2`, frozen in [`docs/nll_reference.json`](docs/nll_reference.json)): **Wave 6E Lossless** achieves **`dNLL = -0.000045`** (`0.0000` @ 4dp) and **`0.000000 / 0.000000`** repeatability across all 47 chunks (`52,384` tokens), with monotonic ordering `Pure BF16 KV (0.993796) < Wave 6E Ozaki-2 (0.996076) < Upstream vanilla_vllm (0.996121)`.
+- **Opt-in `PROFILE=fast` (`MXFP8` trunk)**: Achieves `+15-20%` higher decode throughput (`TP=2 C=1 structured 148.1 / code 110.6 / prose 68.7 tok/s`) with `dNLL = +0.002494` (`KL p50 = 0.00002`, `loops = 0/10`), well within SparkModelBench's `+0.015` full-credit bound while isolated from the strict lossless default. See [`docs/lossless-standard.md`](docs/lossless-standard.md) for the full contract.
 
 ## Quickstart
 

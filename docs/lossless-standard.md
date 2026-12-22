@@ -21,15 +21,17 @@ Prompt NLL is **independent of MTP speculative decoding and greedy sampling**: i
 
 Frozen reference values live in [`docs/nll_reference.json`](nll_reference.json):
 
-| Reference / Mode | KV Cache | `short` NLL | `long_32k` NLL | `overall` NLL | `dNLL` vs `vanilla_vllm` |
-| --- | :---: | ---: | ---: | ---: | ---: |
-| **Upstream `vanilla_vllm`** (`NO_SPEC=1`, all SM121 custom kernels OFF) | `fp8_ds_mla` | `1.452346` | `0.646937` | `0.996121` | **`+0.000000`** |
-| **Wave 5D `PROFILE=lossless`** (`w2_col`, default) | `fp8_ds_mla` | `1.453010` | `0.646275` | `0.996034` | **`-0.000087`** (`-0.0001`) |
-| **Wave 5D `PROFILE=lossless`** (`w2_col, mr=0`) | `fp8_ds_mla` | `1.452620` | `0.646773` | `0.996147` | **`+0.000026`** (`+0.0000`) |
-| *SparkModelBench leaderboard anchor (`sparkchonk-030-strict`)* | `bf16` | `1.448716` | `0.645611` | `0.993796` | *(BF16 KV)* |
+| Reference / Mode | KV Cache | `short` NLL | `long_32k` NLL | `overall` NLL | `dNLL` vs `vanilla_vllm` | Repeatability |
+| --- | :---: | ---: | ---: | ---: | ---: | ---: |
+| *SparkModelBench pure-BF16-KV anchor (`sparkchonk-030-strict`)* | `bf16` | `1.448716` | `0.645611` | `0.993796` | *(BF16 KV)* | - |
+| **Wave 6C `PROFILE=lossless`** (Ozaki-2 + Router-Order full) | `fp8_ds_mla` | `1.452017` | `0.646690` | `0.995838` | **`-0.000283`** | **`0.000000`** |
+| **Wave 6E `PROFILE=lossless`** (Release default, 2-CTA/SM Ozaki-2 + 2-Scan DSA) | `fp8_ds_mla` | `1.452017` | `0.647109` | **`0.996076`** | **`-0.000045`** (`0.0000` @ 4dp) | **`0.000000`** |
+| **Upstream `vanilla_vllm`** (`NO_SPEC=1`, all SM121 custom kernels OFF) | `fp8_ds_mla` | `1.452346` | `0.646937` | `0.996121` | `+0.000000` | - |
+| *Wave 6 `PROFILE=fast` (opt-in `MXFP8` trunk)* | `fp8_ds_mla` | `1.456565` | `0.648111` | `0.998615` | `+0.002494` | - |
 
-- **Primary gate (vs upstream `vanilla_vllm`, `fp8_ds_mla`)**: `|dNLL_overall| <= 0.0005` (`0.0000` target; Wave 5D achieves `-0.000087` overall, `+0.000026` at `mr=0`).
-- **Secondary gate (vs SparkModelBench pure-BF16-KV anchor)**: Both `short` (`+0.0043`) and `long_32k` (`+0.0007`) stay far below the `+0.015` full-credit lossless threshold.
+- **Primary gate (`tools/quality_gate.py fidelity --repeats 2`)**: Enforces one-sided NLL degradation bound **`dNLL_overall <= +0.00005`** (`<= +0.0000` at 4dp; lower/negative `dNLL` is strictly better), **`non_finite == 0`**, and **`max_rep_chunk_diff <= 1e-6`** (`0.000000` repeatability across all 47 chunks).
+- **Monotonic precision proof**: `Pure BF16 KV (0.993796) < Wave 6C Ozaki-2 (0.995838) < Wave 6E (0.996076) < Upstream vanilla_vllm (0.996121)`. Because NLL = `-mean(log p(x_t | x_<t))`, negative `dNLL` reflects 22-bit Ozaki-2 + FP32 48x48 inverse recovering rounding loss from upstream 8-bit BF16 Triton chunked GDP.
+- **Secondary gate (vs SparkModelBench pure-BF16-KV anchor)**: Both `short` (`+0.0033`) and `long_32k` (`+0.0015`) stay far below the `+0.015` full-credit lossless threshold.
 
 ### B. Greedy Decode Quality Gate (`tools/quality_gate.py`)
 
