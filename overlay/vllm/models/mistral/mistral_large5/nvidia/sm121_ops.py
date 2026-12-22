@@ -32,6 +32,17 @@ def lm_head_exact_screen_bytes(vocab_rows: int, hidden_size: int) -> int:
         + _align256(v * (k // 4))
         + _align256(v * (k // 32) * 2)
         + _align256(v * (k // 128) * 4)
+        + _align256(v * (k // 128) * 2)
+    )
+
+
+def mtp_q2_draft_head_bytes(vocab_rows: int, hidden_size: int) -> int:
+    v = int(vocab_rows)
+    k = int(hidden_size)
+    return (
+        _align256(v * (k // 4))
+        + _align256(v * (k // 32))
+        + _align256(v * 4)
     )
 
 
@@ -610,6 +621,32 @@ def ensure_sm121_ops_loaded() -> bool:
         ) -> None:
             del inputs_embeds, hidden_states, norm_e_weight, norm_h_weight
             del out_bf16, out_fp8, out_scale, eps, quantize
+            return None
+
+    if hasattr(torch.ops.m5nano_sm121, "mtp_q2_build_draft_head"):
+        @torch.library.register_fake("m5nano_sm121::mtp_q2_build_draft_head")
+        def _mtp_q2_build_draft_head_fake(weight_bf16: torch.Tensor) -> torch.Tensor:
+            total = mtp_q2_draft_head_bytes(
+                int(weight_bf16.shape[0]), int(weight_bf16.shape[1])
+            )
+            return torch.empty((total,), dtype=torch.uint8, device=weight_bf16.device)
+
+    if hasattr(torch.ops.m5nano_sm121, "mtp_q2_draft_block_stats"):
+        @torch.library.register_fake("m5nano_sm121::mtp_q2_draft_block_stats")
+        def _mtp_q2_draft_block_stats_fake(
+            x_bf16: torch.Tensor,
+            weight_bf16: torch.Tensor,
+            q2_buf: torch.Tensor,
+            idx_mapping: torch.Tensor,
+            temperature: torch.Tensor,
+            vocab_start: int,
+            blk_raw_max: torch.Tensor,
+            blk_best_id: torch.Tensor,
+            blk_s_max: torch.Tensor,
+            blk_s_sum: torch.Tensor,
+        ) -> None:
+            del x_bf16, weight_bf16, q2_buf, idx_mapping, temperature, vocab_start
+            del blk_raw_max, blk_best_id, blk_s_max, blk_s_sum
             return None
 
     _LOADED = True

@@ -1788,6 +1788,10 @@ class MistralLarge5ForCausalLM(
         self._lm_head_screen_disabled: bool = False
         self._lm_head_screen_max_val: torch.Tensor | None = None
         self._lm_head_screen_best_id: torch.Tensor | None = None
+        self._bf16_small_m_lmhead_enabled: bool | None = None
+        self._bf16_small_m_lmhead_max_m: int = max(
+            1, min(int(os.environ.get("SPARK_M5_BF16_SMALL_M_LMHEAD_MAX_M", "16")), 16)
+        )
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
         )
@@ -1886,7 +1890,72 @@ class MistralLarge5ForCausalLM(
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
+    def _can_use_bf16_small_m_lmhead(self) -> bool:
+        if self._bf16_small_m_lmhead_enabled is not None:
+            return self._bf16_small_m_lmhead_enabled
+        if os.environ.get("SPARK_M5_BF16_SMALL_M_LMHEAD", "1") in (
+            "0",
+            "false",
+            "False",
+            "off",
+            "OFF",
+        ) or os.environ.get("SPARK_M5_BF16_SMALL_M_GEMV", "1") in (
+            "0",
+            "false",
+            "False",
+            "off",
+            "OFF",
+        ):
+            self._bf16_small_m_lmhead_enabled = False
+            return False
+        if isinstance(self.lm_head, PPMissingLayer):
+            self._bf16_small_m_lmhead_enabled = False
+            return False
+        w = getattr(self.lm_head, "weight", None)
+        bias = getattr(self.lm_head, "bias", None)
+        si = getattr(self.lm_head, "shard_indices", None)
+        proc = getattr(self, "logits_processor", None)
+        ok = bool(
+            isinstance(w, torch.Tensor)
+            and w.is_cuda
+            and w.dtype == torch.bfloat16
+            and w.ndim == 2
+            and w.is_contiguous()
+            and 128 <= int(w.shape[1]) <= 8192
+            and (int(w.shape[1]) % 128) == 0
+            and (bias is None or (isinstance(bias, torch.Tensor) and bias.dtype == torch.bfloat16))
+            and si is not None
+            and int(si.num_org_vocab_padding) == 0
+            and int(si.num_added_elements) == 0
+            and int(si.num_org_elements) == int(w.shape[0])
+            and proc is not None
+            and getattr(proc, "soft_cap", None) is None
+            and getattr(proc, "scale", 1.0) == 1.0
+            and ensure_sm121_ops_loaded()
+            and hasattr(torch.ops.m5nano_sm121, "bf16_small_m_gemv")
+        )
+        self._bf16_small_m_lmhead_enabled = ok
+        return ok
+
     def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        hs2d = hidden_states.reshape(-1, hidden_states.shape[-1])
+        m = int(hs2d.shape[0])
+        if (
+            1 <= m <= self._bf16_small_m_lmhead_max_m
+            and hs2d.dtype == torch.bfloat16
+            and self._can_use_bf16_small_m_lmhead()
+        ):
+            if hs2d.stride(-1) != 1:
+                hs2d = hs2d.contiguous()
+            w = self.lm_head.weight
+            bias = getattr(self.lm_head, "bias", None)
+            out = torch.empty(
+                (m, int(w.shape[0])), dtype=torch.bfloat16, device=hs2d.device
+            )
+            torch.ops.m5nano_sm121.bf16_small_m_gemv(
+                hs2d, w, bias, None, None, 1e-5, 0, 0, out
+            )
+            return out
         return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
 
     def ensure_lm_head_exact_screen(self) -> bool:

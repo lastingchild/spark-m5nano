@@ -603,6 +603,7 @@ class MTPSpeculator(AutoRegressiveSpeculator):
     boundary_checkpoint_capture = None
     _vp_greedy_stats: bool = False
     _vp_bf16_weight: torch.Tensor | None = None
+    _q2_draft_buf: torch.Tensor | None = None
     _req_states: Any = None
     _sampling_states: Any = None
     _stoch_mtp_active: bool = False
@@ -742,22 +743,37 @@ class MTPSpeculator(AutoRegressiveSpeculator):
             not in ("0", "false", "False", "off", "OFF")
             and self.num_speculative_steps >= 3
         )
-        raw_depths = os.environ.get("SPARK_M5_MTP_MULTI_DEPTHS", "2,3,4")
-        parsed_depths: list[int] = []
+        raw_depths = os.environ.get("SPARK_M5_MTP_MULTI_DEPTHS", "1,2,3,4,5")
+        parsed_cg_depths: list[int] = []
+        allow_depth1 = False
         for tok in raw_depths.split(","):
             tok = tok.strip()
             if not tok:
                 continue
             d = int(tok)
-            if 2 <= d <= self.num_speculative_steps and d not in parsed_depths:
-                parsed_depths.append(d)
+            if d == 1:
+                allow_depth1 = True
+            elif 2 <= d <= self.num_speculative_steps and d not in parsed_cg_depths:
+                parsed_cg_depths.append(d)
         if self._mtp_default_neural_steps >= 2 and (
-            self._mtp_default_neural_steps not in parsed_depths
+            self._mtp_default_neural_steps not in parsed_cg_depths
         ):
-            parsed_depths.append(self._mtp_default_neural_steps)
-        parsed_depths.sort()
-        self._mtp_multi_depths: tuple[int, ...] = tuple(parsed_depths)
-        if len(self._mtp_multi_depths) < 2:
+            parsed_cg_depths.append(self._mtp_default_neural_steps)
+        parsed_cg_depths.sort()
+        self._mtp_multi_depths: tuple[int, ...] = tuple(parsed_cg_depths)
+        self._mtp_allow_depth1: bool = allow_depth1
+        self._mtp_depth1_promote_conf: float = max(
+            0.0,
+            min(
+                1.0,
+                float(os.environ.get("SPARK_M5_MTP_DEPTH1_PROMOTE_CONF", "0.45")),
+            ),
+        )
+        self._mtp_one_draft_streak: int = 0
+        self._mtp_d1_hold_steps: int = 0
+        if len(self._mtp_multi_depths) < 2 and not (
+            allow_depth1 and len(self._mtp_multi_depths) >= 1
+        ):
             self._mtp_multi_depth_enabled = False
         self._mtp_cg_init_mode: Any = None
         self._mtp_cg_init_attrs: tuple[str, ...] = ()
@@ -842,6 +858,7 @@ class MTPSpeculator(AutoRegressiveSpeculator):
     ) -> None:
         self._vp_greedy_stats = False
         self._vp_bf16_weight = None
+        self._q2_draft_buf = None
         if os.environ.get("SPARK_M5_VP_DRAFT_GREEDY", "1") == "0":
             return
         tp = get_tensor_model_parallel_world_size()
@@ -903,6 +920,32 @@ class MTPSpeculator(AutoRegressiveSpeculator):
                 self._vp_nblk,
                 self._vp_hidden_size,
             )
+            from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
+                ensure_sm121_ops_loaded,
+            )
+
+            if (
+                os.environ.get("SPARK_M5_Q2_DRAFT_LM_HEAD", "1")
+                not in ("0", "false", "False", "off", "OFF")
+                and target_w.is_cuda
+                and target_w.is_contiguous()
+                and 128 <= self._vp_hidden_size <= 8192
+                and (self._vp_hidden_size % 128) == 0
+                and hasattr(draft_model, "_norm_for_head")
+                and ensure_sm121_ops_loaded()
+                and hasattr(torch.ops.m5nano_sm121, "mtp_q2_build_draft_head")
+                and hasattr(torch.ops.m5nano_sm121, "mtp_q2_draft_block_stats")
+            ):
+                self._q2_draft_buf = torch.ops.m5nano_sm121.mtp_q2_build_draft_head(
+                    target_w[: self._vp_local_vocab]
+                )
+                logger.info_once(
+                    "Wave 6A SM121 2-bit Lloyd-Max Q2 draft lm_head + Top-4 BF16 rescore ready "
+                    "(shard [%d, %d), %.1f MiB Q2 buffer, 0 local_logits buffer, KL=0).",
+                    self._vp_vocab_start,
+                    self._vp_vocab_start + self._vp_local_vocab,
+                    float(self._q2_draft_buf.numel()) / (1024.0 * 1024.0),
+                )
 
         logger.info_once(
             "MTP block-reduced greedy drafting enabled (tp=%d): shard [%d, %d) of %d "
@@ -974,55 +1017,81 @@ class MTPSpeculator(AutoRegressiveSpeculator):
             )
 
         w_bf16 = self._vp_bf16_weight
-        normed: torch.Tensor | None = None
-        if w_bf16 is not None:
-            local_logits, normed = self.model.compute_logits_local_with_normed(
-                hidden_states
+        q2_buf = self._q2_draft_buf
+        nblk = self._vp_nblk
+        if q2_buf is not None and w_bf16 is not None:
+            normed = self.model._norm_for_head(hidden_states)
+            normed_2d = normed.reshape(-1, self._vp_hidden_size)
+            rows = int(normed_2d.shape[0])
+            if rows == 0:
+                return self._vp_sampled[:0]
+            if rows > self._vp_cap_rows:
+                self._ensure_vp_scratch(rows)
+            if normed_2d.dtype != torch.bfloat16:
+                normed_2d = normed_2d.to(torch.bfloat16)
+            if normed_2d.stride(-1) != 1:
+                normed_2d = normed_2d.contiguous()
+            torch.ops.m5nano_sm121.mtp_q2_draft_block_stats(
+                normed_2d,
+                w_bf16[: self._vp_local_vocab],
+                q2_buf,
+                idx_mapping,
+                temperature,
+                self._vp_vocab_start,
+                self._vp_blk_raw_max[:rows],
+                self._vp_blk_best_id[:rows],
+                self._vp_blk_s_max[:rows],
+                self._vp_blk_s_sum[:rows],
             )
         else:
-            local_logits = self.model.compute_logits_local(hidden_states)
+            normed = None
+            if w_bf16 is not None:
+                local_logits, normed = self.model.compute_logits_local_with_normed(
+                    hidden_states
+                )
+            else:
+                local_logits = self.model.compute_logits_local(hidden_states)
 
-        rows = int(local_logits.shape[0])
-        if rows == 0:
-            return self._vp_sampled[:0]
-        if rows > self._vp_cap_rows:
-            self._ensure_vp_scratch(rows)
+            rows = int(local_logits.shape[0])
+            if rows == 0:
+                return self._vp_sampled[:0]
+            if rows > self._vp_cap_rows:
+                self._ensure_vp_scratch(rows)
 
-        nblk = self._vp_nblk
-        _vp_greedy_block_kernel[(rows, nblk)](
-            self._vp_blk_raw_max,
-            self._vp_blk_best_id,
-            self._vp_blk_s_max,
-            self._vp_blk_s_sum,
-            local_logits,
-            local_logits.stride(0),
-            idx_mapping,
-            temperature,
-            nblk,
-            self._vp_local_vocab,
-            self._vp_vocab_start,
-            BLOCK_SIZE=_VP_BLOCK,
-        )
-        if w_bf16 is not None and normed is not None:
-            normed_2d = normed.reshape(rows, self._vp_hidden_size)
-            _vp_bf16_rescore_kernel[(rows, nblk)](
+            _vp_greedy_block_kernel[(rows, nblk)](
                 self._vp_blk_raw_max,
+                self._vp_blk_best_id,
                 self._vp_blk_s_max,
                 self._vp_blk_s_sum,
-                self._vp_blk_best_id,
-                normed_2d,
-                normed_2d.stride(0),
-                w_bf16,
-                w_bf16.stride(0),
+                local_logits,
+                local_logits.stride(0),
                 idx_mapping,
                 temperature,
                 nblk,
-                self._vp_vocab_start,
                 self._vp_local_vocab,
-                HIDDEN_SIZE=self._vp_hidden_size,
-                BLOCK_K=1024,
-                num_warps=4,
+                self._vp_vocab_start,
+                BLOCK_SIZE=_VP_BLOCK,
             )
+            if w_bf16 is not None and normed is not None:
+                normed_2d = normed.reshape(rows, self._vp_hidden_size)
+                _vp_bf16_rescore_kernel[(rows, nblk)](
+                    self._vp_blk_raw_max,
+                    self._vp_blk_s_max,
+                    self._vp_blk_s_sum,
+                    self._vp_blk_best_id,
+                    normed_2d,
+                    normed_2d.stride(0),
+                    w_bf16,
+                    w_bf16.stride(0),
+                    idx_mapping,
+                    temperature,
+                    nblk,
+                    self._vp_vocab_start,
+                    self._vp_local_vocab,
+                    HIDDEN_SIZE=self._vp_hidden_size,
+                    BLOCK_K=1024,
+                    num_warps=4,
+                )
         store_runner_up = bool(getattr(self, "_vp_store_runner_up", False))
         sampled = self._vp_sampled[:rows]
         shard_maxes = self._vp_shard_maxes[:rows]
@@ -1201,12 +1270,30 @@ class MTPSpeculator(AutoRegressiveSpeculator):
                 else:
                     setattr(self, key, val)
 
+    def _peek_tp1_step0_stale_conf(self, idx_mapping_np: Any, num_reqs: int) -> float | None:
+        if getattr(self, "_vp_tp_size", 1) != 1 or num_reqs != 1 or idx_mapping_np is None:
+            return None
+        av = getattr(self, "_av_ref", None)
+        stale_bufs = getattr(av, "_stale_confidences", None) if av is not None else None
+        stale_idx = getattr(av, "_stale_idx", None) if av is not None else None
+        if stale_bufs is None or stale_idx is None:
+            return None
+        try:
+            slot = int(idx_mapping_np[0])
+            arr = stale_bufs[int(stale_idx)].np
+            if 0 <= slot < int(arr.shape[0]) and int(arr.shape[1]) > 0:
+                return float(arr[slot, 0])
+        except Exception:
+            return None
+        return None
+
     def select_dynamic_neural_depth(
         self,
         num_reqs: int,
         has_prefill: bool,
         verified_drafts: int | None = None,
         scheduled_tokens_np: Any = None,
+        idx_mapping_np: Any = None,
     ) -> int:
         if (
             not self._mtp_multi_depth_enabled
@@ -1219,8 +1306,10 @@ class MTPSpeculator(AutoRegressiveSpeculator):
             return self._mtp_default_neural_steps
 
         depths = self._mtp_multi_depths
-        min_d = depths[0]
+        min_cg_d = depths[0]
         max_d = depths[-1]
+        allow_d1 = bool(getattr(self, "_mtp_allow_depth1", False))
+
         if verified_drafts is None:
             if scheduled_tokens_np is not None:
                 drafts_per_req = [
@@ -1240,24 +1329,61 @@ class MTPSpeculator(AutoRegressiveSpeculator):
                 if av is None or not hasattr(av, "step_steps"):
                     return self._mtp_default_neural_steps
                 verified_drafts = int(av.step_steps)
+
         mid_d = self._mtp_default_neural_steps
         if mid_d not in self._mtp_depth_cg_state:
             mid_d = depths[len(depths) // 2]
 
         cur_d = self._mtp_active_depth
-        if verified_drafts <= 1:
-            target_d = min_d
+        if cur_d == 1 and allow_d1:
+            if verified_drafts >= 2:
+                self._mtp_one_draft_streak = 0
+                self._mtp_d1_hold_steps = 0
+                target_d = mid_d if verified_drafts > max_d + 1 else min_cg_d
+            elif verified_drafts <= 0:
+                self._mtp_d1_hold_steps = 0
+                return 1
+            else:
+                c0 = self._peek_tp1_step0_stale_conf(idx_mapping_np, num_reqs)
+                self._mtp_d1_hold_steps += 1
+                promote_conf = float(getattr(self, "_mtp_depth1_promote_conf", 0.45))
+                if (c0 is not None and c0 >= promote_conf) or self._mtp_d1_hold_steps >= 3:
+                    self._mtp_one_draft_streak = 0
+                    self._mtp_d1_hold_steps = 0
+                    target_d = min_cg_d
+                else:
+                    return 1
+        elif verified_drafts <= 0:
+            self._mtp_one_draft_streak += 1
+            self._mtp_d1_hold_steps = 0
+            if allow_d1:
+                return 1
+            target_d = min_cg_d
+        elif verified_drafts == 1:
+            self._mtp_one_draft_streak += 1
+            c0 = self._peek_tp1_step0_stale_conf(idx_mapping_np, num_reqs)
+            promote_conf = float(getattr(self, "_mtp_depth1_promote_conf", 0.45))
+            if allow_d1 and (
+                self._mtp_one_draft_streak >= 2
+                or (c0 is not None and c0 < promote_conf)
+            ):
+                self._mtp_d1_hold_steps = 0
+                return 1
+            target_d = min_cg_d
         elif verified_drafts > max_d + 1:
             # Suffix-copy / CopyDrafter streak active: anchor=mid_d (3) + fallback=2 covers full tail
+            self._mtp_one_draft_streak = 0
             target_d = mid_d
         elif verified_drafts >= cur_d:
             # All proposed neural drafts survived the confidence budget: promote one rung
+            self._mtp_one_draft_streak = 0
             higher = [d for d in depths if d > cur_d]
             target_d = higher[0] if higher else max_d
         else:
             # Partial survival (e.g., 2 of 3 or 2 of 4): match the surviving neural count
+            self._mtp_one_draft_streak = 0
             cands = [d for d in depths if d >= verified_drafts]
-            target_d = cands[0] if cands else min_d
+            target_d = cands[0] if cands else min_cg_d
 
         return target_d if target_d in self._mtp_depth_cg_state else self._mtp_default_neural_steps
 
@@ -1271,7 +1397,13 @@ class MTPSpeculator(AutoRegressiveSpeculator):
         if not (
             self._mtp_multi_depth_enabled
             and bool(getattr(self, "use_fused_multi_step_decode", False))
-            and len(self._mtp_multi_depths) >= 2
+            and (
+                len(self._mtp_multi_depths) >= 2
+                or (
+                    bool(getattr(self, "_mtp_allow_depth1", False))
+                    and len(self._mtp_multi_depths) >= 1
+                )
+            )
         ):
             self._mtp_neural_steps = self._mtp_default_neural_steps
             super().capture()
@@ -1457,15 +1589,21 @@ class MTPSpeculator(AutoRegressiveSpeculator):
             int(input_batch.num_reqs),
             bool(input_batch.has_prefill),
             scheduled_tokens_np=getattr(input_batch, "num_scheduled_tokens", None),
+            idx_mapping_np=getattr(input_batch, "idx_mapping_np", None),
         )
-        if self._mtp_depth_cg_state:
-            self._activate_mtp_depth(dyn_depth)
-        neural_cap = getattr(self, "_mtp_neural_steps", self.num_speculative_steps)
-        inner_steps = (
-            self.num_speculative_steps
-            if self.use_fused_multi_step_decode
-            else min(target_steps, neural_cap)
-        )
+        if dyn_depth == 1:
+            self._mtp_active_depth = 1
+            neural_cap = 1
+            inner_steps = 1
+        else:
+            if self._mtp_depth_cg_state:
+                self._activate_mtp_depth(dyn_depth)
+            neural_cap = getattr(self, "_mtp_neural_steps", self.num_speculative_steps)
+            inner_steps = (
+                self.num_speculative_steps
+                if self.use_fused_multi_step_decode
+                else min(target_steps, neural_cap)
+            )
 
         super().propose(
             input_batch,

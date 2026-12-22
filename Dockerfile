@@ -105,6 +105,8 @@ for op_name in (
     "lm_head_reserve_screen_workspace",
     "lm_head_build_exact_screen",
     "lm_head_exact_screen_argmax",
+    "mtp_q2_build_draft_head",
+    "mtp_q2_draft_block_stats",
     "mxfp8_small_m_gemv",
     "dsa_indexer_reserve_workspace",
     "dsa_indexer_score_4h_prefill",

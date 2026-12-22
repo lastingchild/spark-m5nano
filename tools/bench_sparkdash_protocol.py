@@ -628,16 +628,16 @@ def format_markdown_summary(summary: dict[str, Any]) -> str:
         for thinking, cells in by_thinking.items():
             lines.append(f"### Decode Throughput (`sparkDash DecodeBench`, `thinking={str(thinking).lower()}`)")
             lines.append("")
-            lines.append("| Prompt Type | `C=1` | `C=2` (per-stream / agg) | `C=4` (per-stream / agg) | `C=8` (per-stream / agg) | `C=1` TTFT (`p50`/`p95`) · ITL (`p50`/`p95`) |")
+            lines.append("| Prompt Type | `C=1` | `C=2` (per-stream / agg) | `C=4` (per-stream / agg) | `C=8` (per-stream / agg) | `C=1` TTFT (`p50`/`p95`) | ITL (`p50`/`p95`) |")
             lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
             for ptype in ("structured", "code", "prose"):
                 title = "**`structured`** (`count 1->200`)" if ptype == "structured" else f"**`{ptype}`**"
                 c1, c2, c4, c8 = (cells.get((ptype, k)) for k in (1, 2, 4, 8))
-                s1 = f"**`{c1['aggregate_tps']:.1f} tok/s`**" if c1 else "—"
-                s2 = f"`{c2['mean_per_stream_tps']:.1f}` / **`{c2['aggregate_tps']:.1f} tok/s`**" if c2 else "—"
-                s4 = f"`{c4['mean_per_stream_tps']:.1f}` / **`{c4['aggregate_tps']:.1f} tok/s`**" if c4 else "—"
-                s8 = f"`{c8['mean_per_stream_tps']:.1f}` / **`{c8['aggregate_tps']:.1f} tok/s`** (`med {c8['median_agg_tps']:.1f}`)" if c8 else "—"
-                lat = f"`{c1['ttft_p50_ms']:.1f} / {c1['ttft_p95_ms']:.1f} ms` · `{c1['itl_p50_ms']:.1f} / {c1['itl_p95_ms']:.1f} ms`" if c1 else "—"
+                s1 = f"**`{c1['aggregate_tps']:.1f} tok/s`**" if c1 else "--"
+                s2 = f"`{c2['mean_per_stream_tps']:.1f}` / **`{c2['aggregate_tps']:.1f} tok/s`**" if c2 else "--"
+                s4 = f"`{c4['mean_per_stream_tps']:.1f}` / **`{c4['aggregate_tps']:.1f} tok/s`**" if c4 else "--"
+                s8 = f"`{c8['mean_per_stream_tps']:.1f}` / **`{c8['aggregate_tps']:.1f} tok/s`** (`med {c8['median_agg_tps']:.1f}`)" if c8 else "--"
+                lat = f"`{c1['ttft_p50_ms']:.1f} / {c1['ttft_p95_ms']:.1f} ms` | `{c1['itl_p50_ms']:.1f} / {c1['itl_p95_ms']:.1f} ms`" if c1 else "--"
                 lines.append(f"| {title} | {s1} | {s2} | {s4} | {s8} | {lat} |")
             lines.append("")
     return "\n".join(lines).strip()
@@ -648,10 +648,16 @@ def main() -> None:
     ap.add_argument("--url", default=default_api_url(), help="OpenAI-compatible base URL")
     ap.add_argument("--model", default=DEFAULT_MODEL, help="Served model ID")
     ap.add_argument("--mode", choices=("all", "prefill", "decode"), default="all")
-    ap.add_argument("--thinking", choices=("false", "true", "both"), default="false")
-    ap.add_argument("--max-tokens", type=int, default=2048)
-    ap.add_argument("--temperature", type=float, default=1.0)
-    ap.add_argument("--top-p", type=float, default=0.95)
+    ap.add_argument(
+        "--preset",
+        choices=("sparkdash", "greedy-low"),
+        default="sparkdash",
+        help="Sampling preset: 'sparkdash' (T=1.0, top_p=0.95, thinking=false) or 'greedy-low' (T=0.0, top_p=1.0, thinking=true, max_tokens=8192)",
+    )
+    ap.add_argument("--thinking", choices=("false", "true", "both"), default=None)
+    ap.add_argument("--max-tokens", type=int, default=None)
+    ap.add_argument("--temperature", type=float, default=None)
+    ap.add_argument("--top-p", type=float, default=None)
     ap.add_argument(
         "--decode-repeats",
         type=int,
@@ -689,6 +695,24 @@ def main() -> None:
     ap.add_argument("--markdown", action="store_true", help="Print README-formatted Markdown tables")
     ap.add_argument("--out", default="", help="Optional JSON output path")
     args = ap.parse_args()
+    if args.preset == "greedy-low":
+        if args.thinking is None:
+            args.thinking = "true"
+        if args.max_tokens is None:
+            args.max_tokens = 8192
+        if args.temperature is None:
+            args.temperature = 0.0
+        if args.top_p is None:
+            args.top_p = 1.0
+    else:
+        if args.thinking is None:
+            args.thinking = "false"
+        if args.max_tokens is None:
+            args.max_tokens = 2048
+        if args.temperature is None:
+            args.temperature = 1.0
+        if args.top_p is None:
+            args.top_p = 0.95
 
     cool_nodes = resolve_cool_nodes(args.cool_nodes)
     cooldown = CooldownConfig(

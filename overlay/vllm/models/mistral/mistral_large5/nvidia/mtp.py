@@ -185,6 +185,68 @@ class _Sm121Mxfp4VocabQuantConfig(QuantizationConfig):
         return _Sm121Mxfp4VocabLinearMethod()
 
 
+class _Sm121Q2SharedHeadPlaceholderMethod(QuantizeMethodBase):
+    """Zero-footprint placeholder for `MistralLarge5MTP.lm_head` when Wave 6A Q2
+    screened draft head shares `target_model.lm_head` via `load_eagle_model`
+    (eliminating 1.50 GiB transient BF16 init spike and 408 MiB MXFP4 copy)."""
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs: object,
+    ) -> None:
+        del input_size_per_partition, output_partition_sizes, input_size, output_size
+        del params_dtype, extra_weight_attrs
+        placeholder = nn.Parameter(torch.empty((1,), dtype=torch.uint8), requires_grad=False)
+        layer.register_parameter("weight", placeholder)
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        del layer, x, bias
+        raise RuntimeError(
+            "MistralLarge5MTP Q2 shared-head placeholder was not bound to target lm_head "
+            "by load_eagle_model; set SPARK_M5_Q2_DRAFT_LM_HEAD=0 for standalone MTP tests."
+        )
+
+
+class _Sm121Q2SharedHeadQuantConfig(QuantizationConfig):
+    """Placeholder quant config used when `has_own_lm_head = False` under Q2 draft head."""
+
+    def get_name(self) -> str:
+        return "m5nano_sm121_q2_shared_vocab"
+
+    def get_supported_act_dtypes(self) -> list[torch.dtype]:
+        return [torch.bfloat16]
+
+    @classmethod
+    def get_min_capability(cls) -> int:
+        return 120
+
+    @staticmethod
+    def get_config_filenames() -> list[str]:
+        return []
+
+    @classmethod
+    def from_config(cls, config: dict) -> "_Sm121Q2SharedHeadQuantConfig":
+        del config
+        return cls()
+
+    def get_quant_method(
+        self, layer: torch.nn.Module, prefix: str
+    ) -> _Sm121Q2SharedHeadPlaceholderMethod:
+        del layer, prefix
+        return _Sm121Q2SharedHeadPlaceholderMethod()
+
+
 def map_ml5_mtp_weight_name(
     raw_name: str,
     layer_offset: int,
@@ -737,23 +799,42 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
             vllm_config.model_config = target_model_config
             vllm_config.quant_config = target_quant_config
 
+        use_q2_lm_head = (
+            os.environ.get("SPARK_M5_Q2_DRAFT_LM_HEAD", "1")
+            not in ("0", "false", "False", "off", "OFF")
+            and os.environ.get("SPARK_M5_VP_DRAFT_GREEDY", "1") != "0"
+            and os.environ.get("SPARK_M5_VP_BF16_RESCORE", "1") != "0"
+            and target_model_config.dtype == torch.bfloat16
+            and 128 <= int(draft_hf_config.hidden_size) <= 8192
+            and int(draft_hf_config.hidden_size) % 128 == 0
+            and getattr(draft_hf_config, "softmax_tanh_gating", None) is None
+            and ensure_sm121_ops_loaded()
+            and hasattr(torch.ops.m5nano_sm121, "mtp_q2_build_draft_head")
+            and hasattr(torch.ops.m5nano_sm121, "mtp_q2_draft_block_stats")
+        )
         use_mxfp4_lm_head = (
-            os.environ.get("SPARK_M5_MXFP4_DRAFT_LM_HEAD", "1") != "0"
+            not use_q2_lm_head
+            and os.environ.get("SPARK_M5_MXFP4_DRAFT_LM_HEAD", "1") != "0"
             and draft_hf_config.hidden_size % 128 == 0
             and ensure_sm121_ops_loaded()
         )
         self.has_own_lm_head = use_mxfp4_lm_head
+        head_qcfg: QuantizationConfig | None = None
+        if use_mxfp4_lm_head:
+            head_qcfg = _Sm121Mxfp4VocabQuantConfig()
+        elif use_q2_lm_head:
+            head_qcfg = _Sm121Q2SharedHeadQuantConfig()
         self.lm_head = ParallelLMHead(
             draft_hf_config.vocab_size,
             draft_hf_config.hidden_size,
-            quant_config=_Sm121Mxfp4VocabQuantConfig() if use_mxfp4_lm_head else None,
+            quant_config=head_qcfg,
             prefix=maybe_prefix(prefix, "lm_head"),
         )
         self.logits_processor = LogitsProcessor(
             draft_hf_config.vocab_size,
             soft_cap=getattr(draft_hf_config, "softmax_tanh_gating", None),
         )
-        if use_mxfp4_lm_head and target_model_config.dtype == torch.bfloat16:
+        if (use_mxfp4_lm_head or use_q2_lm_head) and target_model_config.dtype == torch.bfloat16:
             self.logits_processor.head_dtype = torch.bfloat16
 
     def embed_input_ids(
