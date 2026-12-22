@@ -2451,10 +2451,14 @@ class MistralLarge5ForCausalLM(
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
-        return loader.load_weights(
+        loaded = loader.load_weights(
             self._prepare_weights(weights),
             mapper=self._packed_weights_mapper(),
         )
+        tp_group = get_tp_group()
+        if tp_group.world_size > 1 and torch.distributed.is_initialized():
+            torch.distributed.barrier(group=tp_group.cpu_group)
+        return loaded
 
 
 @MULTIMODAL_REGISTRY.register_processor(
