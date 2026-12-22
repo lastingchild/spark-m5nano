@@ -551,11 +551,17 @@ def fidelity_gate(
             f"chunk_diff(mean/max)={mean_rep_chunk_diff:.6f}/{max_rep_chunk_diff:.6f}"
         )
 
-    passed = (total_non_finite == 0) and (abs(overall_dnll) <= max_dnll)
+    passed = (
+        (total_non_finite == 0)
+        and (-0.01 <= overall_dnll <= max_dnll)
+        and (len(runs) < 2 or max_rep_chunk_diff <= 1e-6)
+    )
     status = "PASS" if passed else "FAIL"
     print(
         f"Fidelity Gate [{status}]: overall dNLL={overall_dnll:+.6f} "
-        f"(limit=+/-{max_dnll:.6f}, non_finite={total_non_finite})"
+        f"(degradation limit <= +{max_dnll:.6f}, non_finite={total_non_finite}"
+        + (f", max_rep_chunk_diff={max_rep_chunk_diff:.6f}" if len(runs) >= 2 else "")
+        + ")"
     )
 
     if out_path:
@@ -673,7 +679,7 @@ def main(argv: list[str] | None = None) -> None:
         "--max-dnll",
         type=float,
         default=DEFAULT_FIDELITY_MAX_DNLL,
-        help="Maximum allowed |dNLL| vs reference (default: 0.00005, i.e. 0.0000 at 4dp)",
+        help="Maximum allowed NLL degradation dNLL <= +max_dnll vs reference (default: 0.00005, i.e. <= +0.0000 at 4dp; lower/negative dNLL is better)",
     )
     f.add_argument(
         "--repeats",
