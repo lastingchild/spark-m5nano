@@ -176,6 +176,14 @@ def _validate_apply_chat_template_args(
 
 
 def validate_request_params(request: "ChatCompletionRequest"):
+    if request.chat_template_kwargs is not None:
+        kwargs = dict(request.chat_template_kwargs)
+        if "enable_thinking" in kwargs:
+            enable_thinking = kwargs.pop("enable_thinking")
+            if enable_thinking is False and request.reasoning_effort is None:
+                request.reasoning_effort = ReasoningEffort.none.value
+            request.chat_template_kwargs = kwargs or None
+
     if request.chat_template is not None or request.chat_template_kwargs is not None:
         raise VLLMValidationError(
             "chat_template is not supported for Mistral tokenizers.",
