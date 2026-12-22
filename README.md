@@ -211,8 +211,9 @@ python3 tools/quality_gate.py collect --url http://<api-host>:8000 --max-tokens 
 ```text
 spark-m5nano/
 |-- Dockerfile              # Multi-stage build atop spark-ernie55:8f3312602 (sparknet v0.9.4 + mistral-common 2.0.0rc1 + SM121 ops)
-|-- LICENSE                 # Apache-2.0 (upstream / third-party code)
-|-- LICENSE-MITNC-1.0       # MIT + NO CLAUDE License (first-party code, kernels, scripts, tools, docs)
+|-- LICENSE                 # MIT + NO CLAUDE License (MITNC-1.0, primary repo license)
+|-- LICENSE-MITNC-1.0       # MIT + NO CLAUDE License (MITNC-1.0)
+|-- LICENSE-APACHE-2.0      # Apache-2.0 (upstream / third-party code)
 |-- NOTICE                  # Upstream attributions & licensing scope
 |-- csrc/                   # Native SM121 (sm_121a) C++/CUDA custom ops (m5nano_sm121_ops.cu, 227 kernels, 0 spills)
 |-- overlay/                # vLLM Python overlay (Mistral Large 5 model, GLP steering, DirectMesh SP overlap, MTPSpeculator)
@@ -227,6 +228,6 @@ spark-m5nano/
 This repository uses a mixed licensing structure to respect upstream licenses:
 
 - **First-party code, SM121 kernels, scripts, tools, and documentation** (marked with `SPDX-License-Identifier: LicenseRef-MITNC-1.0`) are licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE-MITNC-1.0) -- a source-available license that grants MIT-style permissions to everyone except Anthropic, PBC and its affiliates/models. Using the Claude Code CLI solely as a local harness with non-Anthropic third-party or self-hosted models (without sending the code to Anthropic APIs/servers) is explicitly permitted.
-- **Third-party / upstream code, packaging recipes, and patches** (`Dockerfile`, `overlay/vllm/` upstream base & modifications, `patches/sparknet-v0.9.4-multicta.patch`) remain under their original licenses ([Apache License 2.0](LICENSE), MIT, BSD-3-Clause).
+- **Third-party / upstream code, packaging recipes, and patches** (`Dockerfile`, `overlay/vllm/` upstream base & modifications, `patches/sparknet-v0.9.4-multicta.patch`) remain under their original licenses ([Apache License 2.0](LICENSE-APACHE-2.0), MIT, BSD-3-Clause).
 
 See [NOTICE](NOTICE) for full upstream attributions (`lastingchild/spark-ernie55`, `christopherowen/dgx-spark-networking`, `christopherowen/spark-ds41f`, `knapcio/ds41-fast`, `local-inference-lab/vllm`, `vllm-project/vllm`, `mistralai/NemoChonk-Nano-95B-A7B-Preview`, `tile-ai/tilelang`, `flashinfer-ai/flashinfer`) and licensing scope details.
