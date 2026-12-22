@@ -170,8 +170,9 @@ def collect(
             "max_tokens": max_tokens,
             "logprobs": True,
             "top_logprobs": active_top_k,
-            "chat_template_kwargs": {"reasoning_effort": reasoning_effort},
         }
+        if reasoning_effort and reasoning_effort != "default":
+            payload["reasoning_effort"] = reasoning_effort
         try:
             resp = _post_chat_completion(url, payload)
         except urllib.error.HTTPError as exc:
@@ -327,7 +328,7 @@ def compute_step_dist_metrics(
     """Compute bounded normalized TVD, JSD, sqrt(JSD), Top-1 Flip, and Top-1 Probability Regret.
 
     Constructs strictly normalized probability distributions (P_tilde, Q_tilde)
-    over S = (S_b union S_o) plus a single remainder bucket REST = V \ S, bounded
+    over S = (S_b union S_o) plus a single remainder bucket REST = V \\ S, bounded
     by each distribution's rank-K ceiling and unallocated tail mass.
 
     Guarantees:

@@ -76,6 +76,15 @@
       "delta_vs_vanilla_vllm_overall": -0.000283,
       "repeatability_max_chunk_diff": 0.000000
     },
+    "wave6f_tp1_fast_turbo": {
+      "kv_cache_dtype": "fp8_ds_mla",
+      "short_mean_nll": 1.455397,
+      "long_32k_mean_nll": 0.648066,
+      "overall_mean_nll": 0.998083,
+      "delta_vs_vanilla_vllm_short": 0.003051,
+      "delta_vs_vanilla_vllm_long_32k": 0.001129,
+      "delta_vs_vanilla_vllm_overall": 0.001962
+    },
     "wave6a_tp1_fast_mxfp8": {
       "kv_cache_dtype": "fp8_ds_mla",
       "short_mean_nll": 1.456565,

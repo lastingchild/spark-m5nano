@@ -58,3 +58,15 @@
 - **TP=1 Fast Prefill**: `4K 4,145.5` (`0.980s`), `8K 4,464.5` (`1.828s`), `16K 4,325.4` (`3.783s`), `32K 4,178.0` (`7.835s`), `64K 3,974.1` (`16.484s`), `128K 3,608.8 tok/s` (`36.310s`).
 - **TP=1 Lossless Decode (`C=1 / C=4 agg / C=8 agg`)**: `structured 69.9 / 205.8 / 365.2`, `code 52.6 / 133.7 / 217.9`, `prose 32.3 / 67.6 / 118.7 tok/s`.
 - **TP=1 Fast Decode (`C=1 / C=4 agg / C=8 agg`)**: `structured 82.5 / 241.8 / 402.2`, `code 61.4 / 140.0 / 233.1`, `prose 38.9 / 87.8 / 130.8 tok/s`.
+
+## 4. Wave 6F (`PROFILE=fast` Near-Lossless Turbo, `300` Kernels `0` Spills) & Mixed Co-Serving Stress Test
+- **`PROFILE=lossless`**: 100% untouched (`dNLL = -0.000045`, `repeatability = 0.000000`).
+- **`PROFILE=fast` upgrades**: Fast prefill separation (`OZAKI2=0`, `SPARSE_MQA_FP8_QK=1`, `ROUTER_ORDER=0`, `SPARSE_PREFILL_MAX_ROWS=8`), fused `W8A16` MXFP8 small-M decode kernels, 9-phase row-scaled MXFP8 target `lm_head` (`-743 MiB` @ TP=1 / `-371.5 MiB`/rank @ TP=2), and L2-MSE optimal `UE8M0` loader.
+- **Verification**: `7/7` `verify_wave6f_gpu_parity.py` PASS; TP=1 Fast `fidelity` improved to `overall = 0.998083` (`dNLL = +0.001962`, `short = +0.003051`); TP=2 Fast `quality_gate` vs TP=2 Lossless improved to `KL(mean/p50/p95) = 0.00415 / 0.00001 / 0.02304`, `TVD = 1.59% / 0.005%`, `sqrt_JSD = 0.01679`, `loops = 0/10`.
+- **TP=2 Fast (`sparkDash`)**:
+  - Prefill: `4K 6,747.4` (`0.602s`), `8K 7,745.4` (`1.054s`), `16K 7,804.0` (`2.096s`), `32K 6,980.7` (`4.689s`), `64K 6,386.4` (`10.258s`), `128K 5,789.1 tok/s` (`22.635s`).
+  - Decode (`C=1 / C=4 agg / C=8 agg`): `structured 159.8 / 454.6 / 792.8`, `code 116.6 / 285.4 / 430.5`, `prose 73.0 / 149.6 / 239.0 tok/s`.
+- **TP=1 Fast (`sparkDash`)**:
+  - Prefill: `4K 4,454.0` (`0.912s`), `8K 4,429.1` (`1.843s`), `16K 4,496.2` (`3.639s`), `32K 4,441.5` (`7.370s`), `64K 4,234.3` (`15.471s`), `128K 3,826.5 tok/s` (`34.245s`).
+  - Decode (`C=1 / C=4 agg / C=8 agg`): `structured 89.4 / 242.1 / 434.9`, `code 67.1 / 163.9 / 236.4`, `prose 41.5 / 86.6 / 134.4 tok/s`.
+- **Mixed Co-Serving Stress (`tools/stress_mixed_coserving.py --require-weightless --waves 2`)**: **16/16 streams PASS** (`2x C=8` waves mixing `base + weightless`, `thinking ON (low/high) + OFF`, `3.3K/8.8K SP-prefill + short decode`, `T=0/1.0`), pre/post stock canary **100% exact match**, `/health` OK.
