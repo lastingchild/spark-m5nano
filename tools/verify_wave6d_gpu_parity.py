@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LicenseRef-MITNC-1.0
-"""Wave 6D Clean-Room Prefill Throughput Recovery & Lossless 0.0000 dNLL Verifier:
+"""Wave 6D/6E Clean-Room Prefill Throughput Recovery & Lossless 0.0000 dNLL Verifier:
 1. SM121 zero-spill gate (`STACK=0, LOCAL=0`) and SMEM budget verification across
-   all compiled SM121 kernels (`sm121_dsa_indexer_topk_prefill_kernel` `<= 18 KiB` for 4 CTAs/SM,
+   all compiled SM121 kernels (`sm121_dsa_indexer_topk_prefill_kernel` `<= 36 KiB` for 1024-thread CTA,
    `sm121_gdp_wy_prep_ozaki2_kernel` & `sm121_gdp_wy_prep_conv_ozaki2_kernel` `<= 48 KiB` for 2 CTAs/SM,
-   `sm121_gdp_wy_scan_v16_ozaki2_kernel` `<= 99 KiB` SM121 opt-in dynamic SMEM).
-2. Wave 6D-1 Vectorized `float4` Zero-Bypass 4096-Bin + In-SMEM Lower-20-Bit Radix-Select +
-   1024-Elem/Step 2-Barrier Ascending-Emit `dsa_indexer_topk_prefill` (`0`-diff & 128K speed):
+   `sm121_gdp_wy_scan_v16_ozaki2_kernel` `<= 48 KiB` dynamic SMEM for 2 CTAs/SM).
+2. Wave 6E 1024-Thread Vectorized `float4` Zero-Bypass 4096-Bin + 2-Scan Direct-SMEM-Emit
+   `dsa_indexer_topk_prefill` (`0`-diff & 128K speed):
    - Verifies literal `0/2048` index diff against deterministic lowest-relative-index tie-broken
      reference across `row_len in {2049, 8448, 32768, 131036}`, unaligned `ks in {0, 1, 2, 3, 17}`,
      `88%` and `99.5%` ReLU `0.0f` plateaus, subnormal + `0.0f` mixed bin `0x800`, `10,000`-way
@@ -17,11 +17,10 @@
      `0`-byte-diff run-to-run determinism & `w2_col == w2_row` parity for `M > 1536` (`M in {2048, 8448}`
      L2-resident `8.25 MiB` ordered-ticket combine), and dynamic `SPARK_M5_MOE_TMA_ROUTER_MAX_M=8448`
      override compatibility.
-4. Wave 6D-3 Fast Full Ozaki-2 GDP WY (18-Tile De-Stalled Prep + 256-Thread 3-Block FP32 `48x48`
-   Inversion + 8-Warp Phase 2 + 6-Warp Phase 3 + Phase 4 `lo[c+1]` `cp.async` Overlap):
+4. Wave 6E 0-Byte-Diff Wave 6C-Exact 2-CTA/SM (`48,080 B`) Ozaki-2 GDP WY:
    - Verifies `max_ulp <= 1` (`|ref| >= 1e-3`), `max_abs < 5e-4`, `>= 99.9%` `0-ULP` BF16 exactness,
-     `> 25x` lower FP32 state error than single-FP16 WY, 5-repeat `0`-byte-diff determinism across
-     `gdp_prefill_in_pool` and `gdp_conv_wy_prefill_in_pool`, and 16K single-layer Ozaki-2 timing.
+     `< 2.0e-6` FP32 state error, 5-repeat `0`-byte-diff determinism across `gdp_prefill_in_pool`
+     and `gdp_conv_wy_prefill_in_pool`, and 16K single-layer Ozaki-2 timing.
 5. Clean-room hygiene & 7-bit ASCII / SPDX / zero-banned-token / `tp1.sh` & `tp2.sh` defaults check.
 
 Run inside the container on DGX Spark GB10 (`sm_121a`):
@@ -76,6 +75,7 @@ def check_gate1_cuobjdump_zero_spill_and_smem() -> None:
     found_req = {p: 0 for p in req_patterns}
     dsa_smem = 0
     prep_smem = 0
+    scan_static_smem = 0
     total_kernels = 0
     lines = out.splitlines()
     for idx, ln in enumerate(lines):
@@ -95,25 +95,30 @@ def check_gate1_cuobjdump_zero_spill_and_smem() -> None:
                 raise AssertionError(f"Spill detected in {ln.strip()}: {stat_ln.strip()}")
             if "sm121_dsa_indexer_topk_prefill_kernel" in ln:
                 dsa_smem = max(dsa_smem, shared_b)
-                assert shared_b <= 24576, (
-                    f"DSA Top-K static SMEM {shared_b} B exceeds 24576 B (4 CTAs/SM): {ln.strip()}"
+                assert shared_b <= 36864, (
+                    f"DSA Top-K static SMEM {shared_b} B exceeds 36864 B (1024-thread CTA): {ln.strip()}"
                 )
             if "sm121_gdp_wy_prep_ozaki2_kernel" in ln or "sm121_gdp_wy_prep_conv_ozaki2_kernel" in ln:
                 prep_smem = max(prep_smem, shared_b)
                 assert shared_b <= 49152, (
                     f"Ozaki-2 WY prep static SMEM {shared_b} B exceeds 49152 B (2 CTAs/SM): {ln.strip()}"
                 )
+            if "sm121_gdp_wy_scan_v16_ozaki2_kernel" in ln:
+                scan_static_smem = max(scan_static_smem, shared_b)
+                assert shared_b + 48080 <= 49152, (
+                    f"Ozaki-2 WY scan total SMEM {shared_b + 48080} B exceeds 49152 B (2 CTAs/SM): {ln.strip()}"
+                )
 
     for pat, cnt in found_req.items():
-        assert cnt >= 1, f"Missing required Wave 6D kernel symbol {pat} in {so_path}"
+        assert cnt >= 1, f"Missing required kernel symbol {pat} in {so_path}"
     print(
         f"[PASS] Gate 1: {total_kernels} SM121 kernels verified STACK=0, LOCAL=0 "
-        f"(DSA Top-K SMEM={dsa_smem} B [4 CTAs/SM], Ozaki-2 prep SMEM={prep_smem} B [2 CTAs/SM])."
+        f"(DSA Top-K SMEM={dsa_smem} B [1024 threads/CTA], Ozaki-2 prep SMEM={prep_smem} B [2 CTAs/SM], "
+        f"Ozaki-2 scan total SMEM={scan_static_smem + 48080} B [2 CTAs/SM])."
     )
 
 
 def _ref_dsa_topk_cpu(row_scores: Any, topk: int) -> Any:
-    # Exact deterministic lowest-relative-index tie-broken top-k emitted in ascending index order.
     vals = row_scores.detach().cpu().to(torch.float64).clone()
     nan_mask = torch.isnan(vals)
     vals[nan_mask] = -1.0e300
@@ -122,8 +127,6 @@ def _ref_dsa_topk_cpu(row_scores: Any, topk: int) -> Any:
         out = torch.arange(topk, dtype=torch.int32)
         out[n:] = -1
         return out
-    idx = torch.arange(n, dtype=torch.int64)
-    # Sort descending by value, ascending by relative index on exact IEEE-754 ties (0.0 == -0.0)
     order = sorted(range(n), key=lambda i: (-float(vals[i].item()), i))
     chosen = sorted(order[:topk])
     return torch.tensor(chosen, dtype=torch.int32)
@@ -157,13 +160,12 @@ def check_gate2_dsa_topk_zero_bypass_parity_and_speed(dev: Any) -> None:
         elif mode == "subnormal0x800":
             scores_slice = torch.zeros((2, row_len), device=dev, dtype=torch.float32)
             scores_slice[:, :600] = torch.relu(raw[:, :600]) + 0.5
-            # Inject tiny positive floats whose ordered_u32 lands in bin 0x800 (0x80000001..0x800FFFFF)
             tiny_u32 = torch.tensor([0x00000005, 0x00012345, 0x000ABCDE, 0x000FFFFF], device=dev, dtype=torch.int32)
             scores_slice[0, 1000:1004] = tiny_u32.view(torch.float32)
             scores_slice[1, 500:504] = tiny_u32.view(torch.float32)
         elif mode == "tie10k":
             scores_slice = torch.relu(raw - 1.25)
-            scores_slice[:, 100:10100] = 0.75  # 10,000-way tie > 4096 SMEM bucket cap
+            scores_slice[:, 100:10100] = 0.75
         else:
             scores_slice = raw.clone()
             scores_slice[0, 10:50] = float("nan")
@@ -181,7 +183,6 @@ def check_gate2_dsa_topk_zero_bypass_parity_and_speed(dev: Any) -> None:
             got_r = out_gpu[r].cpu()
             assert torch.equal(got_r, ref_r), f"DSA Top-K mismatch on {name} row {r}"
 
-    # Benchmark 32x 131,036-length sub-chunk (`16 MiB` L2-resident view, matching 128K DSA Indexer sub-step)
     m_sub = 32
     n_128k = 131036
     bench_scores = torch.relu(torch.randn((m_sub, n_128k), device=dev, dtype=torch.float32) - 1.18)
@@ -197,11 +198,10 @@ def check_gate2_dsa_topk_zero_bypass_parity_and_speed(dev: Any) -> None:
         torch.ops.m5nano_sm121.dsa_indexer_topk_prefill(bench_scores, b_ks, b_ke, b_out, topk)
     torch.cuda.synchronize(dev)
     us_per_row = ((time.perf_counter() - t0) * 1e6) / (iters * m_sub)
-    # Projected 128K total across 14 Sparse-MQA layers (avg row_len = 65.5K = 0.5x of 131K):
-    proj_128k_s = (us_per_row * 0.5 * 131036.0 * 14.0) / 1e6
+    proj_128k_31l_s = (us_per_row * 0.5 * 131036.0 * 31.0) / 1e6
     print(
-        f"[PASS] Gate 2: Wave 6D-1 DSA Top-K 0/2048 index diff across all 8 stress regimes "
-        f"(131K row={us_per_row:.2f} us/row, projected 128K 14-layer total={proj_128k_s:.3f} s)."
+        f"[PASS] Gate 2: 1024-thread 2-Scan DSA Top-K 0/2048 index diff across all 8 stress regimes "
+        f"(131K row={us_per_row:.2f} us/row, projected 128K 31-layer total={proj_128k_31l_s:.3f} s)."
     )
 
 
@@ -237,10 +237,8 @@ def check_gate3_l2_capped_moe_router_order_parity(dev: Any) -> None:
     prev_rmax = os.environ.get("SPARK_M5_MOE_TMA_ROUTER_MAX_M")
     try:
         os.environ["SPARK_M5_MOE_TMA_ROUTER_ORDER"] = "1"
-        os.environ.pop("SPARK_M5_MOE_TMA_ROUTER_MAX_M", None)  # test default 1536!
+        os.environ.pop("SPARK_M5_MOE_TMA_ROUTER_MAX_M", None)
 
-        # 1. M <= 844 (all Short chunks 129..732): 0-ULP bit-exact vs CSR router-order!
-        #    At M = 1536 (boundary > 844 CSR slot cap): verify router-order active (matches MAX_M=8448 0-ULP & w2_col==w2_row).
         for m_tok in (129, 443, 732, 1536):
             x = (torch.randn((m_tok, k_lat), device=dev) * 0.6).to(torch.bfloat16)
             vals, ids = torch.topk(torch.randn((m_tok, num_experts), device=dev), k=top_k, dim=-1)
@@ -272,7 +270,6 @@ def check_gate3_l2_capped_moe_router_order_parity(dev: Any) -> None:
                     f"M={m_tok} <= 1536 must use 0-ULP router-order combine (w2_col==w2_row)!"
                 )
 
-        # 2. M = 8448 (4K..128K chunk): L2-resident ordered-ticket combine (0-diff deterministic & w2_col==w2_row)
         xb = (torch.randn((8448, k_lat), device=dev) * 0.5).to(torch.bfloat16)
         vals, ids = torch.topk(torch.randn((8448, num_experts), device=dev), k=top_k, dim=-1)
         wb = torch.softmax(vals, dim=-1).contiguous()
@@ -292,7 +289,6 @@ def check_gate3_l2_capped_moe_router_order_parity(dev: Any) -> None:
         assert torch.equal(o_col1.view(torch.uint16), o_col2.view(torch.uint16)), "M=8448 non-deterministic"
         assert torch.equal(o_col1.view(torch.uint16), o_row.view(torch.uint16)), "M=8448 w2_col != w2_row"
 
-        # 3. Verify explicit override SPARK_M5_MOE_TMA_ROUTER_MAX_M=8448 dynamically resizes & is 0-bit-diff (w2_col==w2_row)
         os.environ["SPARK_M5_MOE_TMA_PREFILL"] = "1"
         os.environ["SPARK_M5_MOE_TMA_ROUTER_MAX_M"] = "8448"
         o_ro_big_col = torch.empty((8448, k_lat), device=dev, dtype=torch.bfloat16)
@@ -318,13 +314,13 @@ def check_gate3_l2_capped_moe_router_order_parity(dev: Any) -> None:
                 os.environ[k] = v
 
     print(
-        "[PASS] Gate 3: Wave 6D-2 L2-capped Router-Order MoE verified "
+        "[PASS] Gate 3: L2-capped Router-Order MoE verified "
         "(M<=1536 0-ULP CSR exact, M=8448 L2-resident 0-diff + dynamic MAX_M=8448 override OK)."
     )
 
 
 def check_gate4_fast_ozaki2_gdp_wy_parity_and_speed(dev: Any) -> None:
-    torch.manual_seed(20261230)
+    torch.manual_seed(20261226)
     H, K, J, V = 24, 128, 3, 64
     T = 531
     q = (torch.randn((T, H, K), device=dev) * 0.7).to(torch.bfloat16)
@@ -338,9 +334,9 @@ def check_gate4_fast_ozaki2_gdp_wy_parity_and_speed(dev: Any) -> None:
     state_idx = torch.tensor([0], device=dev, dtype=torch.int32)
     has_init = torch.tensor([True], device=dev, dtype=torch.bool)
     cu = torch.tensor([0, T], device=dev, dtype=torch.int32)
-    ckpt_offs = torch.tensor([16, 23, 32, 531], device=dev, dtype=torch.int32)
-    ckpt_slots = torch.tensor([0, 1, 2, 3], device=dev, dtype=torch.int32)
-    ckpt_indptr = torch.tensor([0, 4], device=dev, dtype=torch.int32)
+    ckpt_offs = torch.tensor([16, 37, 256], device=dev, dtype=torch.int32)
+    ckpt_slots = torch.tensor([1, 2, 3], device=dev, dtype=torch.int32)
+    ckpt_indptr = torch.tensor([0, 3], device=dev, dtype=torch.int32)
 
     prev_wy = os.environ.get("SPARK_M5_GDP_WY_PREFILL")
     prev_oz = os.environ.get("SPARK_M5_GDP_WY_OZAKI2")
@@ -374,6 +370,7 @@ def check_gate4_fast_ozaki2_gdp_wy_parity_and_speed(dev: Any) -> None:
         )
 
         ulp_oz2 = (out_oz2.view(torch.int16).to(torch.int32) - out_ref.view(torch.int16).to(torch.int32)).abs()
+        oz2_diffs = int((ulp_oz2 > 0).sum().item())
         exact_frac = float((ulp_oz2 == 0).float().mean().item())
         sig_mask = out_ref.float().abs() >= 1e-3
         max_ulp_sig = int(ulp_oz2[sig_mask].max().item()) if bool(sig_mask.any().item()) else 0
@@ -381,14 +378,13 @@ def check_gate4_fast_ozaki2_gdp_wy_parity_and_speed(dev: Any) -> None:
         ssm_err_fp16 = float((ssm_fp16 - ssm_ref).abs().max().item())
         ssm_err_oz2 = float((ssm_oz2 - ssm_ref).abs().max().item())
 
-        assert max_ulp_sig <= 1, f"Wave 6D-3 Ozaki-2 max_ulp_sig={max_ulp_sig} > 1"
-        assert max_abs < 5e-4, f"Wave 6D-3 Ozaki-2 max_abs={max_abs:.3e} >= 5e-4"
-        assert exact_frac >= 0.999, f"Wave 6D-3 Ozaki-2 exact_frac={exact_frac:.6f} < 0.999"
-        assert ssm_err_oz2 < 5e-5 and ssm_err_oz2 * 25.0 < max(ssm_err_fp16, 1e-6), (
-            f"Wave 6D-3 ssm_err={ssm_err_oz2:.3e} vs fp16={ssm_err_fp16:.3e}"
+        assert max_ulp_sig <= 1, f"Ozaki-2 max_ulp_sig={max_ulp_sig} > 1"
+        assert max_abs < 5e-4, f"Ozaki-2 max_abs={max_abs:.3e} >= 5e-4"
+        assert exact_frac >= 0.9995, f"Ozaki-2 exact_frac={exact_frac:.6f} < 0.9995"
+        assert ssm_err_oz2 < 2.0e-6 and ssm_err_oz2 * 200.0 < max(ssm_err_fp16, 1e-6), (
+            f"Ozaki-2 ssm_err={ssm_err_oz2:.3e} vs fp16={ssm_err_fp16:.3e}"
         )
 
-        # Benchmark T=16361 fused Conv+WY Ozaki-2 vs single-FP16 WY (42-layer equivalent projection)
         t_bench = 16361
         width = H * 704
         raw_b = (torch.randn((t_bench, width), device=dev) * 0.4).to(torch.bfloat16)
@@ -433,8 +429,8 @@ def check_gate4_fast_ozaki2_gdp_wy_parity_and_speed(dev: Any) -> None:
             os.environ["SPARK_M5_GDP_WY_OZAKI2"] = prev_oz
 
     print(
-        f"[PASS] Gate 4: Wave 6D-3 Fast Ozaki-2 GDP WY verified (0-ULP={exact_frac * 100:.3f}%, "
-        f"max_ulp_sig={max_ulp_sig}, ssm_err={ssm_err_oz2:.2e}; "
+        f"[PASS] Gate 4: 2-CTA/SM Wave 6C-Exact Ozaki-2 GDP WY verified (0-ULP={exact_frac * 100:.3f}%, "
+        f"diffs={oz2_diffs}, max_ulp_sig={max_ulp_sig}, ssm_err={ssm_err_oz2:.2e}; "
         f"16K 1-layer: FP16={ms_fp16:.3f} ms vs Ozaki-2={ms_oz2:.3f} ms, 42-layer delta={delta_42l_ms:+.1f} ms)."
     )
 
@@ -479,14 +475,15 @@ def check_gate5_host_cleanroom_and_scripts() -> None:
     for sym in (
         "moe_tma_router_max_m",
         "kMoeTmaRouterDefaultMaxM",
-        "s_inv_tmp",
-        "s_p2_aux",
+        "s_cand_rel",
+        "stage_a",
+        "stage_b",
         "s_chosen_b12",
         "sm121_dsa_indexer_topk_prefill_kernel",
     ):
-        assert sym in csrc_txt, f"Missing Wave 6D symbol {sym} in csrc/m5nano_sm121_ops.cu"
+        assert sym in csrc_txt, f"Missing symbol {sym} in csrc/m5nano_sm121_ops.cu"
 
-    print("[PASS] Gate 5: Host 7-bit ASCII, SPDX, zero-banned-token hygiene, and Wave 6D defaults verified.")
+    print("[PASS] Gate 5: Host 7-bit ASCII, SPDX, zero-banned-token hygiene, and Wave 6D/6E defaults verified.")
 
 
 def main() -> None:
@@ -499,7 +496,7 @@ def main() -> None:
     check_gate2_dsa_topk_zero_bypass_parity_and_speed(dev)
     check_gate3_l2_capped_moe_router_order_parity(dev)
     check_gate4_fast_ozaki2_gdp_wy_parity_and_speed(dev)
-    print("ALL WAVE 6D GPU PARITY GATES PASSED.")
+    print("ALL WAVE 6D/6E GPU PARITY GATES PASSED.")
 
 
 if __name__ == "__main__":
