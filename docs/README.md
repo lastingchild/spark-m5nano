@@ -8,6 +8,8 @@ All development records for this engine (Docker runtime, native SM121 CUDA kerne
 | [kernel-map.md](kernel-map.md) | Kernels running per block in prefill & decode, source files, and measured GB10 SM121 impact |
 | [rejected.md](rejected.md) | Tried-and-rejected attempts with measured GB10 numbers, reasons, and lossless verification criteria |
 | [overlay.md](overlay.md) | Native SM121 C++/CUDA library (`csrc/m5nano_sm121_ops.cu`) and vLLM Python overlay (`overlay/vllm/`) breakdown |
+| [lossless-standard.md](lossless-standard.md) | `PROFILE=lossless` contract, teacher-forced Prompt NLL gate (`dNLL = 0.0000` vs upstream vLLM), and `PROFILE=fast` separation |
+| [nll_reference.json](nll_reference.json) | Frozen upstream vLLM (`fp8_ds_mla`) and SparkModelBench (`bf16` KV) teacher-forced Prompt NLL reference values |
 | [sessions/](sessions/) | Session logs `YYYY-MM-DD-<topic>.md` — one per session |
 
 ## Documentation Rules
