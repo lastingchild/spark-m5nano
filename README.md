@@ -4,12 +4,11 @@ Standalone vLLM + native SM121 CUDA runtime for serving **`mistralai/NemoChonk-N
 
 ## Highlights
 
-- **vLLM V1 + Native SM121 (`sm_121a`) CUDA Ops (`238` kernels, `0` spills) + SparkNet `v0.9.4` DirectMesh**: dual 200GbE ConnectX-7 RoCEv2 (`TP=2`) & single-node (`TP=1`) support on DGX Spark GB10.
-- **Native `1M` Context + Coexistence-Safe `24 GiB` KV Pool Cap**: `BLOCK_SIZE=256`, `fp8_ds_mla` KV cache (`3.30x` @ TP2 / `3.00x` @ TP1), automatic `0.89` coexistence fallback + `memguard`.
-- **Clean-Room 0-ULP ReLU^2-Sparse MoE `w2_col` + 2D Hardware TMA `128x256` MoE + 3-Band DirectMesh RS**: `0 B` extra VRAM load-time repack, zero-neuron skip, and all-40-block zero-copy P2P overlap.
-- **Zero-SMEM Fused Prefill Epilogues & Register-Resident Hybrid Attention**: fused GDP `o_norm`, `clamped_relu2`, Conv1d+WY prefill, direct-FP8 Sparse-MQA (`cp.async.ca` LRU), and `BM=64` sharded 4-head DSA indexer.
-- **Lossless Speculative Decoding (`PROFILE=lossless`) & Opt-In `MXFP8` Trunk (`PROFILE=fast`)**: `dNLL = 0.0000` vs upstream vLLM (`docs/lossless-standard.md`), 2-stage 0-ULP target screen, `Q2` MTP draft head + `K=1..5` adaptive depth, `T>0` stochastic MTP + `SafePrefixTopP`, and `CopyDrafter`.
-- **GLP Weightless Co-Serving (`spark-ds41f` / `vllm.weightless`)**: serve stock (0-ULP lossless) and GLP-steered aliases simultaneously from one engine with `0 B` extra weights and isolated KV prefix-cache hashes.
+| Area | Details |
+| --- | --- |
+| **1M Context & KV Cap** | Native `1M` context + coexistence-safe `24 GiB` KV pool cap: `BLOCK_SIZE=256`, `fp8_ds_mla` KV cache (`3.30x` @ TP2 / `3.00x` @ TP1), automatic `0.89` coexistence fallback + `memguard`. |
+| **Lossless Speculative & Fast Profile** | Lossless speculative decoding (`PROFILE=lossless`) & opt-in `MXFP8` trunk (`PROFILE=fast`): `dNLL = 0.0000` vs upstream vLLM (`docs/lossless-standard.md`), 2-stage 0-ULP target screen, `Q2` MTP draft head + `K=1..5` adaptive depth, `T>0` stochastic MTP + `SafePrefixTopP`, and `CopyDrafter`. |
+| **GLP Weightless Co-Serving** | `spark-ds41f` / `vllm.weightless`: serve stock (0-ULP lossless) and GLP-steered aliases simultaneously from one engine with `0 B` extra weights and isolated KV prefix-cache hashes. |
 
 ## Verified Release Benchmarks (`8f3312602-m5nano`, Wave 5D + GLP, `2026-12-21`)
 

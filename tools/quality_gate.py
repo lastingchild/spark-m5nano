@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LicenseRef-MITNC-1.0
-"""Quantitative quality gate for Mistral 5 Nano (greedy text + logprobs + bounded KL/PPL diff).
+"""Quantitative quality gate for Mistral 5 Nano (greedy text + logprobs + bounded KL/PPL diff + teacher-forced Prompt NLL).
 
 Usage:
   python3 quality_gate.py collect --url http://127.0.0.1:8000 --out opt.json
   python3 quality_gate.py compare base.json opt.json
   python3 quality_gate.py --compare base.json --url http://127.0.0.1:8000 --out opt.json
+  python3 quality_gate.py fidelity --url http://127.0.0.1:8000 --corpus /tmp/sparkmodelbench/fidelity_corpus.json
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
+import os
 import re
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -29,6 +33,8 @@ from bench_sparkdash_protocol import (
 )
 
 DEFAULT_TOP_LOGPROBS = 20
+DEFAULT_NLL_REFERENCE = Path(__file__).resolve().parent.parent / "docs" / "nll_reference.json"
+DEFAULT_FIDELITY_MAX_DNLL = 0.00005  # rounds to 0.0000 at 4 decimal places
 
 PROMPTS = [
     ("ko_short_1", "한국 부가가치세 간이과세자와 일반과세자의 핵심 차이 3가지를 간단히 정리해줘."),
@@ -363,6 +369,211 @@ def compare(base_path: str, opt_path: str) -> None:
     )
 
 
+def _post_completion(url: str, payload: dict, timeout: int = 900) -> dict:
+    body = json.dumps(payload).encode()
+    req = urllib.request.Request(
+        f"{url.rstrip('/')}/v1/completions",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+
+def _resolve_fidelity_corpus(corpus_path: str | None) -> Path:
+    candidates: list[Path] = []
+    if corpus_path:
+        candidates.append(Path(corpus_path))
+    env_corpus = os.environ.get("SPARKMODELBENCH_FIDELITY_CORPUS")
+    if env_corpus:
+        candidates.append(Path(env_corpus))
+    env_dir = os.environ.get("SPARKMODELBENCH_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir) / "fidelity_corpus.json")
+    candidates.append(Path("/tmp/sparkmodelbench/fidelity_corpus.json"))
+    for p in candidates:
+        if p.is_file():
+            return p
+    raise FileNotFoundError(
+        "Could not locate sparkmodelbench fidelity_corpus.json. "
+        "Pass --corpus /path/to/fidelity_corpus.json or set SPARKMODELBENCH_DIR."
+    )
+
+
+def _score_fidelity_once(
+    url: str,
+    model: str,
+    corpus_file: Path,
+    timeout: int = 900,
+) -> dict:
+    raw_bytes = corpus_file.read_bytes()
+    corpus_sha = hashlib.sha256(raw_bytes).hexdigest()
+    corpus = json.loads(raw_bytes.decode("utf-8"))
+    skip_tokens = int(corpus.get("skip_tokens", 32))
+
+    short_rows: list[dict] = []
+    long_rows: list[dict] = []
+    all_rows: list[dict] = []
+
+    items = list(corpus.get("short", []))
+    long_item = corpus.get("long_32k")
+    if isinstance(long_item, dict):
+        items.append(long_item)
+    elif isinstance(long_item, list):
+        items.extend(long_item)
+
+    for idx, item in enumerate(items):
+        text = item["text"]
+        bucket = item.get("bucket") or ("long_32k" if idx >= len(corpus.get("short", [])) else "short")
+        t0 = time.monotonic()
+        resp = _post_completion(
+            url,
+            {
+                "model": model,
+                "prompt": text,
+                "max_tokens": 1,
+                "temperature": 0,
+                "echo": True,
+                "logprobs": 1,
+            },
+            timeout=timeout,
+        )
+        elapsed = time.monotonic() - t0
+        choice = resp["choices"][0]
+        raw_lps = (choice.get("logprobs") or {}).get("token_logprobs") or []
+        prompt_tokens = int((resp.get("usage") or {}).get("prompt_tokens") or max(len(raw_lps) - 1, 0))
+        prompt_lps = raw_lps[:prompt_tokens] if len(raw_lps) >= prompt_tokens else raw_lps[:-1]
+        tail = prompt_lps[skip_tokens:]
+
+        nll_sum = 0.0
+        scored = 0
+        non_finite = 0
+        for val in tail:
+            if val is None:
+                continue
+            if not isinstance(val, (int, float)) or not math.isfinite(val) or val > 0.01:
+                non_finite += 1
+                continue
+            nll_sum += -min(0.0, float(val))
+            scored += 1
+
+        mean_nll = nll_sum / max(scored, 1)
+        row = {
+            "id": item.get("id", f"chunk_{idx}"),
+            "bucket": bucket,
+            "prompt_tokens": prompt_tokens,
+            "scored_tokens": scored,
+            "nll_sum": round(nll_sum, 6),
+            "mean_nll": round(mean_nll, 6),
+            "ppl": round(math.exp(min(mean_nll, 50.0)), 4),
+            "non_finite": non_finite,
+            "wall_s": round(elapsed, 3),
+        }
+        all_rows.append(row)
+        if bucket == "long_32k":
+            long_rows.append(row)
+        else:
+            short_rows.append(row)
+
+    def _agg(rows: list[dict]) -> dict:
+        scored = sum(r["scored_tokens"] for r in rows)
+        nll_sum = sum(r["nll_sum"] for r in rows)
+        non_finite = sum(r["non_finite"] for r in rows)
+        wall_s = sum(r["wall_s"] for r in rows)
+        mean_nll = nll_sum / max(scored, 1)
+        return {
+            "chunks": len(rows),
+            "scored_tokens": scored,
+            "mean_nll": round(mean_nll, 6),
+            "ppl": round(math.exp(min(mean_nll, 50.0)), 4),
+            "non_finite": non_finite,
+            "wall_s": round(wall_s, 2),
+        }
+
+    return {
+        "corpus_sha256": corpus_sha,
+        "skip_tokens": skip_tokens,
+        "short": _agg(short_rows),
+        "long_32k": _agg(long_rows),
+        "overall": _agg(all_rows),
+        "chunks": all_rows,
+    }
+
+
+def fidelity_gate(
+    url: str,
+    model: str,
+    reference_path: str | Path = DEFAULT_NLL_REFERENCE,
+    reference_key: str = "vanilla_vllm_fp8_kv",
+    corpus_path: str | None = None,
+    max_dnll: float = DEFAULT_FIDELITY_MAX_DNLL,
+    repeats: int = 1,
+    out_path: str | None = None,
+    timeout: int = 900,
+) -> bool:
+    """Run teacher-forced Prompt NLL fidelity gate against docs/nll_reference.json."""
+    ref_doc = json.loads(Path(reference_path).read_text(encoding="utf-8"))
+    ref = ref_doc["references"][reference_key]
+    corpus_file = _resolve_fidelity_corpus(corpus_path)
+
+    runs = []
+    for rep in range(max(1, repeats)):
+        res = _score_fidelity_once(url, model, corpus_file, timeout=timeout)
+        runs.append(res)
+        tag = f"run {rep + 1}/{repeats}" if repeats > 1 else "fidelity"
+        print(f"=== Prompt NLL Fidelity Gate ({tag}, ref={reference_key}) ===")
+        for bucket in ("short", "long_32k", "overall"):
+            obs = res[bucket]["mean_nll"]
+            exp = float(ref[bucket]["mean_nll"])
+            dnll = obs - exp
+            nf = res[bucket]["non_finite"]
+            print(
+                f"  {bucket:8s}: nll={obs:.6f} ref={exp:.6f} "
+                f"dNLL={dnll:+.6f} (4dp={dnll:+.4f}) "
+                f"ppl={res[bucket]['ppl']:.4f} non_finite={nf}"
+            )
+
+    last = runs[-1]
+    overall_dnll = last["overall"]["mean_nll"] - float(ref["overall"]["mean_nll"])
+    total_non_finite = last["overall"]["non_finite"]
+
+    max_rep_chunk_diff = 0.0
+    if len(runs) >= 2:
+        c0 = runs[0]["chunks"]
+        c1 = runs[-1]["chunks"]
+        chunk_diffs = [abs(a["mean_nll"] - b["mean_nll"]) for a, b in zip(c0, c1)]
+        max_rep_chunk_diff = max(chunk_diffs, default=0.0)
+        mean_rep_chunk_diff = sum(chunk_diffs) / max(len(chunk_diffs), 1)
+        rep_overall_diff = abs(runs[-1]["overall"]["mean_nll"] - runs[0]["overall"]["mean_nll"])
+        print(
+            f"  repeatability ({len(runs)} runs): overall_diff={rep_overall_diff:.6f}, "
+            f"chunk_diff(mean/max)={mean_rep_chunk_diff:.6f}/{max_rep_chunk_diff:.6f}"
+        )
+
+    passed = (total_non_finite == 0) and (abs(overall_dnll) <= max_dnll)
+    status = "PASS" if passed else "FAIL"
+    print(
+        f"Fidelity Gate [{status}]: overall dNLL={overall_dnll:+.6f} "
+        f"(limit=+/-{max_dnll:.6f}, non_finite={total_non_finite})"
+    )
+
+    if out_path:
+        payload = {
+            "reference_key": reference_key,
+            "max_dnll": max_dnll,
+            "passed": passed,
+            "overall_dnll": round(overall_dnll, 6),
+            "max_rep_chunk_diff": round(max_rep_chunk_diff, 6),
+            "runs": runs,
+        }
+        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(out_path).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        print(f"Saved fidelity report to {out_path}")
+
+    return passed
+
+
 def _add_collect_args(parser: argparse.ArgumentParser, out_required: bool = True) -> None:
     parser.add_argument("--url", default=default_api_url())
     parser.add_argument("--model", default=DEFAULT_MODEL)
@@ -403,7 +614,7 @@ def _build_cooldown(args: argparse.Namespace) -> CooldownConfig | None:
 
 def main(argv: list[str] | None = None) -> None:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if raw_argv and raw_argv[0] not in ("collect", "compare", "-h", "--help"):
+    if raw_argv and raw_argv[0] not in ("collect", "compare", "fidelity", "-h", "--help"):
         # Shorthand mode: `python3 quality_gate.py --compare base.json [--out opt.json]`
         ap_short = argparse.ArgumentParser(
             description="Collect greedy logprobs and immediately compare against a baseline JSON."
@@ -449,6 +660,29 @@ def main(argv: list[str] | None = None) -> None:
     d = sub.add_parser("compare")
     d.add_argument("base")
     d.add_argument("opt")
+    f = sub.add_parser(
+        "fidelity",
+        help="Run teacher-forced Prompt NLL fidelity gate against docs/nll_reference.json",
+    )
+    f.add_argument("--url", default=default_api_url())
+    f.add_argument("--model", default=DEFAULT_MODEL)
+    f.add_argument("--reference", default=str(DEFAULT_NLL_REFERENCE))
+    f.add_argument("--reference-key", default="vanilla_vllm_fp8_kv")
+    f.add_argument("--corpus", default=None)
+    f.add_argument(
+        "--max-dnll",
+        type=float,
+        default=DEFAULT_FIDELITY_MAX_DNLL,
+        help="Maximum allowed |dNLL| vs reference (default: 0.00005, i.e. 0.0000 at 4dp)",
+    )
+    f.add_argument(
+        "--repeats",
+        type=int,
+        default=1,
+        help="Number of consecutive runs to also measure run-to-run repeatability",
+    )
+    f.add_argument("--out", default=None)
+    f.add_argument("--timeout", type=int, default=900)
     args = ap.parse_args(raw_argv)
     if args.cmd == "collect":
         cool = _build_cooldown(args)
@@ -461,6 +695,20 @@ def main(argv: list[str] | None = None) -> None:
             cool=cool,
             top_logprobs=args.top_logprobs,
         )
+    elif args.cmd == "fidelity":
+        ok = fidelity_gate(
+            url=args.url,
+            model=args.model,
+            reference_path=args.reference,
+            reference_key=args.reference_key,
+            corpus_path=args.corpus,
+            max_dnll=args.max_dnll,
+            repeats=args.repeats,
+            out_path=args.out,
+            timeout=args.timeout,
+        )
+        if not ok:
+            sys.exit(1)
     else:
         compare(args.base, args.opt)
 
