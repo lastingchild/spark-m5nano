@@ -2477,7 +2477,7 @@ def forward_sp_prefill_overlap(
             main_stream,
         )
         assert final_normed_full is not None
-        return final_normed_full
+        return final_normed_full.clone()
     finally:
         for layer, orig_o, orig_moe, orig_w2 in saved_flags:
             layer.self_attn.o_proj.reduce_results = orig_o
