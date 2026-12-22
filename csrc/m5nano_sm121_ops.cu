@@ -69,6 +69,15 @@ inline bool moe_tma_prefill_enabled() noexcept {
     return true;
 }
 
+inline uint32_t moe_tma_min_m() noexcept {
+    const char* env = std::getenv("SPARK_M5_MOE_TMA_MIN_M");
+    if (env == nullptr || env[0] == '\0') return kMoeTiledDecodeMaxTokens + 1U;
+    const long v = std::strtol(env, nullptr, 10);
+    if (v <= 33L) return 33U;
+    if (v >= 8448L) return 8448U;
+    return static_cast<uint32_t>(v);
+}
+
 inline bool moe_descending_csr_enabled() noexcept {
     static const bool enabled = []() noexcept {
         const char* env = std::getenv("SPARK_M5_MOE_DESCENDING_CSR");
@@ -123,7 +132,7 @@ inline uint32_t moe_tile8_max_m() noexcept {
 
 inline uint32_t moe_sparse_prefill_max_rows() noexcept {
     const char* env = std::getenv("SPARK_M5_MOE_SPARSE_PREFILL_MAX_ROWS");
-    if (env == nullptr || env[0] == '\0') return 8U;
+    if (env == nullptr || env[0] == '\0') return 0U;
     const long v = std::strtol(env, nullptr, 10);
     if (v <= 0L) return 0U;
     if (v >= 8L) return 8U;
@@ -4595,16 +4604,18 @@ bool try_launch_moe_tma_prep_and_w1(
     cudaStream_t st,
     CUtensorMap& out_tm_w2,
     uint32_t& out_n_slices,
-    uint32_t& out_slice_len
+    uint32_t& out_slice_len,
+    uint32_t min_tma_m = 0U
 ) {
     const uint32_t M = static_cast<uint32_t>(hidden_states.size(0));
     const uint32_t K = static_cast<uint32_t>(hidden_states.size(1));
     const uint32_t E = static_cast<uint32_t>(w1.size(0));
     const uint32_t N = static_cast<uint32_t>(w1.size(1));
     const uint32_t topk = static_cast<uint32_t>(topk_ids.size(1));
+    const uint32_t eff_min_m = (min_tma_m > 0U) ? min_tma_m : moe_tma_min_m();
 
     if (!moe_tma_prefill_enabled() ||
-        M < 512U ||
+        M < eff_min_m ||
         E == 0U || E > kMoeMaxExperts ||
         topk == 0U || topk > kMoeMaxTopK ||
         K < 256U || (K % 256U) != 0U ||
@@ -5238,8 +5249,9 @@ void launch_moe_mxfp4_typed(
             w1_ptr, w1_sc_ptr, K, N, clamp_scale, inter_fp8_ptr, inter_sc_ptr
         );
 
-        if (M >= 256U) {
-            // Prefill L2-resident weighted atomic combine: [M, K] FP32 (12.58 MB @ M=4096) stays 100% in GB10 24 MB L2.
+        const size_t need_slot_elems = static_cast<size_t>(total_routes) * K;
+        if (need_slot_elems > static_cast<size_t>(ws.slot_w2.numel())) {
+            // Fallback when [M * topk, K] exceeds preallocated slot_w2 scratch (M > 844 with TMA explicitly disabled).
             const size_t out_elems = static_cast<size_t>(M) * K;
             (void)cudaMemsetAsync(slot_w2_ptr, 0, out_elems * sizeof(float), st);
             if (is_w2_col) {
@@ -11928,6 +11940,229 @@ torch::Tensor dsa_indexer_score_4h_prefill_op(
     return scores_view;
 }
 
+M5_DEVICE uint32_t m5_dsa_score_to_ordered_u32(float v) noexcept {
+    if (!(v == v)) {
+        return 0U;
+    }
+    if (v == 0.0f) {
+        return 0x80000000U;
+    }
+    const uint32_t u = __float_as_uint(v);
+    return (u & 0x80000000U) ? (~u) : (u | 0x80000000U);
+}
+
+// Wave 6B: Deterministic SM121 32-Bit IEEE-754 Radix-Select + Ascending-Emit DSA Top-K Prefill Kernel.
+//   - Eliminates upstream vllm::topKPerRowPrefill (vllm#67192) atomicAdd permutation & tie-break
+//     non-determinism on seq_kv > topk_tokens (e.g. long_32k).
+//   - Selects the exact top-K scores in [ks, ke) with deterministic lowest-relative-index tie-breaking
+//     and emits selected relative indices [0 .. row_len - 1] in strictly ascending order for monotonic
+//     L2 KV streaming in sm121_sparse_mqa_fp8_tc_prefill_kernel (1.1 KiB static SMEM, STACK=0, LOCAL=0).
+__global__ void __launch_bounds__(256, 4) sm121_dsa_indexer_topk_prefill_kernel(
+    const float* __restrict__ scores,
+    const int32_t* __restrict__ cu_seqlen_ks,
+    const int32_t* __restrict__ cu_seqlen_ke,
+    int32_t* __restrict__ out_indices,
+    int num_rows,
+    int n_kv,
+    int64_t stride_s0,
+    int64_t stride_out0,
+    int topk
+) {
+    __shared__ uint32_t s_hist[256];
+    __shared__ int32_t s_w_eq[8];
+    __shared__ int32_t s_w_take[8];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_mask;
+    __shared__ int32_t s_rem_k;
+    __shared__ int32_t s_out_pos;
+
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= num_rows || topk <= 0) {
+        return;
+    }
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31U;
+    const uint32_t lane_lt_mask = (1U << lane) - 1U;
+
+    int32_t ks = __ldg(cu_seqlen_ks + row);
+    int32_t ke = __ldg(cu_seqlen_ke + row);
+    if (ks < 0) ks = 0;
+    if (ke > n_kv) ke = n_kv;
+    const int32_t row_len = (ke > ks) ? (ke - ks) : 0;
+
+    int32_t* out_row = out_indices + static_cast<int64_t>(row) * stride_out0;
+    if (row_len <= topk) {
+        for (int i = static_cast<int>(tid); i < topk; i += 256) {
+            out_row[i] = (i < row_len) ? i : -1;
+        }
+        return;
+    }
+
+    const float* row_scores = scores + static_cast<int64_t>(row) * stride_s0 + ks;
+    if (tid == 0U) {
+        s_prefix = 0U;
+        s_mask = 0U;
+        s_rem_k = topk;
+        s_out_pos = 0;
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int pass = 0; pass < 4; ++pass) {
+        const uint32_t shift = static_cast<uint32_t>((3 - pass) * 8);
+        s_hist[tid] = 0U;
+        __syncthreads();
+
+        const uint32_t cur_prefix = s_prefix;
+        const uint32_t cur_mask = s_mask;
+        for (int32_t rel = static_cast<int32_t>(tid); rel < row_len; rel += 256) {
+            const uint32_t u = m5_dsa_score_to_ordered_u32(__ldg(row_scores + rel));
+            if ((u & cur_mask) == cur_prefix) {
+                atomicAdd(&s_hist[(u >> shift) & 0xFFU], 1U);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0U) {
+            const int32_t target = s_rem_k;
+            int32_t above = 0;
+            uint32_t chosen_b = 0U;
+            for (int b = 255; b >= 0; --b) {
+                const int32_t cnt = static_cast<int32_t>(s_hist[b]);
+                if (above + cnt >= target) {
+                    chosen_b = static_cast<uint32_t>(b);
+                    break;
+                }
+                above += cnt;
+            }
+            s_rem_k = target - above;
+            s_prefix = cur_prefix | (chosen_b << shift);
+            s_mask = cur_mask | (0xFFU << shift);
+        }
+        __syncthreads();
+    }
+
+    const uint32_t thresh_u32 = s_prefix;
+
+    for (int32_t base = 0; base < row_len; base += 256) {
+        if (s_out_pos >= topk) {
+            break;
+        }
+        const int32_t rel = base + static_cast<int32_t>(tid);
+        bool gt = false;
+        bool eq = false;
+        if (rel < row_len) {
+            const uint32_t u = m5_dsa_score_to_ordered_u32(__ldg(row_scores + rel));
+            gt = (u > thresh_u32);
+            eq = (u == thresh_u32);
+        }
+
+        const uint32_t eq_ballot = __ballot_sync(0xFFFFFFFFU, eq);
+        if (lane == 0U) {
+            s_w_eq[wid] = static_cast<int32_t>(__popc(eq_ballot));
+        }
+        __syncthreads();
+
+        int32_t warp_eq_off = 0;
+        int32_t blk_eq_tot = 0;
+        #pragma unroll
+        for (uint32_t w = 0U; w < 8U; ++w) {
+            const int32_t wc = s_w_eq[w];
+            if (w < wid) {
+                warp_eq_off += wc;
+            }
+            blk_eq_tot += wc;
+        }
+        const int32_t eq_rank = warp_eq_off + static_cast<int32_t>(__popc(eq_ballot & lane_lt_mask));
+        const int32_t rem_ties = s_rem_k;
+        const bool take = gt || (eq && (eq_rank < rem_ties));
+
+        const uint32_t take_ballot = __ballot_sync(0xFFFFFFFFU, take);
+        if (lane == 0U) {
+            s_w_take[wid] = static_cast<int32_t>(__popc(take_ballot));
+        }
+        __syncthreads();
+
+        int32_t warp_take_off = 0;
+        int32_t blk_take_tot = 0;
+        #pragma unroll
+        for (uint32_t w = 0U; w < 8U; ++w) {
+            const int32_t wc = s_w_take[w];
+            if (w < wid) {
+                warp_take_off += wc;
+            }
+            blk_take_tot += wc;
+        }
+        const int32_t cur_out_base = s_out_pos;
+        if (take) {
+            const int32_t dst =
+                cur_out_base + warp_take_off + static_cast<int32_t>(__popc(take_ballot & lane_lt_mask));
+            if (dst < topk) {
+                out_row[dst] = rel;
+            }
+        }
+        __syncthreads();
+        if (tid == 0U) {
+            s_out_pos = cur_out_base + blk_take_tot;
+            const int32_t used_ties = (blk_eq_tot < rem_ties) ? blk_eq_tot : rem_ties;
+            s_rem_k = rem_ties - used_ties;
+        }
+        __syncthreads();
+    }
+}
+
+void dsa_indexer_topk_prefill_op(
+    const torch::Tensor& scores,
+    const torch::Tensor& cu_seqlen_ks,
+    const torch::Tensor& cu_seqlen_ke,
+    torch::Tensor out_indices,
+    int64_t topk_tokens
+) {
+    TORCH_CHECK(
+        scores.is_cuda() && cu_seqlen_ks.is_cuda() && cu_seqlen_ke.is_cuda() && out_indices.is_cuda(),
+        "dsa_indexer_topk_prefill tensors must be on CUDA"
+    );
+    TORCH_CHECK(
+        scores.scalar_type() == torch::kFloat32 && scores.dim() == 2 && scores.stride(1) == 1,
+        "scores must be 2D row-contiguous float32 [M, N_kv]"
+    );
+    const int64_t num_rows = scores.size(0);
+    const int64_t n_kv = scores.size(1);
+    TORCH_CHECK(
+        cu_seqlen_ks.is_contiguous() && cu_seqlen_ks.scalar_type() == torch::kInt32 &&
+            cu_seqlen_ks.dim() == 1 && cu_seqlen_ks.size(0) == num_rows &&
+            cu_seqlen_ke.is_contiguous() && cu_seqlen_ke.scalar_type() == torch::kInt32 &&
+            cu_seqlen_ke.dim() == 1 && cu_seqlen_ke.size(0) == num_rows,
+        "cu_seqlen_ks and cu_seqlen_ke must be contiguous int32[M]"
+    );
+    TORCH_CHECK(
+        out_indices.scalar_type() == torch::kInt32 && out_indices.dim() == 2 &&
+            out_indices.size(0) == num_rows && out_indices.size(1) >= topk_tokens &&
+            out_indices.stride(1) == 1 && topk_tokens > 0,
+        "out_indices must be 2D row-contiguous int32 [M, >=topk_tokens]"
+    );
+    if (num_rows == 0) {
+        return;
+    }
+
+    const int dev = scores.get_device();
+    c10::cuda::CUDAGuard guard(dev);
+    cudaStream_t st = c10::cuda::getCurrentCUDAStream(dev).stream();
+    sm121_dsa_indexer_topk_prefill_kernel<<<static_cast<uint32_t>(num_rows), 256, 0, st>>>(
+        scores.data_ptr<float>(),
+        cu_seqlen_ks.data_ptr<int32_t>(),
+        cu_seqlen_ke.data_ptr<int32_t>(),
+        out_indices.data_ptr<int32_t>(),
+        static_cast<int>(num_rows),
+        static_cast<int>(n_kv),
+        scores.stride(0),
+        out_indices.stride(0),
+        static_cast<int>(topk_tokens)
+    );
+}
+
 
 // ============================================================================
 // Part 10: SM121 Native BF16 Small-M (M <= 8) Streaming GEMV & Fused Dual/Norm
@@ -13372,7 +13607,7 @@ void mtp_stoch_clear_mask_op(
 // ----------------------------------------------------------------------------
 
 constexpr int kMtpQ2BlockVocab = 512;
-constexpr int kMtpQ2MaxTileM = 4;
+constexpr int kMtpQ2MaxTileM = 8;
 
 struct MtpQ2DraftHeadLayout {
     size_t off_q2 = 0;
@@ -13613,7 +13848,7 @@ __global__ void __launch_bounds__(256, 2) sm121_mtp_q2_fused_block_rescore_kerne
     int nblk,
     int vocab_start
 ) {
-    extern __shared__ uint32_t smem_q2[];
+    extern __shared__ __align__(16) uint32_t smem_q2[];
     __shared__ float s_inv_t[TILE_M];
     __shared__ float s_ws_max[TILE_M][8];
     __shared__ float s_ws_sum[TILE_M][8];
@@ -13645,11 +13880,11 @@ __global__ void __launch_bounds__(256, 2) sm121_mtp_q2_fused_block_rescore_kerne
     }
     __syncthreads();
 
-    MtpQ2WarpRowAcc acc[TILE_M];
-    #pragma unroll
-    for (int m = 0; m < TILE_M; ++m) {
-        acc[m].init();
-    }
+    // Lane m (0 <= lane < valid_m <= 8) owns row m's online-softmax + Top-4 tracker (10 regs/thread total,
+    // independent of TILE_M = 1..8 -> guaranteed STACK=0, LOCAL=0 zero spills and parallel observe()).
+    MtpQ2WarpRowAcc my_acc;
+    my_acc.init();
+    const float my_inv_t = (static_cast<int>(lane) < valid_m) ? s_inv_t[lane] : 1.0f;
 
     const int r_begin = blk * kMtpQ2BlockVocab;
     const int r_end = ((r_begin + kMtpQ2BlockVocab) < V) ? (r_begin + kMtpQ2BlockVocab) : V;
@@ -13681,55 +13916,58 @@ __global__ void __launch_bounds__(256, 2) sm121_mtp_q2_fused_block_rescore_kerne
             for (int m = 0; m < TILE_M; ++m) {
                 if (m < valid_m) {
                     const uint32_t* xm_i8 = s_xi8 + m * n_u32 + x_off;
+                    const uint4 x0 = *reinterpret_cast<const uint4*>(xm_i8);
+                    const uint4 x1 = *reinterpret_cast<const uint4*>(xm_i8 + 4);
                     int32_t acc_i = 0;
-                    acc_i = m5_dp4a_s8(w0, xm_i8[0], acc_i);
-                    acc_i = m5_dp4a_s8(w1, xm_i8[1], acc_i);
-                    acc_i = m5_dp4a_s8(w2, xm_i8[2], acc_i);
-                    acc_i = m5_dp4a_s8(w3, xm_i8[3], acc_i);
-                    acc_i = m5_dp4a_s8(w4, xm_i8[4], acc_i);
-                    acc_i = m5_dp4a_s8(w5, xm_i8[5], acc_i);
-                    acc_i = m5_dp4a_s8(w6, xm_i8[6], acc_i);
-                    acc_i = m5_dp4a_s8(w7, xm_i8[7], acc_i);
+                    acc_i = m5_dp4a_s8(w0, x0.x, acc_i);
+                    acc_i = m5_dp4a_s8(w1, x0.y, acc_i);
+                    acc_i = m5_dp4a_s8(w2, x0.z, acc_i);
+                    acc_i = m5_dp4a_s8(w3, x0.w, acc_i);
+                    acc_i = m5_dp4a_s8(w4, x1.x, acc_i);
+                    acc_i = m5_dp4a_s8(w5, x1.y, acc_i);
+                    acc_i = m5_dp4a_s8(w6, x1.z, acc_i);
+                    acc_i = m5_dp4a_s8(w7, x1.w, acc_i);
                     ap[m] = fmaf(static_cast<float>(acc_i), sb * s_xsc[m * n_groups + b], ap[m]);
                 }
             }
         }
 
+        float my_sum = 0.0f;
         #pragma unroll
         for (int m = 0; m < TILE_M; ++m) {
             if (m < valid_m) {
+                float v = ap[m];
                 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1) {
-                    ap[m] += __shfl_xor_sync(0xFFFFFFFFU, ap[m], off);
+                    v += __shfl_xor_sync(0xFFFFFFFFU, v, off);
                 }
-                if (lane == 0U) {
-                    acc[m].observe(ap[m] * row_sc, r, s_inv_t[m]);
+                if (static_cast<int>(lane) == m) {
+                    my_sum = v;
                 }
             }
+        }
+        if (static_cast<int>(lane) < valid_m) {
+            my_acc.observe(my_sum * row_sc, r, my_inv_t);
         }
     }
 
-    if (lane == 0U) {
-        #pragma unroll
-        for (int m = 0; m < TILE_M; ++m) {
-            if (m < valid_m) {
-                s_ws_max[m][wid] = acc[m].s_max;
-                s_ws_sum[m][wid] = acc[m].s_sum;
-                const uint32_t base4 = wid * 4U;
-                s_wtop_val[m][base4 + 0U] = acc[m].top0_v;
-                s_wtop_val[m][base4 + 1U] = acc[m].top1_v;
-                s_wtop_val[m][base4 + 2U] = acc[m].top2_v;
-                s_wtop_val[m][base4 + 3U] = acc[m].top3_v;
-                s_wtop_row[m][base4 + 0U] = acc[m].top0_r;
-                s_wtop_row[m][base4 + 1U] = acc[m].top1_r;
-                s_wtop_row[m][base4 + 2U] = acc[m].top2_r;
-                s_wtop_row[m][base4 + 3U] = acc[m].top3_r;
-            }
-        }
+    if (static_cast<int>(lane) < valid_m) {
+        const uint32_t m = lane;
+        s_ws_max[m][wid] = my_acc.s_max;
+        s_ws_sum[m][wid] = my_acc.s_sum;
+        const uint32_t base4 = wid * 4U;
+        s_wtop_val[m][base4 + 0U] = my_acc.top0_v;
+        s_wtop_val[m][base4 + 1U] = my_acc.top1_v;
+        s_wtop_val[m][base4 + 2U] = my_acc.top2_v;
+        s_wtop_val[m][base4 + 3U] = my_acc.top3_v;
+        s_wtop_row[m][base4 + 0U] = my_acc.top0_r;
+        s_wtop_row[m][base4 + 1U] = my_acc.top1_r;
+        s_wtop_row[m][base4 + 2U] = my_acc.top2_r;
+        s_wtop_row[m][base4 + 3U] = my_acc.top3_r;
     }
     __syncthreads();
 
-    // Warp m (0 <= wid < valid_m <= 4) selects exact Top-4 candidates across the 32 warp winners
+    // Warp m (0 <= wid < valid_m <= 8) selects exact Top-4 candidates across the 32 warp winners
     if (static_cast<int>(wid) < valid_m) {
         const int m = static_cast<int>(wid);
         float cv = s_wtop_val[m][lane];
@@ -13972,8 +14210,11 @@ void mtp_q2_draft_block_stats_op(
     const int max_states = static_cast<int>(temperature.size(0));
     const size_t row_smem = static_cast<size_t>(K >> 2) * sizeof(uint32_t) + static_cast<size_t>(K >> 5) * sizeof(float);
 
-    for (int64_t m_off = 0; m_off < M; m_off += kMtpQ2MaxTileM) {
-        const int64_t cur_m = std::min<int64_t>(kMtpQ2MaxTileM, M - m_off);
+    // Keep per-CTA dynamic+static SMEM <= 48 KiB (2 CTAs/SM occupancy without opt-in attr):
+    // K <= 4096 (K=3072 -> 27.0 KiB dyn + 2.9 KiB static = 29.9 KiB) runs TILE_M=8 in 1 pass!
+    const int64_t step_tile_m = (K <= 4096) ? kMtpQ2MaxTileM : 4;
+    for (int64_t m_off = 0; m_off < M; m_off += step_tile_m) {
+        const int64_t cur_m = std::min<int64_t>(step_tile_m, M - m_off);
         sm121_mtp_q2_quant_x_kernel<<<static_cast<uint32_t>(cur_m), 256, 0, st>>>(
             x_ptr,
             stride_x_m,
@@ -14018,8 +14259,10 @@ void mtp_q2_draft_block_stats_op(
             launch_q2(std::integral_constant<int, 1>{});
         } else if (cur_m == 2) {
             launch_q2(std::integral_constant<int, 2>{});
-        } else {
+        } else if (cur_m <= 4) {
             launch_q2(std::integral_constant<int, 4>{});
+        } else {
+            launch_q2(std::integral_constant<int, 8>{});
         }
     }
 }
@@ -16835,13 +17078,13 @@ bool moe_mxfp4_banded_prep_w1_op(
         ok = try_launch_moe_tma_prep_and_w1<int32_t>(
             hidden_states, a1q_scale, w1, w1_scale, w2, is_w2_col,
             topk_weights, topk_ids, static_cast<float>(clamp_scale),
-            ws, st, bst.tm_w2, bst.n_slices, bst.slice_len
+            ws, st, bst.tm_w2, bst.n_slices, bst.slice_len, 512U
         );
     } else if (topk_ids.scalar_type() == torch::kInt64) {
         ok = try_launch_moe_tma_prep_and_w1<int64_t>(
             hidden_states, a1q_scale, w1, w1_scale, w2, is_w2_col,
             topk_weights, topk_ids, static_cast<float>(clamp_scale),
-            ws, st, bst.tm_w2, bst.n_slices, bst.slice_len
+            ws, st, bst.tm_w2, bst.n_slices, bst.slice_len, 512U
         );
     } else {
         TORCH_CHECK(false, "topk_ids must be int32 or int64");
@@ -18056,6 +18299,9 @@ TORCH_LIBRARY(m5nano_sm121, m) {
         "dsa_indexer_score_4h_prefill(Tensor q_fp8, Tensor weights, Tensor k_quant, Tensor k_scale, Tensor cu_seqlen_ks, Tensor cu_seqlen_ke) -> Tensor"
     );
     m.def(
+        "dsa_indexer_topk_prefill(Tensor scores, Tensor cu_seqlen_ks, Tensor cu_seqlen_ke, Tensor(a!) out_indices, int topk_tokens) -> ()"
+    );
+    m.def(
         "bf16_small_m_gemv(Tensor x_bf16, Tensor weight, Tensor? bias, Tensor? norm_weight, Tensor? gate, float eps, int group_size, int norm_mode, Tensor(a!) output) -> ()"
     );
     m.def(
@@ -18168,6 +18414,7 @@ TORCH_LIBRARY_IMPL(m5nano_sm121, CUDA, m) {
     m.impl("lm_head_exact_screen_argmax", &spark_m5nano::lm_head_exact_screen_argmax_op);
     m.impl("mxfp8_small_m_gemv", &spark_m5nano::mxfp8_small_m_gemv_op);
     m.impl("dsa_indexer_score_4h_prefill", &spark_m5nano::dsa_indexer_score_4h_prefill_op);
+    m.impl("dsa_indexer_topk_prefill", &spark_m5nano::dsa_indexer_topk_prefill_op);
     m.impl("bf16_small_m_gemv", &spark_m5nano::bf16_small_m_gemv_op);
     m.impl("bf16_dual_gemv", &spark_m5nano::bf16_dual_gemv_op);
     m.impl("sparse_mqa_fp8_prefill", &spark_m5nano::sparse_mqa_fp8_prefill_op);

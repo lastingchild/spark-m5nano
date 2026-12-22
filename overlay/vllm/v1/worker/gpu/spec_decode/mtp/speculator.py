@@ -840,6 +840,9 @@ class MTPSpeculator(AutoRegressiveSpeculator):
         self._mtp_multi_req_depth_enabled = os.environ.get(
             "SPARK_M5_MTP_MULTI_REQ_DEPTH", "1"
         ) not in ("0", "false", "False", "off", "OFF")
+        self._mtp_multi_req_max_depth = max(
+            2, int(os.environ.get("SPARK_M5_MTP_MULTI_REQ_MAX_DEPTH", "4"))
+        )
         self._max_spec_steps_pow2 = max(
             16, triton.next_power_of_2(max(int(self.num_speculative_steps), 1))
         )
@@ -1305,10 +1308,16 @@ class MTPSpeculator(AutoRegressiveSpeculator):
         if num_reqs > 1 and not getattr(self, "_mtp_multi_req_depth_enabled", True):
             return self._mtp_default_neural_steps
 
-        depths = self._mtp_multi_depths
+        all_depths = self._mtp_multi_depths
+        if num_reqs > 1:
+            multi_max_d = max(2, int(getattr(self, "_mtp_multi_req_max_depth", 4)))
+            depths = tuple(d for d in all_depths if 2 <= d <= multi_max_d) or all_depths
+            allow_d1 = False
+        else:
+            depths = all_depths
+            allow_d1 = bool(getattr(self, "_mtp_allow_depth1", False))
         min_cg_d = depths[0]
         max_d = depths[-1]
-        allow_d1 = bool(getattr(self, "_mtp_allow_depth1", False))
 
         if verified_drafts is None:
             if scheduled_tokens_np is not None:

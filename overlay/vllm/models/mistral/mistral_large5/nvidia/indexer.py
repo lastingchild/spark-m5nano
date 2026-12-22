@@ -174,6 +174,50 @@ def _maybe_warmup_deep_gemm_paged_mqa(
         return False
 
 
+def _spark_deterministic_indexer_topk_enabled() -> bool:
+    return os.environ.get("SPARK_M5_DETERMINISTIC_INDEXER_TOPK", "1") not in (
+        "0",
+        "false",
+        "False",
+        "off",
+        "OFF",
+    )
+
+
+def _run_ml5_prefill_topk(
+    scores_view: torch.Tensor,
+    ks_sub: torch.Tensor,
+    ke_sub: torch.Tensor,
+    out_topk: torch.Tensor,
+    sub_rows: int,
+    topk_tokens: int,
+) -> None:
+    if (
+        _spark_deterministic_indexer_topk_enabled()
+        and hasattr(torch.ops.m5nano_sm121, "dsa_indexer_topk_prefill")
+        and scores_view.stride(1) == 1
+        and out_topk.stride(1) == 1
+    ):
+        torch.ops.m5nano_sm121.dsa_indexer_topk_prefill(
+            scores_view,
+            ks_sub,
+            ke_sub,
+            out_topk,
+            int(topk_tokens),
+        )
+        return
+    ops.top_k_per_row_prefill(
+        scores_view,
+        ks_sub,
+        ke_sub,
+        out_topk,
+        sub_rows,
+        scores_view.stride(0),
+        scores_view.stride(1),
+        topk_tokens,
+    )
+
+
 def compute_ml5_indexer_subchunk_rows(n_kv: int, score_cap_bytes: int) -> int:
     """Bound [sub_m, n_kv] FP32 indexer score working set to score_cap_bytes.
 
@@ -401,14 +445,12 @@ def _run_tp2_sharded_4h_chunks(
                 ks_sub,
                 ke_sub,
             )
-            ops.top_k_per_row_prefill(
+            _run_ml5_prefill_topk(
                 scores_view,
                 ks_sub,
                 ke_sub,
                 topk_chunk[q_off : q_off + sub_rows],
                 sub_rows,
-                scores_view.stride(0),
-                scores_view.stride(1),
                 topk_tokens,
             )
 
@@ -1363,14 +1405,12 @@ def _ml5_sparse_attn_indexer(
                 ks_sub,
                 ke_sub,
             )
-            ops.top_k_per_row_prefill(
+            _run_ml5_prefill_topk(
                 scores_view,
                 ks_sub,
                 ke_sub,
                 topk_chunk[q_off : q_off + sub_rows],
                 sub_rows,
-                scores_view.stride(0),
-                scores_view.stride(1),
                 topk_tokens,
             )
 
@@ -2106,14 +2146,12 @@ class MistralLarge5Indexer(nn.Module):
                     ks_sub,
                     ke_sub,
                 )
-                ops.top_k_per_row_prefill(
+                _run_ml5_prefill_topk(
                     scores_view,
                     ks_sub,
                     ke_sub,
                     sel_topk[q_off : q_off + sub_rows],
                     sub_rows,
-                    scores_view.stride(0),
-                    scores_view.stride(1),
                     self.topk_tokens,
                 )
             compact_topk.index_copy_(0, sel_pos, sel_topk)

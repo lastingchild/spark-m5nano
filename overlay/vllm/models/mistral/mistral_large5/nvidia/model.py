@@ -1395,6 +1395,11 @@ class MistralLarge5Model(nn.Module):
         self._prefill_comm_min_tokens = max(
             512, int(os.environ.get("SPARK_M5_PREFILL_COMM_MIN_TOKENS", "512"))
         )
+        self._eager_prefill_min_tokens = (
+            max(129, int(os.environ.get("SPARK_M5_EAGER_PREFILL_MIN_TOKENS", "129")))
+            if prefill_comm_ctx is None
+            else self._prefill_comm_min_tokens
+        )
         self._compiled_once = False
 
         self.make_empty_intermediate_tensors = (
@@ -1432,7 +1437,10 @@ class MistralLarge5Model(nn.Module):
         ):
             return False
         num_tokens = int(positions.shape[-1])
-        if num_tokens < self._prefill_comm_min_tokens:
+        min_eager_tokens = getattr(
+            self, "_eager_prefill_min_tokens", self._prefill_comm_min_tokens
+        )
+        if num_tokens < min_eager_tokens:
             return False
         if self.sp_residual is not None and self.sp_residual.applies(num_tokens):
             return False
@@ -1790,7 +1798,7 @@ class MistralLarge5ForCausalLM(
         self._lm_head_screen_best_id: torch.Tensor | None = None
         self._bf16_small_m_lmhead_enabled: bool | None = None
         self._bf16_small_m_lmhead_max_m: int = max(
-            1, min(int(os.environ.get("SPARK_M5_BF16_SMALL_M_LMHEAD_MAX_M", "16")), 16)
+            1, min(int(os.environ.get("SPARK_M5_BF16_SMALL_M_LMHEAD_MAX_M", "8")), 16)
         )
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
