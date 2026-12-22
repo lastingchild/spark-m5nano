@@ -1256,8 +1256,50 @@ class MistralGDPAttention(GatedDeltaNetAttention):
     ) -> torch.Tensor:
         del positions
         max_small_m = sm121_bf16_small_m_max_tokens()
+        layer_name = _encode_layer_name(self.prefix)
         wqkv_w = getattr(self.wqkv_gate, "weight", None)
+        wqkv_ws = getattr(self.wqkv_gate, "weight_scale", None)
+        db_w = getattr(self.w_decay_beta, "weight", None)
+        fused_mxfp8_qkv_db = False
         if (
+            max_small_m > 0
+            and precomputed_decay_beta is None
+            and hidden_states.ndim == 2
+            and hidden_states.dtype == torch.bfloat16
+            and not isinstance(self.wqkv_gate, BaseLayerWithLoRA)
+            and getattr(self.wqkv_gate, "bias", None) is None
+            and isinstance(wqkv_w, torch.Tensor)
+            and wqkv_w.dtype == torch.float8_e4m3fn
+            and isinstance(wqkv_ws, torch.Tensor)
+            and wqkv_ws.dtype == torch.uint8
+            and not isinstance(self.w_decay_beta, BaseLayerWithLoRA)
+            and isinstance(self.w_decay_beta.quant_method, UnquantizedLinearMethod)
+            and getattr(self.w_decay_beta, "bias", None) is None
+            and isinstance(db_w, torch.Tensor)
+            and db_w.dtype == torch.bfloat16
+            and hasattr(torch.ops.vllm, "mistral_large5_gdp_mxfp8_qkv_decay_beta")
+        ):
+            q_data = (
+                qkv_gate_input.data
+                if isinstance(qkv_gate_input, QuantizedActivation)
+                else None
+            )
+            q_scale = (
+                qkv_gate_input.scale
+                if isinstance(qkv_gate_input, QuantizedActivation)
+                else None
+            )
+            qkv_gate, decay_beta = torch.ops.vllm.mistral_large5_gdp_mxfp8_qkv_decay_beta(
+                hidden_states,
+                q_data,
+                q_scale,
+                layer_name=layer_name,
+                qkv_outputs=int(wqkv_w.shape[0]),
+                db_outputs=self.local_v_heads * (1 + self.num_householder),
+                max_small_m=max_small_m,
+            )
+            fused_mxfp8_qkv_db = True
+        elif (
             max_small_m > 0
             and isinstance(qkv_gate_input, torch.Tensor)
             and qkv_gate_input.ndim == 2
@@ -1280,17 +1322,17 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             ],
             dim=-1,
         )
-        layer_name = _encode_layer_name(self.prefix)
-        if precomputed_decay_beta is not None:
-            decay_beta = precomputed_decay_beta
-        elif torch.compiler.is_compiling():
-            decay_beta = torch.ops.vllm.mistral_large5_gdp_decay_beta(
-                hidden_states,
-                layer_name=layer_name,
-                num_outputs=self.local_v_heads * (1 + self.num_householder),
-            )
-        else:
-            decay_beta = self._decay_beta(hidden_states)
+        if not fused_mxfp8_qkv_db:
+            if precomputed_decay_beta is not None:
+                decay_beta = precomputed_decay_beta
+            elif torch.compiler.is_compiling():
+                decay_beta = torch.ops.vllm.mistral_large5_gdp_decay_beta(
+                    hidden_states,
+                    layer_name=layer_name,
+                    num_outputs=self.local_v_heads * (1 + self.num_householder),
+                )
+            else:
+                decay_beta = self._decay_beta(hidden_states)
         decay, beta = decay_beta.split(
             [self.local_v_heads, self.local_v_heads * self.num_householder], dim=-1
         )
@@ -1338,40 +1380,18 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 and o_w.dtype == torch.float8_e4m3fn
                 and isinstance(o_ws, torch.Tensor)
                 and o_ws.dtype == torch.uint8
-                and hasattr(torch.ops.vllm, "sm121_mxfp8_linear_into_packed")
+                and hasattr(torch.ops.vllm, "mistral_large5_gdp_o_norm_mxfp8_proj_into_packed")
             ):
-                from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
-                    _sm121_small_m_gemv_max_tokens,
-                )
-
-                normed_any = self._apply_prefill_o_norm(output, gate, max_small_m)
                 num_out = int(o_w.shape[0])
-                if isinstance(normed_any, QuantizedActivation):
-                    torch.ops.vllm.sm121_mxfp8_linear_into_packed(
-                        packed_buf,
-                        col_offset,
-                        num_out,
-                        None,
-                        normed_any.data,
-                        normed_any.scale,
-                        o_w,
-                        o_ws,
-                        getattr(self.o_proj, "bias", None),
-                        _sm121_small_m_gemv_max_tokens(),
-                    )
-                else:
-                    torch.ops.vllm.sm121_mxfp8_linear_into_packed(
-                        packed_buf,
-                        col_offset,
-                        num_out,
-                        normed_any,
-                        None,
-                        None,
-                        o_w,
-                        o_ws,
-                        getattr(self.o_proj, "bias", None),
-                        _sm121_small_m_gemv_max_tokens(),
-                    )
+                torch.ops.vllm.mistral_large5_gdp_o_norm_mxfp8_proj_into_packed(
+                    packed_buf,
+                    col_offset,
+                    num_out,
+                    output,
+                    gate,
+                    layer_name=layer_name,
+                    max_small_m=max_small_m,
+                )
                 return packed_buf.narrow(1, col_offset, num_out)
 
         if (
@@ -1395,6 +1415,35 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             )
             if self.o_proj.reduce_results and self.tp_size > 1:
                 output = tensor_model_parallel_all_reduce(output)
+            return output
+        o_ws_standalone = getattr(self.o_proj, "weight_scale", None)
+        if (
+            max_small_m > 0
+            and _active_sp.get() is None
+            and output.ndim == 2
+            and output.dtype == torch.bfloat16
+            and not isinstance(self.o_proj, BaseLayerWithLoRA)
+            and isinstance(o_w, torch.Tensor)
+            and o_w.dtype == torch.float8_e4m3fn
+            and isinstance(o_ws_standalone, torch.Tensor)
+            and o_ws_standalone.dtype == torch.uint8
+            and os.environ.get("SPARK_M5_FUSE_GDP_ONORM", "1") != "0"
+            and hasattr(torch.ops.vllm, "mistral_large5_gdp_o_norm_mxfp8_proj")
+        ):
+            output = torch.ops.vllm.mistral_large5_gdp_o_norm_mxfp8_proj(
+                output,
+                gate,
+                layer_name=layer_name,
+                num_outputs=int(o_w.shape[0]),
+                max_small_m=max_small_m,
+            )
+            if self.o_proj.reduce_results and self.tp_size > 1:
+                output = tensor_model_parallel_all_reduce(output)
+            if out_packed is not None:
+                packed_buf, col_offset = out_packed
+                dst = packed_buf.narrow(1, col_offset, int(output.shape[1]))
+                dst.copy_(output)
+                return dst
             return output
         output, _ = call_row_parallel(
             self.o_proj, self._apply_prefill_o_norm(output, gate, max_small_m)
@@ -1752,6 +1801,299 @@ direct_register_custom_op(
     op_func=mistral_large5_gdp_o_norm_proj_into_packed,
     mutates_args=["packed_buf"],
     fake_impl=_mistral_large5_gdp_o_norm_proj_into_packed_fake,
+)
+
+
+
+
+def _gdp_mxfp8_onorm_mode(layer: MistralGDPAttention) -> int:
+    act = getattr(layer.o_norm, "activation", "silu")
+    if act not in ("silu", "swish") or layer.head_v_dim not in (64, 128):
+        return 0
+    return 2 if bool(getattr(layer.o_norm, "norm_before_gate", False)) else 3
+
+
+def mistral_large5_gdp_mxfp8_qkv_decay_beta(
+    hidden_states: torch.Tensor,
+    q_fp8: torch.Tensor | None,
+    q_scale: torch.Tensor | None,
+    layer_name: LayerNameType,
+    qkv_outputs: int,
+    db_outputs: int,
+    max_small_m: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+        _sm121_mxfp8_linear_dispatch,
+        _sm121_small_m_gemv_max_tokens,
+    )
+    from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
+        sm121_mxfp8_effective_max_m,
+        spark_mxfp8_gemv_w8a16_enabled,
+    )
+
+    layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
+    m, k = int(hidden_states.shape[0]), int(hidden_states.shape[1])
+    if m == 0:
+        return (
+            hidden_states.new_empty((0, qkv_outputs)),
+            hidden_states.new_empty((0, db_outputs)),
+        )
+    wq = layer.wqkv_gate.weight
+    wqs = layer.wqkv_gate.weight_scale
+    wdb = layer.w_decay_beta.weight
+    mxfp8_m = _sm121_small_m_gemv_max_tokens()
+    eff_m = sm121_mxfp8_effective_max_m(k, 0, min(max_small_m, mxfp8_m))
+    use_fused_prep = layer._use_fused_decode_prep()
+
+    if (
+        1 <= m <= eff_m
+        and 128 <= k <= 8192
+        and (k % 128) == 0
+        and spark_mxfp8_gemv_w8a16_enabled()
+        and hidden_states.is_cuda
+        and hidden_states.stride(1) == 1
+        and wq.is_contiguous()
+        and wqs.is_contiguous()
+        and wdb.is_contiguous()
+        and ensure_sm121_ops_loaded()
+    ):
+        if use_fused_prep and hasattr(torch.ops.m5nano_sm121, "mxfp8_w8a16_small_m_gemv"):
+            qkv_out = hidden_states.new_empty((m, qkv_outputs))
+            db_out = hidden_states.new_empty((m, db_outputs))
+            torch.ops.m5nano_sm121.mxfp8_w8a16_small_m_gemv(
+                hidden_states, wq, wqs, None, None, None, None, 0.0, 0, 0, qkv_out
+            )
+            return qkv_out, db_out
+        if not use_fused_prep and hasattr(torch.ops.m5nano_sm121, "bf16_mxfp8_dual_gemv"):
+            db_out = hidden_states.new_empty((m, db_outputs))
+            qkv_out = hidden_states.new_empty((m, qkv_outputs))
+            torch.ops.m5nano_sm121.bf16_mxfp8_dual_gemv(
+                hidden_states, wdb, wq, wqs, db_out, qkv_out
+            )
+            return qkv_out, db_out
+
+    qkv_out = _sm121_mxfp8_linear_dispatch(
+        hidden_states, q_fp8, q_scale, wq, wqs, None, mxfp8_m
+    )
+    db_out = layer._decay_beta(hidden_states)
+    return qkv_out, db_out
+
+
+def _mistral_large5_gdp_mxfp8_qkv_decay_beta_fake(
+    hidden_states: torch.Tensor,
+    q_fp8: torch.Tensor | None,
+    q_scale: torch.Tensor | None,
+    layer_name: LayerNameType,
+    qkv_outputs: int,
+    db_outputs: int,
+    max_small_m: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del q_fp8, q_scale, layer_name, max_small_m
+    return (
+        hidden_states.new_empty((hidden_states.shape[0], qkv_outputs)),
+        hidden_states.new_empty((hidden_states.shape[0], db_outputs)),
+    )
+
+
+direct_register_custom_op(
+    op_name="mistral_large5_gdp_mxfp8_qkv_decay_beta",
+    op_func=mistral_large5_gdp_mxfp8_qkv_decay_beta,
+    fake_impl=_mistral_large5_gdp_mxfp8_qkv_decay_beta_fake,
+)
+
+
+def mistral_large5_gdp_o_norm_mxfp8_proj(
+    output: torch.Tensor,
+    gate: torch.Tensor,
+    layer_name: LayerNameType,
+    num_outputs: int,
+    max_small_m: int,
+) -> torch.Tensor:
+    from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+        _sm121_mxfp8_linear_dispatch,
+        _sm121_small_m_gemv_max_tokens,
+    )
+    from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
+        sm121_mxfp8_effective_max_m,
+        spark_mxfp8_gemv_w8a16_enabled,
+    )
+
+    layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
+    m, k = int(output.shape[0]), int(output.shape[1])
+    if m == 0:
+        return output.new_empty((0, num_outputs))
+    w = layer.o_proj.weight
+    ws = layer.o_proj.weight_scale
+    bias = getattr(layer.o_proj, "bias", None)
+    mxfp8_m = _sm121_small_m_gemv_max_tokens()
+    eff_max_m = sm121_mxfp8_effective_max_m(k, 2, mxfp8_m)
+    mode = _gdp_mxfp8_onorm_mode(layer)
+    if (
+        mode in (2, 3)
+        and 1 <= m <= eff_max_m
+        and 128 <= k <= 8192
+        and (k % 128) == 0
+        and os.environ.get("SPARK_M5_FUSE_GDP_ONORM", "1") != "0"
+        and spark_mxfp8_gemv_w8a16_enabled()
+        and output.is_cuda
+        and gate.is_cuda
+        and output.stride(1) == 1
+        and gate.stride(1) == 1
+        and w.is_contiguous()
+        and ws.is_contiguous()
+        and layer.o_norm.weight.is_contiguous()
+        and ensure_sm121_ops_loaded()
+        and hasattr(torch.ops.m5nano_sm121, "mxfp8_w8a16_small_m_gemv")
+    ):
+        proj_out = output.new_empty((m, num_outputs))
+        eps = float(
+            getattr(
+                layer.o_norm,
+                "variance_epsilon",
+                getattr(layer.o_norm, "eps", 1e-5),
+            )
+        )
+        gs = int(getattr(layer.o_norm, "group_size", None) or layer.head_v_dim)
+        torch.ops.m5nano_sm121.mxfp8_w8a16_small_m_gemv(
+            output, w, ws, None, bias, layer.o_norm.weight, gate, eps, gs, mode, proj_out
+        )
+        return proj_out
+
+    normed_any = layer._apply_prefill_o_norm(output, gate, max_small_m)
+    if isinstance(normed_any, QuantizedActivation):
+        return _sm121_mxfp8_linear_dispatch(
+            None, normed_any.data, normed_any.scale, w, ws, bias, mxfp8_m
+        )
+    return _sm121_mxfp8_linear_dispatch(normed_any, None, None, w, ws, bias, mxfp8_m)
+
+
+def _mistral_large5_gdp_o_norm_mxfp8_proj_fake(
+    output: torch.Tensor,
+    gate: torch.Tensor,
+    layer_name: LayerNameType,
+    num_outputs: int,
+    max_small_m: int,
+) -> torch.Tensor:
+    del gate, layer_name, max_small_m
+    return output.new_empty((output.shape[0], num_outputs))
+
+
+direct_register_custom_op(
+    op_name="mistral_large5_gdp_o_norm_mxfp8_proj",
+    op_func=mistral_large5_gdp_o_norm_mxfp8_proj,
+    fake_impl=_mistral_large5_gdp_o_norm_mxfp8_proj_fake,
+)
+
+
+def mistral_large5_gdp_o_norm_mxfp8_proj_into_packed(
+    packed_buf: torch.Tensor,
+    col_offset: int,
+    num_outputs: int,
+    output: torch.Tensor,
+    gate: torch.Tensor,
+    layer_name: LayerNameType,
+    max_small_m: int,
+) -> None:
+    from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+        _sm121_mxfp8_linear_into_packed,
+        _sm121_small_m_gemv_max_tokens,
+    )
+    from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
+        sm121_mxfp8_effective_max_m,
+        spark_mxfp8_gemv_w8a16_enabled,
+    )
+
+    layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
+    m, k = int(output.shape[0]), int(output.shape[1])
+    if m == 0 or num_outputs == 0:
+        return
+    w = layer.o_proj.weight
+    ws = layer.o_proj.weight_scale
+    bias = getattr(layer.o_proj, "bias", None)
+    out_view = packed_buf.narrow(1, col_offset, num_outputs)
+    mxfp8_m = _sm121_small_m_gemv_max_tokens()
+    eff_max_m = sm121_mxfp8_effective_max_m(k, 2, mxfp8_m)
+    mode = _gdp_mxfp8_onorm_mode(layer)
+    if (
+        mode in (2, 3)
+        and 1 <= m <= eff_max_m
+        and 128 <= k <= 8192
+        and (k % 128) == 0
+        and os.environ.get("SPARK_M5_FUSE_GDP_ONORM", "1") != "0"
+        and spark_mxfp8_gemv_w8a16_enabled()
+        and output.is_cuda
+        and gate.is_cuda
+        and output.stride(1) == 1
+        and gate.stride(1) == 1
+        and w.is_contiguous()
+        and ws.is_contiguous()
+        and layer.o_norm.weight.is_contiguous()
+        and out_view.is_cuda
+        and out_view.dtype == torch.bfloat16
+        and out_view.stride(1) == 1
+        and ensure_sm121_ops_loaded()
+        and hasattr(torch.ops.m5nano_sm121, "mxfp8_w8a16_small_m_gemv")
+    ):
+        eps = float(
+            getattr(
+                layer.o_norm,
+                "variance_epsilon",
+                getattr(layer.o_norm, "eps", 1e-5),
+            )
+        )
+        gs = int(getattr(layer.o_norm, "group_size", None) or layer.head_v_dim)
+        torch.ops.m5nano_sm121.mxfp8_w8a16_small_m_gemv(
+            output, w, ws, None, bias, layer.o_norm.weight, gate, eps, gs, mode, out_view
+        )
+        return
+
+    normed_any = layer._apply_prefill_o_norm(output, gate, max_small_m)
+    if isinstance(normed_any, QuantizedActivation):
+        _sm121_mxfp8_linear_into_packed(
+            packed_buf,
+            col_offset,
+            num_outputs,
+            None,
+            normed_any.data,
+            normed_any.scale,
+            w,
+            ws,
+            bias,
+            mxfp8_m,
+        )
+        return
+    _sm121_mxfp8_linear_into_packed(
+        packed_buf,
+        col_offset,
+        num_outputs,
+        normed_any,
+        None,
+        None,
+        w,
+        ws,
+        bias,
+        mxfp8_m,
+    )
+
+
+def _mistral_large5_gdp_o_norm_mxfp8_proj_into_packed_fake(
+    packed_buf: torch.Tensor,
+    col_offset: int,
+    num_outputs: int,
+    output: torch.Tensor,
+    gate: torch.Tensor,
+    layer_name: LayerNameType,
+    max_small_m: int,
+) -> None:
+    del packed_buf, col_offset, num_outputs, output, gate, layer_name, max_small_m
+    return None
+
+
+direct_register_custom_op(
+    op_name="mistral_large5_gdp_o_norm_mxfp8_proj_into_packed",
+    op_func=mistral_large5_gdp_o_norm_mxfp8_proj_into_packed,
+    mutates_args=["packed_buf"],
+    fake_impl=_mistral_large5_gdp_o_norm_mxfp8_proj_into_packed_fake,
 )
 
 

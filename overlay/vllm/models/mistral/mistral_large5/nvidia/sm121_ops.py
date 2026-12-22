@@ -649,6 +649,96 @@ def ensure_sm121_ops_loaded() -> bool:
             del blk_raw_max, blk_best_id, blk_s_max, blk_s_sum
             return None
 
+    if hasattr(torch.ops.m5nano_sm121, "mxfp8_w8a16_small_m_gemv"):
+        @torch.library.register_fake("m5nano_sm121::mxfp8_w8a16_small_m_gemv")
+        def _mxfp8_w8a16_small_m_gemv_fake(
+            x_bf16: torch.Tensor,
+            weight: torch.Tensor,
+            weight_scale: torch.Tensor,
+            row_scale: torch.Tensor | None,
+            bias: torch.Tensor | None,
+            norm_weight: torch.Tensor | None,
+            gate: torch.Tensor | None,
+            eps: float,
+            group_size: int,
+            norm_mode: int,
+            output: torch.Tensor,
+        ) -> None:
+            return None
+
+    if hasattr(torch.ops.m5nano_sm121, "bf16_mxfp8_dual_gemv"):
+        @torch.library.register_fake("m5nano_sm121::bf16_mxfp8_dual_gemv")
+        def _bf16_mxfp8_dual_gemv_fake(
+            x_bf16: torch.Tensor,
+            w0_bf16: torch.Tensor,
+            w1_fp8: torch.Tensor,
+            w1_scale: torch.Tensor,
+            out0: torch.Tensor,
+            out1: torch.Tensor,
+        ) -> None:
+            return None
+
+    if hasattr(torch.ops.m5nano_sm121, "scale_cols_bf16_inplace"):
+        @torch.library.register_fake("m5nano_sm121::scale_cols_bf16_inplace")
+        def _scale_cols_bf16_inplace_fake(
+            out_bf16: torch.Tensor,
+            col_scale_f32: torch.Tensor,
+            bias_bf16: torch.Tensor | None,
+        ) -> None:
+            return None
+
+    if hasattr(torch.ops.m5nano_sm121, "lm_head_build_exact_screen_fp8"):
+        @torch.library.register_fake("m5nano_sm121::lm_head_build_exact_screen_fp8")
+        def _lm_head_build_exact_screen_fp8_fake(
+            w_fp8: torch.Tensor,
+            w_scale_swiz: torch.Tensor,
+            row_scale_f32: torch.Tensor,
+        ) -> torch.Tensor:
+            total = lm_head_exact_screen_bytes(int(w_fp8.shape[0]), int(w_fp8.shape[1]))
+            return torch.empty((total,), dtype=torch.uint8, device=w_fp8.device)
+
+    if hasattr(torch.ops.m5nano_sm121, "lm_head_exact_screen_argmax_fp8"):
+        @torch.library.register_fake("m5nano_sm121::lm_head_exact_screen_argmax_fp8")
+        def _lm_head_exact_screen_argmax_fp8_fake(
+            x_bf16: torch.Tensor,
+            w_fp8: torch.Tensor,
+            w_scale_swiz: torch.Tensor,
+            row_scale_f32: torch.Tensor,
+            screen_buf: torch.Tensor,
+            vocab_start: int,
+            out_max_logit: torch.Tensor,
+            out_best_id: torch.Tensor,
+        ) -> None:
+            return None
+
+    if hasattr(torch.ops.m5nano_sm121, "mtp_q2_build_draft_head_fp8"):
+        @torch.library.register_fake("m5nano_sm121::mtp_q2_build_draft_head_fp8")
+        def _mtp_q2_build_draft_head_fp8_fake(
+            w_fp8: torch.Tensor,
+            w_scale_swiz: torch.Tensor,
+            row_scale_f32: torch.Tensor,
+        ) -> torch.Tensor:
+            total = mtp_q2_draft_head_bytes(int(w_fp8.shape[0]), int(w_fp8.shape[1]))
+            return torch.empty((total,), dtype=torch.uint8, device=w_fp8.device)
+
+    if hasattr(torch.ops.m5nano_sm121, "mtp_q2_draft_block_stats_fp8"):
+        @torch.library.register_fake("m5nano_sm121::mtp_q2_draft_block_stats_fp8")
+        def _mtp_q2_draft_block_stats_fp8_fake(
+            x_bf16: torch.Tensor,
+            w_fp8: torch.Tensor,
+            w_scale_swiz: torch.Tensor,
+            row_scale_f32: torch.Tensor,
+            q2_buf: torch.Tensor,
+            idx_mapping: torch.Tensor,
+            temperature: torch.Tensor,
+            vocab_start: int,
+            blk_raw_max: torch.Tensor,
+            blk_best_id: torch.Tensor,
+            blk_s_max: torch.Tensor,
+            blk_s_sum: torch.Tensor,
+        ) -> None:
+            return None
+
     _LOADED = True
     return True
 
@@ -1703,3 +1793,194 @@ def sm121_mtp_dual_rmsnorm_cat_mxfp8(
         False,
     )
     return out_bf16
+
+
+def spark_mxfp8_gemv_w8a16_enabled() -> bool:
+    return os.environ.get("SPARK_M5_MXFP8_GEMV_W8A16", "1") not in (
+        "0",
+        "false",
+        "False",
+        "off",
+        "OFF",
+    )
+
+
+def spark_fast_fp8_lmhead_enabled() -> bool:
+    return os.environ.get("SPARK_M5_FAST_FP8_LMHEAD", "0") not in (
+        "0",
+        "false",
+        "False",
+        "off",
+        "OFF",
+    )
+
+
+def sm121_mxfp8_effective_max_m(k: int, norm_mode: int, max_small_m: int) -> int:
+    if max_small_m <= 0 or k <= 0:
+        return 0
+    extra = 64 if norm_mode == 1 else 0
+    if 16 * 2 * k + extra <= 49152:
+        narrow_cap = int(os.environ.get("SPARK_M5_SMALL_M_MXFP8_NARROW_MAX_M", "16"))
+        return max(0, min(max(max_small_m, narrow_cap), 16))
+    return max(0, min(max_small_m, 8))
+
+
+def _sm121_bf16_mxfp8_dual_gemv_dispatch(
+    x_bf16: torch.Tensor,
+    q_fp8: torch.Tensor | None,
+    q_scale: torch.Tensor | None,
+    w0_bf16: torch.Tensor,
+    w1_fp8: torch.Tensor,
+    w1_scale: torch.Tensor,
+    out0_fp32: bool,
+    max_small_m: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+        _sm121_mxfp8_linear_dispatch,
+    )
+
+    m, k = int(x_bf16.shape[0]), int(x_bf16.shape[1])
+    n0, n1 = int(w0_bf16.shape[0]), int(w1_fp8.shape[0])
+    dt0 = torch.float32 if out0_fp32 else torch.bfloat16
+    if m == 0:
+        return (
+            torch.empty((0, n0), dtype=dt0, device=w0_bf16.device),
+            torch.empty((0, n1), dtype=torch.bfloat16, device=w1_fp8.device),
+        )
+    eff_max_m = sm121_mxfp8_effective_max_m(k, 0, max_small_m)
+    pad_n1 = ((n1 + 127) // 128) * 128
+    if (
+        1 <= m <= eff_max_m
+        and 128 <= k <= _BF16_SMALL_M_MAX_K
+        and (k % 128) == 0
+        and spark_mxfp8_gemv_w8a16_enabled()
+        and x_bf16.is_cuda
+        and x_bf16.dtype == torch.bfloat16
+        and x_bf16.stride(1) == 1
+        and w0_bf16.is_cuda
+        and w0_bf16.dtype == torch.bfloat16
+        and w0_bf16.is_contiguous()
+        and w1_fp8.is_cuda
+        and w1_fp8.is_contiguous()
+        and w1_scale.is_cuda
+        and w1_scale.is_contiguous()
+        and w1_scale.dtype == torch.uint8
+        and w1_scale.numel() >= pad_n1 * (k // 32)
+        and ensure_sm121_ops_loaded()
+        and hasattr(torch.ops.m5nano_sm121, "bf16_mxfp8_dual_gemv")
+    ):
+        out0 = torch.empty((m, n0), dtype=dt0, device=w0_bf16.device)
+        out1 = torch.empty((m, n1), dtype=torch.bfloat16, device=w1_fp8.device)
+        torch.ops.m5nano_sm121.bf16_mxfp8_dual_gemv(
+            x_bf16, w0_bf16, w1_fp8, w1_scale, out0, out1
+        )
+        return out0, out1
+
+    out0 = _sm121_bf16_gemv_dispatch(x_bf16, w0_bf16, None, out0_fp32, max_small_m)
+    out1 = _sm121_mxfp8_linear_dispatch(
+        x_bf16, q_fp8, q_scale, w1_fp8, w1_scale, None, max_small_m
+    )
+    return out0, out1
+
+
+def _sm121_bf16_mxfp8_dual_gemv_dispatch_fake(
+    x_bf16: torch.Tensor,
+    q_fp8: torch.Tensor | None,
+    q_scale: torch.Tensor | None,
+    w0_bf16: torch.Tensor,
+    w1_fp8: torch.Tensor,
+    w1_scale: torch.Tensor,
+    out0_fp32: bool,
+    max_small_m: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del q_fp8, q_scale, w1_scale, max_small_m
+    dt0 = torch.float32 if out0_fp32 else torch.bfloat16
+    return (
+        torch.empty((x_bf16.shape[0], w0_bf16.shape[0]), dtype=dt0, device=w0_bf16.device),
+        torch.empty((x_bf16.shape[0], w1_fp8.shape[0]), dtype=torch.bfloat16, device=w1_fp8.device),
+    )
+
+
+def _sm121_mxfp8_rmsnorm_gemv_dispatch(
+    x: torch.Tensor,
+    norm_weight: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    eps: float,
+    max_small_m: int,
+) -> torch.Tensor:
+    from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+        _sm121_mxfp8_linear_dispatch,
+    )
+
+    m, k = int(x.shape[0]), int(x.shape[1])
+    n = int(weight.shape[0])
+    if m == 0:
+        return torch.empty((0, n), dtype=torch.bfloat16, device=weight.device)
+    eff_max_m = sm121_mxfp8_effective_max_m(k, 1, max_small_m)
+    pad_n = ((n + 127) // 128) * 128
+    if (
+        1 <= m <= eff_max_m
+        and 128 <= k <= _BF16_SMALL_M_MAX_K
+        and (k % 128) == 0
+        and spark_mxfp8_gemv_w8a16_enabled()
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.stride(1) == 1
+        and norm_weight.is_cuda
+        and norm_weight.dtype == torch.bfloat16
+        and norm_weight.is_contiguous()
+        and weight.is_cuda
+        and weight.is_contiguous()
+        and weight_scale.is_cuda
+        and weight_scale.is_contiguous()
+        and weight_scale.dtype == torch.uint8
+        and weight_scale.numel() >= pad_n * (k // 32)
+        and ensure_sm121_ops_loaded()
+        and hasattr(torch.ops.m5nano_sm121, "mxfp8_w8a16_small_m_gemv")
+    ):
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=weight.device)
+        torch.ops.m5nano_sm121.mxfp8_w8a16_small_m_gemv(
+            x, weight, weight_scale, None, None, norm_weight, None, float(eps), 0, 1, out
+        )
+        return out
+
+    if x.is_cuda and x.stride(1) == 1 and not x.is_contiguous():
+        normed = _sm121_strided_rmsnorm(x, norm_weight, float(eps))
+    else:
+        x_c = x if x.is_contiguous() else x.contiguous()
+        if x_c.is_cuda and hasattr(torch.ops, "_C") and hasattr(torch.ops._C, "rms_norm"):
+            normed = torch.empty_like(x_c)
+            torch.ops._C.rms_norm(normed, x_c, norm_weight, float(eps))
+        else:
+            xf = x_c.float()
+            rstd = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+            normed = (xf * rstd * norm_weight.float()).to(x_c.dtype)
+    return _sm121_mxfp8_linear_dispatch(normed, None, None, weight, weight_scale, None, 0)
+
+
+def _sm121_mxfp8_rmsnorm_gemv_dispatch_fake(
+    x: torch.Tensor,
+    norm_weight: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    eps: float,
+    max_small_m: int,
+) -> torch.Tensor:
+    del norm_weight, weight_scale, eps, max_small_m
+    return torch.empty(
+        (x.shape[0], weight.shape[0]), dtype=torch.bfloat16, device=weight.device
+    )
+
+
+direct_register_custom_op(
+    op_name="sm121_bf16_mxfp8_dual_gemv_dispatch",
+    op_func=_sm121_bf16_mxfp8_dual_gemv_dispatch,
+    fake_impl=_sm121_bf16_mxfp8_dual_gemv_dispatch_fake,
+)
+
+direct_register_custom_op(
+    op_name="sm121_mxfp8_rmsnorm_gemv_dispatch",
+    op_func=_sm121_mxfp8_rmsnorm_gemv_dispatch,
+    fake_impl=_sm121_mxfp8_rmsnorm_gemv_dispatch_fake,
+)

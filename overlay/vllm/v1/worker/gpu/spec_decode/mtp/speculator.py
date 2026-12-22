@@ -861,6 +861,9 @@ class MTPSpeculator(AutoRegressiveSpeculator):
     ) -> None:
         self._vp_greedy_stats = False
         self._vp_bf16_weight = None
+        self._vp_fp8_weight = None
+        self._vp_fp8_scale = None
+        self._vp_fp8_row_scale = None
         self._q2_draft_buf = None
         if os.environ.get("SPARK_M5_VP_DRAFT_GREEDY", "1") == "0":
             return
@@ -901,8 +904,62 @@ class MTPSpeculator(AutoRegressiveSpeculator):
         self._vp_greedy_stats = True
 
         target_w = getattr(target_head, "weight", None)
+        target_ws = getattr(target_head, "weight_scale", None)
+        target_rs = getattr(target_head, "row_scale", None)
         target_si = getattr(target_head, "shard_indices", None)
         if (
+            os.environ.get("SPARK_M5_VP_BF16_RESCORE", "1") != "0"
+            and isinstance(target_w, torch.Tensor)
+            and target_w.dtype == torch.float8_e4m3fn
+            and isinstance(target_ws, torch.Tensor)
+            and target_ws.dtype == torch.uint8
+            and isinstance(target_rs, torch.Tensor)
+            and target_rs.dtype == torch.float32
+            and target_w.ndim == 2
+            and int(target_w.shape[0]) >= self._vp_local_vocab
+            and int(target_w.shape[1]) == int(self.hidden_size)
+            and (
+                target_si is None
+                or int(target_si.org_vocab_start_index) == self._vp_vocab_start
+            )
+        ):
+            from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
+                ensure_sm121_ops_loaded,
+            )
+
+            self._vp_hidden_size = int(self.hidden_size)
+            if (
+                os.environ.get("SPARK_M5_Q2_DRAFT_LM_HEAD", "1")
+                not in ("0", "false", "False", "off", "OFF")
+                and target_w.is_cuda
+                and target_w.is_contiguous()
+                and target_ws.is_cuda
+                and target_ws.is_contiguous()
+                and target_rs.is_cuda
+                and target_rs.is_contiguous()
+                and 128 <= self._vp_hidden_size <= 8192
+                and (self._vp_hidden_size % 128) == 0
+                and hasattr(draft_model, "_norm_for_head")
+                and ensure_sm121_ops_loaded()
+                and hasattr(torch.ops.m5nano_sm121, "mtp_q2_build_draft_head_fp8")
+                and hasattr(torch.ops.m5nano_sm121, "mtp_q2_draft_block_stats_fp8")
+            ):
+                self._vp_fp8_weight = target_w
+                self._vp_fp8_scale = target_ws
+                self._vp_fp8_row_scale = target_rs
+                self._q2_draft_buf = torch.ops.m5nano_sm121.mtp_q2_build_draft_head_fp8(
+                    target_w[: self._vp_local_vocab],
+                    target_ws,
+                    target_rs[: self._vp_local_vocab],
+                )
+                logger.info_once(
+                    "Wave 6F SM121 2-bit Lloyd-Max Q2 draft lm_head + Top-4 Row-Scaled-MXFP8 rescore ready "
+                    "(shard [%d, %d), %.1f MiB Q2 buffer, 0 extra target head copy).",
+                    self._vp_vocab_start,
+                    self._vp_vocab_start + self._vp_local_vocab,
+                    float(self._q2_draft_buf.numel()) / (1024.0 * 1024.0),
+                )
+        elif (
             os.environ.get("SPARK_M5_VP_BF16_RESCORE", "1") != "0"
             and isinstance(target_w, torch.Tensor)
             and target_w.dtype == torch.bfloat16
@@ -1006,7 +1063,11 @@ class MTPSpeculator(AutoRegressiveSpeculator):
     ) -> torch.Tensor:
         if (
             draft_logits is not None
-            or (self.use_local_argmax_reduction and self._vp_bf16_weight is None)
+            or (
+                self.use_local_argmax_reduction
+                and self._vp_bf16_weight is None
+                and self._vp_fp8_weight is None
+            )
             or not self._vp_greedy_stats
         ):
             return super().sample_draft(
@@ -1020,9 +1081,37 @@ class MTPSpeculator(AutoRegressiveSpeculator):
             )
 
         w_bf16 = self._vp_bf16_weight
+        w_fp8 = self._vp_fp8_weight
         q2_buf = self._q2_draft_buf
         nblk = self._vp_nblk
-        if q2_buf is not None and w_bf16 is not None:
+        if q2_buf is not None and w_fp8 is not None:
+            assert self._vp_fp8_scale is not None and self._vp_fp8_row_scale is not None
+            normed = self.model._norm_for_head(hidden_states)
+            normed_2d = normed.reshape(-1, self._vp_hidden_size)
+            rows = int(normed_2d.shape[0])
+            if rows == 0:
+                return self._vp_sampled[:0]
+            if rows > self._vp_cap_rows:
+                self._ensure_vp_scratch(rows)
+            if normed_2d.dtype != torch.bfloat16:
+                normed_2d = normed_2d.to(torch.bfloat16)
+            if normed_2d.stride(-1) != 1:
+                normed_2d = normed_2d.contiguous()
+            torch.ops.m5nano_sm121.mtp_q2_draft_block_stats_fp8(
+                normed_2d,
+                w_fp8[: self._vp_local_vocab],
+                self._vp_fp8_scale,
+                self._vp_fp8_row_scale[: self._vp_local_vocab],
+                q2_buf,
+                idx_mapping,
+                temperature,
+                self._vp_vocab_start,
+                self._vp_blk_raw_max[:rows],
+                self._vp_blk_best_id[:rows],
+                self._vp_blk_s_max[:rows],
+                self._vp_blk_s_sum[:rows],
+            )
+        elif q2_buf is not None and w_bf16 is not None:
             normed = self.model._norm_for_head(hidden_states)
             normed_2d = normed.reshape(-1, self._vp_hidden_size)
             rows = int(normed_2d.shape[0])

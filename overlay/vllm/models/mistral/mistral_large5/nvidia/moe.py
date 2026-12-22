@@ -568,6 +568,33 @@ class MistralLatentMoE(nn.Module):
             and down_w.dtype == torch.bfloat16
         )
 
+    def _can_fuse_bf16_mxfp8_router_down_proj(
+        self,
+        router_input: torch.Tensor,
+        down_proj_input: torch.Tensor | QuantizedActivation,
+    ) -> bool:
+        gate_w = getattr(self.gate, "weight", None)
+        down_w = getattr(self.routed_expert_down_proj, "weight", None)
+        down_ws = getattr(self.routed_expert_down_proj, "weight_scale", None)
+        same_or_qa = isinstance(down_proj_input, QuantizedActivation) or (
+            isinstance(down_proj_input, torch.Tensor)
+            and down_proj_input.data_ptr() == router_input.data_ptr()
+        )
+        return (
+            same_or_qa
+            and router_input.ndim == 2
+            and router_input.dtype == torch.bfloat16
+            and getattr(self.routed_expert_down_proj, "bias", None) is None
+            and getattr(self.gate, "bias", None) is None
+            and isinstance(gate_w, torch.Tensor)
+            and gate_w.dtype == torch.bfloat16
+            and isinstance(down_w, torch.Tensor)
+            and down_w.dtype == torch.float8_e4m3fn
+            and isinstance(down_ws, torch.Tensor)
+            and down_ws.dtype == torch.uint8
+            and hasattr(torch.ops.vllm, "sm121_bf16_mxfp8_dual_gemv_dispatch")
+        )
+
     def _can_fuse_bf16_norm_up_proj(self, x: torch.Tensor) -> bool:
         up_w = getattr(self.routed_expert_up_proj, "weight", None)
         norm_w = getattr(self.routed_expert_norm, "weight", None)
@@ -584,6 +611,23 @@ class MistralLatentMoE(nn.Module):
             and norm_w.dtype == torch.bfloat16
         )
 
+    def _can_fuse_mxfp8_norm_up_proj(self, x: torch.Tensor) -> bool:
+        up_w = getattr(self.routed_expert_up_proj, "weight", None)
+        up_ws = getattr(self.routed_expert_up_proj, "weight_scale", None)
+        norm_w = getattr(self.routed_expert_norm, "weight", None)
+        return (
+            x.ndim == 2
+            and x.dtype == torch.bfloat16
+            and getattr(self.routed_expert_up_proj, "bias", None) is None
+            and isinstance(up_w, torch.Tensor)
+            and up_w.dtype == torch.float8_e4m3fn
+            and isinstance(up_ws, torch.Tensor)
+            and up_ws.dtype == torch.uint8
+            and isinstance(norm_w, torch.Tensor)
+            and norm_w.dtype == torch.bfloat16
+            and hasattr(torch.ops.vllm, "sm121_mxfp8_rmsnorm_gemv_dispatch")
+        )
+
     def routed_frontend(
         self,
         router_input: torch.Tensor,
@@ -597,6 +641,29 @@ class MistralLatentMoE(nn.Module):
                 router_input,
                 self.gate.weight,
                 self.routed_expert_down_proj.weight,
+                True,
+                max_small_m,
+            )
+        if max_small_m > 0 and self._can_fuse_bf16_mxfp8_router_down_proj(
+            router_input, down_proj_input
+        ):
+            q_data = (
+                down_proj_input.data
+                if isinstance(down_proj_input, QuantizedActivation)
+                else None
+            )
+            q_scale = (
+                down_proj_input.scale
+                if isinstance(down_proj_input, QuantizedActivation)
+                else None
+            )
+            return torch.ops.vllm.sm121_bf16_mxfp8_dual_gemv_dispatch(
+                router_input,
+                q_data,
+                q_scale,
+                self.gate.weight,
+                self.routed_expert_down_proj.weight,
+                self.routed_expert_down_proj.weight_scale,
                 True,
                 max_small_m,
             )
@@ -682,6 +749,21 @@ class MistralLatentMoE(nn.Module):
                 float(self.routed_expert_norm.variance_epsilon),
                 max_small_m,
             )
+        if max_small_m > 0 and self._can_fuse_mxfp8_norm_up_proj(routed_output):
+            from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+                _sm121_small_m_gemv_max_tokens,
+            )
+
+            mxfp8_m = _sm121_small_m_gemv_max_tokens()
+            if mxfp8_m > 0:
+                return torch.ops.vllm.sm121_mxfp8_rmsnorm_gemv_dispatch(
+                    routed_output,
+                    self.routed_expert_norm.weight,
+                    self.routed_expert_up_proj.weight,
+                    self.routed_expert_up_proj.weight_scale,
+                    float(self.routed_expert_norm.variance_epsilon),
+                    mxfp8_m,
+                )
         if not routed_output.is_contiguous():
             if (
                 routed_output.is_cuda

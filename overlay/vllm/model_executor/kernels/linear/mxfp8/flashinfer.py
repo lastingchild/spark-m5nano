@@ -54,7 +54,17 @@ def _sm121_small_m_gemv_max_tokens() -> int:
     ):
         return 0
     raw = int(os.environ.get("SPARK_M5_SMALL_M_MXFP8_MAX_M", "8"))
-    return max(0, min(raw, 8))
+    return max(0, min(raw, 16))
+
+
+def _sm121_effective_mxfp8_max_m(k: int, max_small_m: int, prequant: bool) -> int:
+    if max_small_m <= 0 or k <= 0:
+        return 0
+    row_bytes = ((k * 9) // 8) if prequant else (2 * k)
+    if 16 * row_bytes <= 49152:
+        narrow = int(os.environ.get("SPARK_M5_SMALL_M_MXFP8_NARROW_MAX_M", "16"))
+        return max(0, min(max(max_small_m, narrow), 16))
+    return max(0, min(max_small_m, 8))
 
 
 def _sm121_mxfp8_linear_dispatch(
@@ -73,8 +83,9 @@ def _sm121_mxfp8_linear_dispatch(
         assert x_bf16 is not None
         num_rows = int(x_bf16.shape[0])
 
+    eff_max_m = _sm121_effective_mxfp8_max_m(k, max_small_m, q_fp8 is not None)
     if (
-        1 <= num_rows <= max_small_m
+        1 <= num_rows <= eff_max_m
         and k <= _SMALL_M_GEMV_MAX_K
         and (k % 128) == 0
         and weight.is_cuda
@@ -116,6 +127,25 @@ def _sm121_mxfp8_linear_dispatch(
             output = torch.empty(
                 (num_rows, n), dtype=torch.bfloat16, device=weight.device
             )
+            if (
+                os.environ.get("SPARK_M5_MXFP8_GEMV_W8A16", "1")
+                not in ("0", "false", "False", "off", "OFF")
+                and hasattr(torch.ops.m5nano_sm121, "mxfp8_w8a16_small_m_gemv")
+            ):
+                torch.ops.m5nano_sm121.mxfp8_w8a16_small_m_gemv(
+                    x_2d,
+                    weight,
+                    weight_scale,
+                    None,
+                    bias,
+                    None,
+                    None,
+                    0.0,
+                    0,
+                    0,
+                    output,
+                )
+                return output
             torch.ops.m5nano_sm121.mxfp8_small_m_gemv(
                 x_2d,
                 None,
@@ -198,8 +228,9 @@ def _sm121_mxfp8_linear_into_packed(
         return
 
     out_view = packed_buf.narrow(1, col_offset, num_cols)
+    eff_max_m = _sm121_effective_mxfp8_max_m(k, max_small_m, q_fp8 is not None)
     if (
-        1 <= num_rows <= max_small_m
+        1 <= num_rows <= eff_max_m
         and k <= _SMALL_M_GEMV_MAX_K
         and (k % 128) == 0
         and weight.is_cuda
@@ -238,6 +269,25 @@ def _sm121_mxfp8_linear_into_packed(
                 return
         elif x_bf16 is not None and x_bf16.dtype == torch.bfloat16:
             x_2d = x_bf16 if x_bf16.stride(1) == 1 else x_bf16.contiguous()
+            if (
+                os.environ.get("SPARK_M5_MXFP8_GEMV_W8A16", "1")
+                not in ("0", "false", "False", "off", "OFF")
+                and hasattr(torch.ops.m5nano_sm121, "mxfp8_w8a16_small_m_gemv")
+            ):
+                torch.ops.m5nano_sm121.mxfp8_w8a16_small_m_gemv(
+                    x_2d,
+                    weight,
+                    weight_scale,
+                    None,
+                    bias,
+                    None,
+                    None,
+                    0.0,
+                    0,
+                    0,
+                    out_view,
+                )
+                return
             torch.ops.m5nano_sm121.mxfp8_small_m_gemv(
                 x_2d,
                 None,

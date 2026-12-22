@@ -39,6 +39,11 @@ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivati
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.quantization.base_config import (
+    QuantizationConfig,
+    QuantizeMethodBase,
+)
+from vllm.model_executor.utils import set_weight_attrs
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
     MambaStateCopyFuncCalculator,
@@ -102,6 +107,7 @@ from vllm.models.mistral.mistral_large5.nvidia.routed_moe_overlap import (
 )
 from vllm.models.mistral.mistral_large5.nvidia.sm121_ops import (
     ensure_sm121_ops_loaded,
+    spark_fast_fp8_lmhead_enabled,
     spark_zerocopy_packed_ar_enabled,
 )
 from vllm.models.mistral.mistral_large5.nvidia.sp_prefill_overlap import (
@@ -171,6 +177,40 @@ def mxfp8_scale_exponents(scale: torch.Tensor) -> torch.Tensor:
     return ((bits >> 23) & 0xFF).to(torch.uint8)
 
 
+def _quantize_f32_blocks_to_mxfp8_mse(
+    y: torch.Tensor,
+    use_mse: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize `[R, G, 32]` FP32 blocks to `(E4M3, UE8M0, dequant_f32)` with optional 2-exp L2-MSE."""
+    finfo = torch.finfo(MXFP8_VALUE_DTYPE)
+    amax = y.abs().amax(dim=-1)
+    bits = (amax * (1.0 / 448.0)).view(torch.int32)
+    exponent = (bits >> 23) & 0xFF
+    mantissa = bits & 0x7FFFFF
+    round_up = ((mantissa != 0) & ((exponent != 0) | (mantissa > 0x400000))).to(
+        torch.int32
+    )
+    e_hi = torch.clamp(exponent + round_up, min=1, max=254)
+    e_hi = torch.where(amax == 0.0, torch.full_like(e_hi, 127), e_hi)
+    sc_hi = (e_hi << 23).view(torch.float32)
+    q_hi = (y / sc_hi.unsqueeze(-1)).clamp(finfo.min, finfo.max).to(MXFP8_VALUE_DTYPE)
+    deq_hi = q_hi.float() * sc_hi.unsqueeze(-1)
+    if not use_mse:
+        return q_hi, e_hi.to(torch.uint8), deq_hi
+
+    e_lo = torch.clamp(e_hi - 1, min=1, max=254)
+    sc_lo = (e_lo << 23).view(torch.float32)
+    q_lo = (y / sc_lo.unsqueeze(-1)).clamp(finfo.min, finfo.max).to(MXFP8_VALUE_DTYPE)
+    deq_lo = q_lo.float() * sc_lo.unsqueeze(-1)
+    err_hi = (y - deq_hi).square().sum(dim=-1)
+    err_lo = (y - deq_lo).square().sum(dim=-1)
+    take_lo = (amax > 0.0) & (err_lo < err_hi)
+    q_out = torch.where(take_lo.unsqueeze(-1), q_lo, q_hi)
+    e_out = torch.where(take_lo, e_lo, e_hi).to(torch.uint8)
+    deq_out = torch.where(take_lo.unsqueeze(-1), deq_lo, deq_hi)
+    return q_out, e_out, deq_out
+
+
 def quantize_unscaled_bf16_weight_to_mxfp8(
     weight: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -185,28 +225,63 @@ def quantize_unscaled_bf16_weight_to_mxfp8(
         and torch.cuda.is_initialized()
     ):
         dev = torch.device("cuda", current_platform.current_device())
-        w_dev = weight.to(dev, non_blocking=True)
     else:
-        w_dev = weight
-    y = w_dev.float().reshape(rows, cols // 32, 32)
-    amax = y.abs().amax(dim=-1)
-    bits = (amax * (1.0 / 448.0)).view(torch.int32)
-    exponent = (bits >> 23) & 0xFF
-    mantissa = bits & 0x7FFFFF
-    round_up = ((mantissa != 0) & ((exponent != 0) | (mantissa > 0x400000))).to(
-        torch.int32
+        dev = weight.device
+    use_mse = os.environ.get("SPARK_M5_MXFP8_MSE_SCALE", "1") not in (
+        "0",
+        "false",
+        "False",
+        "off",
+        "OFF",
     )
-    e8m0_i32 = torch.clamp(exponent + round_up, min=1, max=254)
-    e8m0_i32 = torch.where(amax == 0.0, torch.full_like(e8m0_i32, 127), e8m0_i32)
-    scale_f32 = (e8m0_i32 << 23).view(torch.float32)
-    finfo = torch.finfo(MXFP8_VALUE_DTYPE)
-    qweight = (
-        (y / scale_f32.unsqueeze(-1))
-        .clamp(finfo.min, finfo.max)
-        .to(MXFP8_VALUE_DTYPE)
-        .reshape(rows, cols)
-    )
-    return qweight, e8m0_i32.to(torch.uint8)
+    n_groups = cols // 32
+    qweight = torch.empty((rows, cols), dtype=MXFP8_VALUE_DTYPE, device=dev)
+    qscale = torch.empty((rows, n_groups), dtype=torch.uint8, device=dev)
+    chunk = 4096
+    for off in range(0, rows, chunk):
+        end = min(rows, off + chunk)
+        w_sub = weight[off:end].to(device=dev, dtype=torch.float32, non_blocking=True)
+        q_sub, e_sub, _ = _quantize_f32_blocks_to_mxfp8_mse(
+            w_sub.reshape(end - off, n_groups, 32), use_mse=use_mse
+        )
+        qweight[off:end].copy_(q_sub.reshape(end - off, cols))
+        qscale[off:end].copy_(e_sub)
+    return qweight, qscale
+
+
+def quantize_bf16_to_rowscaled_mxfp8(
+    weight: torch.Tensor,
+    n_grid: int = 9,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """9-phase row-scale + L2-MSE block-32 MXFP8 `(E4M3, UE8M0, row_scale_f32)` quantizer for `lm_head`."""
+    rows, cols = int(weight.shape[0]), int(weight.shape[1])
+    assert cols % 32 == 0, f"Row-scaled MXFP8 requires K % 32 == 0, got {cols}"
+    n_groups = cols // 32
+    y = weight.float().reshape(rows, n_groups, 32)
+    best_err = torch.full((rows,), float("inf"), dtype=torch.float32, device=y.device)
+    best_q = torch.empty((rows, n_groups, 32), dtype=MXFP8_VALUE_DTYPE, device=y.device)
+    best_e = torch.empty((rows, n_groups), dtype=torch.uint8, device=y.device)
+    best_alpha = torch.ones((rows,), dtype=torch.float32, device=y.device)
+    grid = max(1, int(n_grid))
+    for gi in range(grid):
+        frac = 0.0 if grid == 1 else (-0.5 + (gi + 0.5) / float(grid))
+        alpha = float(2.0 ** frac)
+        q_c, e_c, deq_c = _quantize_f32_blocks_to_mxfp8_mse(y * (1.0 / alpha), use_mse=True)
+        row_err = (y - deq_c * alpha).square().sum(dim=(1, 2))
+        better = row_err < best_err
+        if gi == 0:
+            best_err.copy_(row_err)
+            best_q.copy_(q_c)
+            best_e.copy_(e_c)
+            best_alpha.fill_(alpha)
+        else:
+            best_err = torch.where(better, row_err, best_err)
+            best_q = torch.where(better[:, None, None], q_c, best_q)
+            best_e = torch.where(better[:, None], e_c, best_e)
+            best_alpha = torch.where(
+                better, torch.full_like(best_alpha, alpha), best_alpha
+            )
+    return best_q.reshape(rows, cols), best_e, best_alpha
 
 
 def quantize_weight_to_mxfp8(
@@ -1752,6 +1827,204 @@ def prepare_ml5_weights(
     )
 
 
+
+class _Sm121FastFp8VocabLinearMethod(QuantizeMethodBase):
+    """Streaming load-time 9-phase row-scaled MXFP8 quantization for target `lm_head` in `PROFILE=fast`.
+
+    - Default `PROFILE=lossless` never activates this method (`SPARK_M5_FAST_FP8_LMHEAD=0`).
+    - Frees ~743 MiB on TP=1 (~371.5 MiB/rank on TP=2) with zero transient 1.50 GiB BF16 startup spike.
+    - Runs 1-launch W8A16 exact-BF16-activation GEMV for `M <= 12` (`KL_mean ~ 2e-5`) and
+      189 TFLOPS SM121 `mm_mxfp8` Tensor Core + 0-alloc `scale_cols_bf16_inplace` for `M > 12`.
+    """
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs: object,
+    ) -> None:
+        del input_size, output_size, params_dtype, extra_weight_attrs
+        n_shard = sum(output_partition_sizes)
+        k = input_size_per_partition
+        assert k % 128 == 0, f"SM121 Fast FP8 lm_head needs K % 128 == 0, got {k}"
+        pad_n = ((n_shard + 127) // 128) * 128
+        weight = nn.Parameter(
+            torch.zeros((n_shard, k), dtype=MXFP8_VALUE_DTYPE),
+            requires_grad=False,
+        )
+        weight_scale = nn.Parameter(
+            torch.full((pad_n * (k // 32),), 127, dtype=torch.uint8),
+            requires_grad=False,
+        )
+        row_scale = nn.Parameter(
+            torch.ones((n_shard,), dtype=torch.float32),
+            requires_grad=False,
+        )
+        layer.register_parameter("weight", weight)
+        layer.register_parameter("weight_scale", weight_scale)
+        layer.register_parameter("row_scale", row_scale)
+        layer._raw_weight_scale_2d = torch.full(
+            (n_shard, k // 32), 127, dtype=torch.uint8
+        )
+        layer.fast_fp8_in_features = k
+
+        def _streaming_loader(param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
+            from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+                swizzle_mxfp8_scale,
+            )
+
+            idx = layer.shard_indices
+            src0 = int(idx.org_vocab_start_index)
+            src1 = int(idx.org_vocab_end_index)
+            n_org = src1 - src0
+            dev = param.device
+            n_grid = max(1, int(os.environ.get("SPARK_M5_FAST_FP8_LMHEAD_GRID", "9")))
+            raw_sc = torch.full(
+                (n_shard, k // 32), 127, dtype=torch.uint8, device=dev
+            )
+            chunk = 8192
+            for off in range(0, n_org, chunk):
+                rows = min(chunk, n_org - off)
+                w_chunk = loaded_weight[src0 + off : src0 + off + rows].to(
+                    device=dev, dtype=torch.bfloat16
+                )
+                qw, qe, qrs = quantize_bf16_to_rowscaled_mxfp8(w_chunk, n_grid=n_grid)
+                param.data[off : off + rows].copy_(qw)
+                raw_sc[off : off + rows].copy_(qe)
+                layer.row_scale.data[off : off + rows].copy_(qrs)
+                del w_chunk, qw, qe, qrs
+            swiz = swizzle_mxfp8_scale(raw_sc, M=n_shard, K=k).reshape(-1)
+            layer.weight_scale.data.copy_(swiz)
+            layer._raw_weight_scale_2d = None
+            logger.info_once(
+                "SPARK_M5_FAST_FP8_LMHEAD=1: stream-quantized target lm_head (%d x %d) "
+                "to 9-phase row-scaled SM121 MXFP8 (%.1f MiB/rank, saved ~%.1f MiB/rank).",
+                n_shard,
+                k,
+                (
+                    param.data.nbytes
+                    + layer.weight_scale.data.nbytes
+                    + layer.row_scale.data.nbytes
+                )
+                / (1024.0 * 1024.0),
+                (
+                    2 * n_shard * k
+                    - (
+                        param.data.nbytes
+                        + layer.weight_scale.data.nbytes
+                        + layer.row_scale.data.nbytes
+                    )
+                )
+                / (1024.0 * 1024.0),
+            )
+
+        set_weight_attrs(
+            weight,
+            {"input_dim": 1, "output_dim": 0, "weight_loader": _streaming_loader},
+        )
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        layer._raw_weight_scale_2d = None
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+            mxfp8_e4m3_quantize,
+        )
+        from vllm.utils import flashinfer as vllm_flashinfer
+
+        x_2d = x.reshape(-1, x.shape[-1])
+        if x_2d.dtype != torch.bfloat16:
+            x_2d = x_2d.to(torch.bfloat16)
+        if x_2d.stride(-1) != 1:
+            x_2d = x_2d.contiguous()
+        m = int(x_2d.shape[0])
+        n = int(layer.weight.shape[0])
+        if m == 0:
+            return torch.empty(
+                (*x.shape[:-1], n), dtype=torch.bfloat16, device=x_2d.device
+            )
+        gemv_max_m = max(
+            1, min(int(os.environ.get("SPARK_M5_FAST_FP8_LMHEAD_GEMV_MAX_M", "12")), 16)
+        )
+        if (
+            1 <= m <= gemv_max_m
+            and ensure_sm121_ops_loaded()
+            and hasattr(torch.ops.m5nano_sm121, "mxfp8_w8a16_small_m_gemv")
+        ):
+            out = torch.empty((m, n), dtype=torch.bfloat16, device=x_2d.device)
+            torch.ops.m5nano_sm121.mxfp8_w8a16_small_m_gemv(
+                x_2d,
+                layer.weight,
+                layer.weight_scale,
+                layer.row_scale,
+                bias,
+                None,
+                None,
+                0.0,
+                0,
+                0,
+                out,
+            )
+            return out.view(*x.shape[:-1], n)
+
+        q_fp8, q_scale = mxfp8_e4m3_quantize(x_2d, is_sf_swizzled_layout=True)
+        out = vllm_flashinfer.mm_mxfp8(
+            q_fp8,
+            layer.weight.t(),
+            q_scale,
+            layer.weight_scale,
+            out_dtype=torch.bfloat16,
+            backend="auto",
+        )
+        if ensure_sm121_ops_loaded() and hasattr(
+            torch.ops.m5nano_sm121, "scale_cols_bf16_inplace"
+        ):
+            torch.ops.m5nano_sm121.scale_cols_bf16_inplace(out, layer.row_scale, bias)
+        else:
+            out = (out.float() * layer.row_scale.unsqueeze(0)).to(torch.bfloat16)
+            if bias is not None:
+                out = out + bias
+        return out.view(*x.shape[:-1], n)
+
+
+class _Sm121FastFp8VocabQuantConfig(QuantizationConfig):
+    """Quant config attaching `_Sm121FastFp8VocabLinearMethod` to target `lm_head` in `PROFILE=fast`."""
+
+    def get_name(self) -> str:
+        return "m5nano_sm121_fast_fp8_vocab"
+
+    def get_supported_act_dtypes(self) -> list[torch.dtype]:
+        return [torch.bfloat16]
+
+    @classmethod
+    def get_min_capability(cls) -> int:
+        return 120
+
+    @staticmethod
+    def get_config_filenames() -> list[str]:
+        return []
+
+    @classmethod
+    def from_config(cls, config: dict) -> "_Sm121FastFp8VocabQuantConfig":
+        del config
+        return cls()
+
+    def get_quant_method(
+        self, layer: torch.nn.Module, prefix: str
+    ) -> _Sm121FastFp8VocabLinearMethod:
+        del layer, prefix
+        return _Sm121FastFp8VocabLinearMethod()
+
+
 class MistralLarge5ForCausalLM(
     nn.Module,
     MistralLarge5HybridState,
@@ -1777,10 +2050,24 @@ class MistralLarge5ForCausalLM(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
         if get_pp_group().is_last_rank:
+            use_fast_fp8_lmhead = (
+                spark_fast_fp8_lmhead_enabled()
+                and not bool(config.tie_word_embeddings)
+                and vllm_config.model_config.dtype == torch.bfloat16
+                and (int(config.hidden_size) % 128) == 0
+                and getattr(config, "softmax_tanh_gating", None) is None
+                and current_platform.is_cuda()
+                and current_platform.is_device_capability_family(120)
+            )
+            head_qcfg = (
+                _Sm121FastFp8VocabQuantConfig()
+                if use_fast_fp8_lmhead
+                else self.quant_config
+            )
             self.lm_head = ParallelLMHead(
                 config.vocab_size,
                 config.hidden_size,
-                quant_config=self.quant_config,
+                quant_config=head_qcfg,
                 prefix=maybe_prefix(prefix, "lm_head"),
             )
             if config.tie_word_embeddings:
@@ -1789,6 +2076,8 @@ class MistralLarge5ForCausalLM(
                 config.vocab_size,
                 soft_cap=getattr(config, "softmax_tanh_gating", None),
             )
+            if use_fast_fp8_lmhead:
+                self.logits_processor.head_dtype = torch.bfloat16
         else:
             self.lm_head = PPMissingLayer()
 
@@ -1948,6 +2237,17 @@ class MistralLarge5ForCausalLM(
     def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
         hs2d = hidden_states.reshape(-1, hidden_states.shape[-1])
         m = int(hs2d.shape[0])
+        qm = getattr(self.lm_head, "quant_method", None)
+        if isinstance(qm, _Sm121FastFp8VocabLinearMethod):
+            proc = getattr(self, "logits_processor", None)
+            if (
+                proc is not None
+                and getattr(proc, "soft_cap", None) is None
+                and getattr(proc, "scale", 1.0) == 1.0
+            ):
+                return qm.apply(
+                    self.lm_head, hs2d, getattr(self.lm_head, "bias", None)
+                )
         if (
             1 <= m <= self._bf16_small_m_lmhead_max_m
             and hs2d.dtype == torch.bfloat16
@@ -1984,12 +2284,25 @@ class MistralLarge5ForCausalLM(
             self._lm_head_screen_disabled = True
             return False
         w = getattr(self.lm_head, "weight", None)
+        ws = getattr(self.lm_head, "weight_scale", None)
+        rs = getattr(self.lm_head, "row_scale", None)
         si = getattr(self.lm_head, "shard_indices", None)
         proc = getattr(self, "logits_processor", None)
+        is_bf16_w = isinstance(w, torch.Tensor) and w.dtype == torch.bfloat16
+        is_fp8_w = (
+            isinstance(w, torch.Tensor)
+            and w.dtype == MXFP8_VALUE_DTYPE
+            and isinstance(ws, torch.Tensor)
+            and ws.dtype == torch.uint8
+            and ws.is_contiguous()
+            and isinstance(rs, torch.Tensor)
+            and rs.dtype == torch.float32
+            and rs.is_contiguous()
+        )
         if (
             not isinstance(w, torch.Tensor)
             or not w.is_cuda
-            or w.dtype != torch.bfloat16
+            or not (is_bf16_w or is_fp8_w)
             or w.ndim != 2
             or not w.is_contiguous()
             or int(w.shape[1]) < 128
@@ -2004,8 +2317,18 @@ class MistralLarge5ForCausalLM(
             or getattr(proc, "soft_cap", None) is not None
             or getattr(proc, "scale", 1.0) != 1.0
             or not ensure_sm121_ops_loaded()
-            or not hasattr(torch.ops.m5nano_sm121, "lm_head_build_exact_screen")
+        ):
+            self._lm_head_screen_disabled = True
+            return False
+        if is_bf16_w and (
+            not hasattr(torch.ops.m5nano_sm121, "lm_head_build_exact_screen")
             or not hasattr(torch.ops.m5nano_sm121, "lm_head_exact_screen_argmax")
+        ):
+            self._lm_head_screen_disabled = True
+            return False
+        if is_fp8_w and (
+            not hasattr(torch.ops.m5nano_sm121, "lm_head_build_exact_screen_fp8")
+            or not hasattr(torch.ops.m5nano_sm121, "lm_head_exact_screen_argmax_fp8")
         ):
             self._lm_head_screen_disabled = True
             return False
@@ -2016,9 +2339,18 @@ class MistralLarge5ForCausalLM(
         self._lm_head_screen_max_m = max(
             1, min(int(os.environ.get("SPARK_M5_LMHEAD_SCREEN_MAX_M", "8")), 8)
         )
-        self._lm_head_screen_buf = torch.ops.m5nano_sm121.lm_head_build_exact_screen(
-            w_valid
-        )
+        self._lm_head_screen_is_fp8 = bool(is_fp8_w)
+        if is_fp8_w:
+            assert ws is not None and rs is not None
+            self._lm_head_screen_buf = (
+                torch.ops.m5nano_sm121.lm_head_build_exact_screen_fp8(
+                    w_valid, ws, rs[:local_v]
+                )
+            )
+        else:
+            self._lm_head_screen_buf = torch.ops.m5nano_sm121.lm_head_build_exact_screen(
+                w_valid
+            )
         self._lm_head_screen_max_val = torch.empty(
             (8,), dtype=torch.float32, device=w.device
         )
@@ -2026,8 +2358,9 @@ class MistralLarge5ForCausalLM(
             (8,), dtype=torch.int64, device=w.device
         )
         logger.info_once(
-            "Target BF16 lm_head 6-bit Cauchy-Schwarz exact argmax screen ready "
-            "(shard [%d, %d), %.1f MiB read-only screen, M<=%d, target BF16 weight untouched).",
+            "Target %s lm_head 6-bit Cauchy-Schwarz exact argmax screen ready "
+            "(shard [%d, %d), %.1f MiB read-only screen, M<=%d).",
+            "Row-Scaled-MXFP8" if is_fp8_w else "BF16",
             int(si.org_vocab_start_index),
             int(si.org_vocab_end_index),
             float(self._lm_head_screen_buf.numel()) / (1024.0 * 1024.0),
@@ -2055,14 +2388,26 @@ class MistralLarge5ForCausalLM(
         w_valid = self.lm_head.weight[:local_v]
         out_val = self._lm_head_screen_max_val[:m]
         out_id = self._lm_head_screen_best_id[:m]
-        torch.ops.m5nano_sm121.lm_head_exact_screen_argmax(
-            hs2d,
-            w_valid,
-            self._lm_head_screen_buf,
-            int(si.org_vocab_start_index),
-            out_val,
-            out_id,
-        )
+        if getattr(self, "_lm_head_screen_is_fp8", False):
+            torch.ops.m5nano_sm121.lm_head_exact_screen_argmax_fp8(
+                hs2d,
+                w_valid,
+                self.lm_head.weight_scale,
+                self.lm_head.row_scale[:local_v],
+                self._lm_head_screen_buf,
+                int(si.org_vocab_start_index),
+                out_val,
+                out_id,
+            )
+        else:
+            torch.ops.m5nano_sm121.lm_head_exact_screen_argmax(
+                hs2d,
+                w_valid,
+                self._lm_head_screen_buf,
+                int(si.org_vocab_start_index),
+                out_val,
+                out_id,
+            )
         return out_val, out_id
 
     def _packed_weights_mapper(self) -> WeightsMapper:
