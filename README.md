@@ -82,13 +82,16 @@ Standard benchmark protocol and criteria follow [`spark-ernie55`](https://github
 
 ### Integrity, Quality & Kernel Parity Verification
 
-| Metric | Result |
-| --- | --- |
-| Teacher-Forced Prompt NLL (`tools/quality_gate.py fidelity --repeats 2`, `52,384` tok) | Upstream `vanilla_vllm` (`fp8_ds_mla`): `overall=0.996121` (`short=1.452346`, `32K=0.646937`); **Wave 6E Lossless**: `overall=0.996076` (**`dNLL=-0.000045`**, `0.0000` @ 4dp, **`repeatability=0.000000 / 0.000000`**, `non_finite=0` -> **PASS**); **Wave 6F Fast**: `overall=0.998083` (`dNLL=+0.001962`) |
-| TP=2 Lossless vs TP=1 Lossless `quality_gate` (`top_logprobs=20`) | `mean_ppl=1.1629` vs `1.1539` (`dPPL=-0.77%`), **`KL(mean/p50/p95)=0.00313/0.00000/0.01797`**, `loops=0/10` |
-| TP=2 Wave 6F Fast vs TP=2 Lossless `quality_gate` (`top_logprobs=20`) | `mean_ppl=1.1579` vs `1.1629` (`dPPL=-0.43%`), **`KL(mean/p50/p95)=0.00415/0.00001/0.02304`**, `TVD(mean/p50)=1.59%/0.005%`, `sqrt_JSD=0.01679`, `loops=0/10` |
-| Mixed Co-Serving Stress (`tools/stress_mixed_coserving.py`, TP=2 Fast + GLP) | **16/16 streams PASS** (`2x C=8` waves mixing `base+weightless`, `thinking ON (low/high) + OFF`, `3.3K/8.8K SP-prefill + short`, `T=0/1.0`), pre/post stock canary **100% exact match**, `/health` OK |
-| SM121 Kernel & GPU Parity Gates (`verify_wave6a..6f` + `5a..5d`) | **`300` SM121 kernels `STACK=0, LOCAL=0` (`max_reg=165`)**; all Wave 6A--6F & Wave 5A--5D GPU parity gates **PASSED** |
+| Metric | TP=2 Lossless (`default`) | TP=2 Fast (`PROFILE=fast`) | TP=1 Lossless (`default`) | TP=1 Fast (`PROFILE=fast`) |
+| --- | --- | --- | --- | --- |
+| **Prompt NLL** (`52,384` tok vs `vanilla_vllm 0.996121`) | *(identical weights/ops to TP=1)* | *(identical weights/ops to TP=1)* | **`0.996076`** (**`dNLL = -0.000045`**, `0.0000` @ 4dp) | `0.998083` (`dNLL = +0.001962`, `< +0.015`) |
+| **Repeatability & Finite** (`fidelity --repeats 2`) | - | - | **`0.000000 / 0.000000`**, `non_finite = 0` (**PASS**) | `short 0.000000` / `32K 0.001074`, `non_finite = 0` |
+| **KLD (`mean / p50 / p95`)** (`quality_gate`, `top_k=20`) | *(TP=2 reference)* | `0.00415 / 0.00001 / 0.02304` (vs TP=2 Lossless) | `0.00313 / 0.00000 / 0.01797` (vs TP=2 Lossless) | `0.00617 / 0.00003 / 0.03412` (vs TP=1 Lossless) |
+| **Distribution Distance** (`TVD` / `sqrt_JSD`) | *(TP=2 reference)* | `TVD 1.59% (p50 0.005%)` / `sqrt_JSD 0.01679` | `KL p50 = 0.00000` | `KL p50 = 0.00003` |
+| **`dPPL` & Repetition Loops** (`10` prompts) | `mean_ppl 1.1629`, **`loops = 0/10`** | `dPPL -0.43%`, **`loops = 0/10`** | `dPPL -0.77%`, **`loops = 0/10`** | `dPPL +1.24%`, **`loops = 0/10`** |
+| **SparkModelBench** (`--lanes decode`, 15 gates) | - | - | **`15/15 PASS`** (`53.8 / 49.0 / 56.8 tok/s`) | **`15/15 PASS`** (`60.3 / 57.3 / 68.2 tok/s`) |
+| **GLP Co-Serving & Mixed Stress** | `C=8` mixed `8/8` PASS, stock `0-ULP` & KV iso | **`16/16` PASS** (`2x C=8`, `think ON/OFF`, `3.3K/8.8K`, `base+wl`), canary exact | `24/24` kernel parity PASS | Co-serving smoke PASS |
+| **SM121 Kernels & GPU Parity** (`verify_wave5a..6f`) | **`300` kernels `STACK=0, LOCAL=0`** (`max_reg=165`), Wave 5A--6E **PASS** | **`300` kernels `STACK=0, LOCAL=0`**, Wave 6F `7/7` **PASS** | **`300` kernels `STACK=0, LOCAL=0`**, Wave 5A--6E **PASS** | **`300` kernels `STACK=0, LOCAL=0`**, Wave 6F `7/7` **PASS** |
 
 #### Lossless Standard (`PROFILE=lossless`)
 
@@ -96,7 +99,7 @@ Standard benchmark protocol and criteria follow [`spark-ernie55`](https://github
 
 - **Unmodified target weights**: `BF16` trunk + `MXFP4` routed MoE + untouched `BF16` target `lm_head` (zero target weight requantization; draft-only quantization is verified via Sun et al. lossless block verification).
 - **Teacher-forced Prompt NLL gate** (enforced by `tools/quality_gate.py fidelity --repeats 2`, frozen in [`docs/nll_reference.json`](docs/nll_reference.json)): **Wave 6E Lossless** achieves **`dNLL = -0.000045`** (`0.0000` @ 4dp) and **`0.000000 / 0.000000`** repeatability across all 47 chunks (`52,384` tokens), with monotonic ordering `Pure BF16 KV (0.993796) < Wave 6E Ozaki-2 (0.996076) < Upstream vanilla_vllm (0.996121)`.
-- **Opt-in `PROFILE=fast` (`MXFP8` trunk)**: Achieves `+15-20%` higher decode throughput (`TP=2 C=1 structured 148.1 / code 110.6 / prose 68.7 tok/s`) with `dNLL = +0.002494` (`KL p50 = 0.00002`, `loops = 0/10`), well within SparkModelBench's `+0.015` full-credit bound while isolated from the strict lossless default. See [`docs/lossless-standard.md`](docs/lossless-standard.md) for the full contract.
+- **Opt-in `PROFILE=fast` (`MXFP8` trunk + Row-Scaled FP8 `lm_head`)**: Achieves `+20-27%` higher decode throughput (`TP=2 C=1 structured 159.8 / code 116.6 / prose 73.0 tok/s`) with `dNLL = +0.001962` (`KL p50 = 0.00001`, `TVD p50 = 0.005%`, `loops = 0/10`), well within SparkModelBench's `+0.015` full-credit bound while isolated from the strict lossless default. See [`docs/lossless-standard.md`](docs/lossless-standard.md) for the full contract.
 
 ## Quickstart
 
